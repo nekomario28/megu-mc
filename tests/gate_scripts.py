@@ -113,12 +113,26 @@ def assert_copy_contents(journal, *, refusal=False):
 
 
 
+SOURCE_ROOTS = (
+    "src",
+    "core/src",
+    "command/src",
+    "worldgen/src",
+    "sim/src",
+    "redstone/src",
+    "server-net/src",
+    "proto/src",
+    "state-store/src",
+    "server-files/src",
+)
+
+
 def _source_rs_files(root):
-    files = list((root / "src").glob("*.rs"))
-    for sub in ("core/src", "command/src"):
+    files = []
+    for sub in SOURCE_ROOTS:
         sub_src = root / sub
         if sub_src.is_dir():
-            files.extend(sub_src.glob("*.rs"))
+            files.extend(sub_src.rglob("*.rs"))
     return files
 
 
@@ -130,11 +144,11 @@ def _source_hashes(root):
 
 
 def _mutation_backups(root):
-    backups = list((root / "src").glob("*.mutation-backup"))
-    for sub in ("core/src", "command/src"):
+    backups = []
+    for sub in SOURCE_ROOTS:
         sub_src = root / sub
         if sub_src.is_dir():
-            backups.extend(sub_src.glob("*.mutation-backup"))
+            backups.extend(sub_src.rglob("*.mutation-backup"))
     return backups
 
 
@@ -153,13 +167,13 @@ def build_fixture(root, *, dirty=False, leftover=False, missing_anchor=False, sy
     (root / "evidence/sentinel.bin").write_bytes(b"evidence-sentinel")
     for name in ["mutation_check.sh", "cargo_executable.py"]:
         shutil.copy2(script.parent / name, root / "tools" / name)
-    for source in (ROOT / "src").glob("*.rs"):
-        shutil.copy2(source, root / "src" / source.name)
-    for sub in ("core/src", "command/src"):
-        if (ROOT / sub).is_dir():
-            (root / sub).mkdir(parents=True, exist_ok=True)
-            for source in (ROOT / sub).glob("*.rs"):
-                shutil.copy2(source, root / sub / source.name)
+    for sub in SOURCE_ROOTS:
+        src_dir = ROOT / sub
+        if src_dir.is_dir():
+            for source in src_dir.rglob("*.rs"):
+                dest = root / source.relative_to(ROOT)
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(source, dest)
     if dirty:
         with open(root / "src/main.rs", "a") as handle:
             handle.write("\n" + DIRTY + "\n")
@@ -167,14 +181,13 @@ def build_fixture(root, *, dirty=False, leftover=False, missing_anchor=False, sy
         path = root / "src/main.rs"
         text = path.read_text()
         anchor = (
-            "    let removed = chests()\n"
-            "        .lock()\n"
-            "        .unwrap_or_else(|e| e.into_inner())\n"
-            "        .remove(&key);"
+            "    let removed = unified_block_entities()\n"
+            "        .lock_unpoison()\n"
+            "        .remove_container_items(dbp);"
         )
         assert text.count(anchor) == 1
         path.write_text(
-            text.replace(anchor, anchor.replace("remove(&key);", "remove(&missing_key);"), 1)
+            text.replace(anchor, anchor.replace("remove_container_items(dbp);", "remove_container_items(missing_dbp);"), 1)
         )
     if leftover:
         (root / "src/main.rs.mutation-backup").write_text("unrestored source")
@@ -217,7 +230,7 @@ if resolved != config.resolve() or root.resolve() not in resolved.parents:
 print("wire config: PASS", got)
 if {wire_error!r}:
     print("FileNotFoundError: broken harness"); sys.exit(1)
-if not (list(Path("src").glob("*.mutation-backup")) + list(Path("core/src").glob("*.mutation-backup")) + list(Path("command/src").glob("*.mutation-backup"))):
+if not any(p for sub in {SOURCE_ROOTS!r} if Path(sub).is_dir() for p in Path(sub).rglob("*.mutation-backup")):
     print({passed!r}); sys.exit(0)
 if "test result: FAILED" in {cargo_output!r}:
     print("gameplay wire: FAIL unrelated-assertion" if {wrong_failure!r} else "\\n".join({markers!r}))
@@ -245,7 +258,7 @@ def sha(path):
     return hashlib.sha256(p.read_bytes()).hexdigest() if p.exists() else None
 
 probe = [line for line in Path({str(probe)!r}).read_text().splitlines() if line]
-backups = list(Path("src").glob("*.mutation-backup")) + list(Path("core/src").glob("*.mutation-backup")) + list(Path("command/src").glob("*.mutation-backup"))
+backups = [p for sub in {SOURCE_ROOTS!r} if Path(sub).is_dir() for p in Path(sub).rglob("*.mutation-backup")]
 assert len(backups) <= 1, backups
 mutation = backups[0].with_suffix("") if backups else None
 mutated = mutation is not None

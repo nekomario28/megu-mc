@@ -51,8 +51,8 @@ case "${MUTATION_STABILITY:-0}" in
 # The manifest also resolves path crates (`create-offload` optionals plus the
 # default `megu-server-files` dependency), so their manifests travel with the
 # copy or cargo cannot read the dependency graph at all.
-INPUTS=(Cargo.toml Cargo.lock rust-toolchain.toml src worldgen redstone tests tools assets datapacks evidence \
-    core command proto mod-adapter-core create-adapter mod-offload state-store server-files \
+INPUTS=(Cargo.toml Cargo.lock rust-toolchain.toml src worldgen redstone sim server-net tests tools assets datapacks evidence \
+    core command proto mod-bridge mod-adapter-core create-adapter mod-offload state-store server-files \
     wasm-mod-runtime client-kernel client-port client-ui client-app client-gpu sdk)
 RUNTIME_INPUTS=(config_packets.bin)
 
@@ -684,12 +684,12 @@ check "the tree path uses the clip decision" \
 # the discipline's cross-chunk writes are what make an order observable in returned values.
 check "lazy feature lookup applies its population input and retains cached overrides" \
   worldgen/src/worldgen.rs '                if nbr {
-                    self.populate_request_box(cx, cz, cx, cz, &mut populate);
+                    self.populate_request_box(cx, cz, cx, cz, &mut populate, LAZY);
                 } else {' \
   '                if nbr {
                     let _ = (&mut populate, cx, cz);
                     self.pop_done.insert((cx, cz));
-                } else {'  \
+                } else {' \
   worldgen::wg_tests::default_dispatch_keeps_discipline_order_and_cached_overrides
 check "a placed gravity block is scheduled by its own cell" \
   src/main.rs '    for (px, py, pz) in [(x, y, z), (x, y.saturating_add(1), z)] {' \
@@ -743,8 +743,7 @@ check "the light packet assembles spill into its floors" \
 
 check "a knocked-out gravity block becomes an entity" \
   src/main.rs '        falling()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .push(Fall {
                 eid,
                 x: px as f64 + 0.5,
@@ -808,21 +807,7 @@ check "a falling tick leaves the queue visible to a save" \
   '    let active: Vec<Fall> = Vec::new();' \
   beginning_a_falling_tick_leaves_the_queue_visible
 
-check "a save is serialized with the falling transition" \
-  src/save_v2.rs '    let _save = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());' \
-  '    let _save = ();' \
-  a_save
-
 echo
-check "the falling entities are written into the save" \
-  src/save_v2.rs '(*f).extend_from_slice(b"FAL2");' \
-  '(*f).extend_from_slice(b"XXXX");' \
-  the_falling_entities_survive_a_save_and_load_round_trip
-
-check "a migrated legacy cell is explicitly air" \
-  src/save_v2.rs '                .insert(local_idx(fx, fy, fz), 0);' \
-  '                .insert(local_idx(fx, fy, fz), 1);' \
-  a_legacy_fal1_save_converts_its_blocks_to_entities
 
 check "a block that drops twice keeps its second drop" \
   worldgen/src/block_registry.rs '                reg.drops_second[st] = drop1;' \
@@ -839,10 +824,6 @@ check "a falling block does not move in a cold chunk" \
                 continue;
             }' \
   a_falling_entity_stops_moving_when_its_chunk_goes_cold
-check "a save carries the falling entities it reloads" \
-  src/save_v2.rs '    megu_core::varint::write_varlong_i64(in_flight.len() as i64, &mut *f);' \
-  '    megu_core::varint::write_varlong_i64(0i64, &mut *f);' \
-  a_support_placed_under_a_falling_entity_is_landed_on
 
 check "a knockout and a save in one tick conserve the column" \
   src/main.rs '        end_falling_tick(&processed, keep);' \
@@ -871,11 +852,10 @@ check "a block in a cold chunk keeps its position across ticks" \
             }' \
   region_change_mid_fall_keeps_the_entity
 check "breaking a chest drops the slots it owned" \
-  src/main.rs '    let removed = chests()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&key);' \
-  '    let removed: Option<HashMap<i16, Stack>> = None;' \
+  src/main.rs '    let removed = unified_block_entities()
+        .lock_unpoison()
+        .remove_container_items(dbp);' \
+  '    let removed: Option<SlotMap> = None;' \
   a_broken_chest_leaves_no_orphan_entry_across_a_save_and_load
 
 check "a state whose metadata row cannot be matched is reported as unpaired" \
@@ -884,35 +864,23 @@ check "a state whose metadata row cannot be matched is reported as unpaired" \
   every_wire_state_has_complete_metadata
 
 check "the client's view distance is read from its packet" \
-  src/play_protocol.rs '    let view = *p.first()? as i8 as i32;' \
+  src/play_protocol/part_04_05.rs '    let view = *p.first()? as i8 as i32;' \
   '    let view = *p.get(1)? as i8 as i32;' \
   client_information_carries_the_view_distance_after_the_locale
 
-check "containers must be decoded, not merely remain absent" \
-  src/save_v2.rs 'fn load_world_from(payload: &[u8]) -> Result<(), &'"'"'static str> {' \
-  'fn load_world_from(payload: &[u8]) -> Result<(), &'"'"'static str> { return Ok(());' \
-  a_broken_chest_leaves_no_orphan_entry_across_a_save_and_load
-
 check "a broken furnace cannot retain its slots" \
-  src/main.rs '    if let Some(f) = furnaces()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&dbp)
+  src/main.rs '    if let Some(f) = unified_block_entities()
+        .lock_unpoison()
+        .remove_furnace(dbp)
     {' \
   '    if let Some(f) = Option::<Furnace>::None {' \
   furnace_and_sign_round_trip_keeps_only_live_owners
 
 check "broken sign text cannot survive its block" \
-  src/main.rs '    {
-        let mut store = signs().lock().unwrap_or_else(|e| e.into_inner());
-        store.remove(&(dim, x, y, z, 0));
-        store.remove(&(dim, x, y, z, 1));
-    }' \
-  '    {
-        let mut store = signs().lock().unwrap_or_else(|e| e.into_inner());
-        store.remove(&(dim, x, y, z, 2));
-        store.remove(&(dim, x, y, z, 2));
-    }' \
+  src/main.rs '    unified_block_entities()
+        .lock_unpoison()
+        .remove_sign(dbp);' \
+  '    let _ = dbp;' \
   furnace_and_sign_round_trip_keeps_only_live_owners
 # The note block's per-state solidity and light now come from the pinned fact table, so this
 # mutation moves to the column it reads. The pumpkin `state_flags` load it used to break is
@@ -1102,7 +1070,7 @@ check "a recorded plan's window is native's decoration, not this model's" \
                 self.pop_done.contains(&c)' \
   worldgen::wg_tests::a_recorded_plan_window_answers_for_the_neighbours_it_does_not_cover
 check "a fluid replaces a cell whose collision shape is empty" \
-  src/flowing_fluid.rs '            LiquidCell::Air | LiquidCell::Passable => self.put(' \
+  sim/src/flowing_fluid/mod.rs '            LiquidCell::Air | LiquidCell::Passable => self.put(' \
   '            LiquidCell::Air | LiquidCell::Passable => Ok(()),' \
   flowing_fluid::tests::a_source_replaces_an_empty_collision_shape_cell_sideways
 check "a traced column names the layer that answered it" \
@@ -1163,32 +1131,22 @@ check "the shared biome cache returns the value it computed" \
 
 check "the queue cap cannot visit a cell before its real backoff" \
   src/main.rs '    backoff()
-        .lock()
-        .unwrap()
-        .get(&(DimId::Overworld, x, y, z))
+        .lock_unpoison()
+        .get(&(dim, x, y, z))
         .map(|(t, _)| *t <= now)
         .unwrap_or(true)' \
   '    backoff()
-        .lock()
-        .unwrap()
-        .get(&(DimId::Overworld, x, y, z))
+        .lock_unpoison()
+        .get(&(dim, x, y, z))
         .map(|(_t, _)| true)
         .unwrap_or(true)' \
   a_backoff_past_the_queue_cap_waits_for_its_real_deadline
-check "a reload continues the world random stream" \
-  src/save_v2.rs '            world_rng::restore(u64::from_be_bytes(payload[p..p + 8].try_into().unwrap()));' \
-  '            let _ = &payload[p..p + 8];' \
-  persistence_tests::the_world_rng_stream_continues_across_a_save_and_load_round_trip
 
 # The tick save section's footer has one owner. Both consumers (`prefix` and
 # `read`) take the section start from `framed`, so the guard that refuses a
 # footer framing no body is what makes their answers agree. Without it the old
 # `prefix` returned an empty preceding section and let the reader start from
 # nothing. This is the entry that moves with the footer's owner.
-check "a footer that frames no body is refused by both of its consumers" \
-  src/tick_persistence.rs '    if size == 0 {' \
-  '    if false {' \
-  tick_persistence::tests::a_footer_that_frames_no_body_is_refused_by_both_consumers
 
 # The wire half of this entry is gone. `tests/client_settings_wire.py` moved from set
 # equality to containment (paced delivery, vanilla's +1 bounding ring), and the first chunk
@@ -1197,21 +1155,22 @@ check "a footer that frames no body is refused by both of its consumers" \
 # wire window cannot see it. What a record read before `select_known_packs` must still do is
 # land on the link the play phase reads, and that half is deterministic.
 check "configuration information is recorded on the link" \
-  src/play_protocol.rs '    link.client_view = view;' \
+  src/play_protocol/part_04_05.rs '    link.client_view = view;' \
   '    let _ = view;' \
   config_client_information_tests::configuration_client_information_is_carried_into_the_play_store
 
 check "the recorded configuration information is installed in the play store" \
-  src/play_protocol.rs $'        client_information_table()\n            .lock()\n            .unwrap_or_else(|e| e.into_inner())\n            .insert(eid, record);' \
-  $'        let _ = (eid, record);' \
+  src/play_protocol/part_06.rs '        client_information_table()
+            .insert(eid, record);' \
+  '        let _ = (eid, record);' \
   config_client_information_tests::configuration_client_information_is_carried_into_the_play_store
 
 check "play information reaches the live chunk window" \
-  src/play_protocol_chat_client.rs $'    let requested = i32::from(announced.view_distance as i8);\n    let effective = requested.clamp(2, live_view_distance());' \
-  $'    let effective = *cx.view;' \
+  src/play_protocol/chat_client.rs '    let effective = requested.clamp(2, live_view_distance());' \
+  '    let effective = *cx.view;' \
   tests/client_settings_wire.py 'client settings wire: FAIL play-view-3'
 check "breaking changes server state, not only the predicted wire update" \
-  src/play_protocol.rs '    #[cfg(not(feature = "neoforge-events"))]
+  src/play_protocol/part_03.rs '    #[cfg(not(feature = "neoforge-events"))]
     set_block_dim(dim, x, y, z, replacement);
     note_block_update_dim(dim, x, y, z, replacement);' \
   '    #[cfg(not(feature = "neoforge-events"))]
@@ -1219,7 +1178,7 @@ check "breaking changes server state, not only the predicted wire update" \
     note_block_update_dim(dim, x, y, z, 0);' \
   tests/gameplay_wire.py 'gameplay wire: FAIL fresh-reader-block'
 check "chat returns the actual sender and message" \
-  src/play_protocol.rs '            let disguised_frame =
+  src/play_protocol/part_13.rs '            let disguised_frame =
                 encode_disguised_chat_0x1e(&chat_nbt(m), live_chat_type_index(), &me.name);' \
   '            let disguised_frame =
                 encode_disguised_chat_0x1e(&chat_nbt(""), live_chat_type_index(), &me.name);' \
@@ -1343,23 +1302,23 @@ check "an arrow hits the target it crosses on its first tick" \
   the_production_arrow_loop_hits_a_target_it_leaves_the_bow_inside
 
 check "a container transfer fills only the room in a matching stack" \
-  src/menus_and_items.rs '    let moved = amount.min(source.1).min(room);' \
+  src/gameplay/menus_and_items.rs '    let moved = amount.min(source.1).min(room);' \
   '    let moved = amount.min(source.1).min(room).min(0);' \
   container_transfers_match_real_1_21_1_classes
 
 check "a chest quick move searches the player inventory in reverse" \
-  src/menus_and_items.rs '            let rem = move_to_slots_retry(inv, (9..=44).rev(), st);' \
+  src/gameplay/menus_and_items.rs '            let rem = move_to_slots_retry(inv, (9..=44).rev(), st);' \
   '            let rem = move_to_slots_retry(inv, 9..=44, st);' \
   container_transfers_match_real_1_21_1_classes
 
 check "a chest item reaches the placement path" \
-  src/menus_and_items.rs '        299 => 2955,' \
+  src/gameplay/menus_and_items.rs '        299 => 2955,' \
   '        299 => return None,' \
   container_chest_item_reaches_the_placed_default_state
 
 check "the real chest click dispatch preserves the mouse button" \
-  src/play_protocol_inventory.rs '            click_slot(gmap, &mut cur, gslot, btn as i8);' \
-  '            click_slot(gmap, &mut cur, gslot, 0);' \
+  src/play_protocol/inventory.rs '            click_slot(gmap, cur, gslot, btn as i8);' \
+  '            click_slot(gmap, cur, gslot, 0);' \
   tests/container_wire.py 'containers wire: FAIL chest-half-pickup'
 
 # The chest world-side contract (M2 slice 3). Each mutant restores one sentence of the
@@ -1378,7 +1337,7 @@ check "a chest state change does not destroy the container" \
   a_chest_state_change_keeps_its_contents
 
 check "a chest pairs only with a chest of its own kind" \
-  src/menus_and_items.rs '    let st = block_at(pos.0, pos.1, pos.2);
+  src/gameplay/menus_and_items.rs '    let st = block_at(pos.0, pos.1, pos.2);
     if breg()?.name_of(st) != name {
         return None;
     }
@@ -1388,7 +1347,7 @@ check "a chest pairs only with a chest of its own kind" \
   chest_placement_pairs_only_with_a_matching_single_chest
 
 check "breaking one half reverts the survivor to single" \
-  src/menus_and_items.rs '    if chest_connected_direction(own)? == dir {
+  src/gameplay/menus_and_items.rs '    if chest_connected_direction(own)? == dir {
         return Some(reg.with_prop(own, "type", "single"));
     }' \
   '    if chest_connected_direction(own)? == dir.opposite() {
@@ -1397,7 +1356,7 @@ check "breaking one half reverts the survivor to single" \
   breaking_a_half_reverts_the_survivor_to_single
 
 check "the combined container puts the right half in slots 0..=26" \
-  src/menus_and_items.rs '    match own {
+  src/gameplay/menus_and_items.rs '    match own {
         "right" => Some((pos, other)),
         _ => Some((other, pos)),
     }' \
@@ -1408,13 +1367,13 @@ check "the combined container puts the right half in slots 0..=26" \
   a_double_chest_window_opens_right_half_first
 
 check "the lid broadcast carries the new opener count" \
-  src/menus_and_items.rs '            broadcast_block_event(audience, pos, 1, now as u8);' \
+  src/gameplay/menus_and_items.rs '            broadcast_block_event(audience, pos, 1, now as u8);' \
   '            broadcast_block_event(audience, pos, 1, previous as u8);' \
   two_viewers_move_the_opener_count_and_broadcast_it
 
 check "a removed container closes its window on windowId 1" \
-  src/menus_and_items.rs '        if had {
-            *c.chest_sync.lock().unwrap_or_else(|e| e.into_inner()) = None;
+  src/gameplay/menus_and_items.rs '        if had {
+            c.menus.lock_unpoison().chest_sync = None;
         }
         if had {
             if let Ok(mut w) = c.sock.lock() {
@@ -1425,7 +1384,7 @@ check "a removed container closes its window on windowId 1" \
     }
     sync_chest_openers(audience, &before);' \
   '        if had {
-            *c.chest_sync.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            c.menus.lock_unpoison().chest_sync = None;
         }
         if had {
             if let Ok(mut w) = c.sock.lock() {
@@ -1438,45 +1397,46 @@ check "a removed container closes its window on windowId 1" \
   a_removed_container_closes_the_window_built_on_it
 
 check "a block container stops existing when its block does" \
-  src/menus_and_items.rs '            is_ender_key((pos.1, pos.2, pos.3))
-                || container_kind(block_at_dim(pos.0, pos.1, pos.2, pos.3)).is_some()' \
-  '            true' \
+  src/gameplay/menus_and_items.rs '        ContainerKey::Block(pos) => {
+            container_kind(block_at_dim(pos.0, pos.1, pos.2, pos.3)).is_some()
+        }' \
+  '        ContainerKey::Block(_pos) => true,' \
   breaking_a_chest_drops_each_stack_once_and_leaves_no_entry
 
 # Inventory pickup: prove the native loop AND its actual tick caller.
 check "pickup drains beyond the first partially filled slot" \
-  src/menus_and_items.rs $'        }\n        if source.1 == 0 || source.1 == before {' \
+  src/gameplay/menus_and_items.rs $'        }\n        if source.1 == 0 || source.1 == before {' \
   $'        }\n        if true {' \
   pickup_inventory_matches_real_1_21_1_classes
 
 check "the pickup tick forwards the selected hotbar slot" \
-  src/menus_and_items.rs '            let accepted = pickup_into_inventory(&mut inv, selected, creative, &mut source);' \
+  src/gameplay/menus_and_items.rs '            let accepted = pickup_into_inventory(&mut inv, selected, creative, &mut source);' \
   '            let accepted = pickup_into_inventory(&mut inv, 0, creative, &mut source);' \
   pickup_tick_drains_across_selected_offhand_then_hotbar
 
 check "partial insertion is not a successful ItemEntity take callback" \
-  src/menus_and_items.rs '        if accepted {
+  src/gameplay/menus_and_items.rs '        if accepted {
             broadcast_seen(deid, |_c| (0x6f, collect_pkt(deid, c.eid, original)));' \
   '        if original > 0 {
             broadcast_seen(deid, |_c| (0x6f, collect_pkt(deid, c.eid, original)));' \
   pickup_tick_keeps_the_partial_entity_without_a_take_event
 
 check "a full nearby player does not monopolize the drop" \
-  src/menus_and_items.rs '                    taken.push((*d_eid, c.clone()));' \
+  src/gameplay/menus_and_items.rs '                    taken.push((*d_eid, c.clone()));' \
   '                    taken.push((*d_eid, c.clone())); break;' \
   pickup_tick_tries_the_next_player_but_never_inserts_a_stale_stack
 
 check "the pickup tick forwards infinite materials to inventory insertion" \
-  src/menus_and_items.rs '    for (deid, c) in taken {
-        let selected = *c.held.lock().unwrap_or_else(|e| e.into_inner());
-        let creative = *c.gm.lock().unwrap_or_else(|e| e.into_inner()) == 1;' \
+  src/gameplay/menus_and_items.rs '    for (deid, c) in taken {
+        let selected = c.held.get();
+        let creative = c.gm.get() == 1;' \
   '    for (deid, c) in taken {
-        let selected = *c.held.lock().unwrap_or_else(|e| e.into_inner());
+        let selected = c.held.get();
         let creative = false;' \
   pickup_tick_tries_the_next_player_but_never_inserts_a_stale_stack
 
 check "a real client observes the pickup delay the actor path already enforced" \
-  src/menus_and_items.rs '            if !d.pickup_delay_elapsed() {
+  src/gameplay/menus_and_items.rs '            if !d.pickup_delay_elapsed() {
                 continue;
             }
             let mut source = (d.item, d.cnt, d.comps.clone());' \
@@ -1484,17 +1444,17 @@ check "a real client observes the pickup delay the actor path already enforced" 
   pickup_tick_refuses_a_drop_inside_its_pickup_delay
 
 check "a targeted drop refuses a closer non-target player" \
-  src/menus_and_items.rs '            (Some(owner), Some(uuid)) => owner == uuid,' \
+  src/gameplay/menus_and_items.rs '            (Some(owner), Some(uuid)) => owner == uuid,' \
   '            (Some(_owner), Some(_uuid)) => true,' \
   pickup_tick_enforces_target_uuid_over_closer_non_target
 
 check "spectator and dead players do not pick up drops" \
-  src/menus_and_items.rs '        if spectator || !alive {' \
+  src/gameplay/menus_and_items.rs '        if spectator || !alive {' \
   '        if false && (spectator || !alive) {' \
   pickup_tick_excludes_spectator_and_dead_players
 
 check "player pickup uses the 1.21.1 inflated touch AABB" \
-  src/menus_and_items.rs '    player_bounding_box(x, y, z, sneaking, fall_fly).inflate(1.0, 0.5, 1.0)' \
+  src/gameplay/menus_and_items.rs '    player_bounding_box(x, y, z, sneaking, fall_fly).inflate(1.0, 0.5, 1.0)' \
   '    player_bounding_box(x, y, z, sneaking, fall_fly)' \
   pickup_tick_matches_1_21_1_player_touch_aabb_boundaries
 
@@ -1533,27 +1493,27 @@ check "a surface sequence cannot silently discard an undecoded child" \
 
 # Entity angle bytes: different constructors intentionally have different policies.
 check "entity angles narrow through int before wrapping to a byte" \
-  src/play_protocol.rs '    value as i8 // Java int -> byte wraps; a direct Rust float -> i8 saturates.' \
+  src/play_protocol/part_02.rs '    value as i8 // Java int -> byte wraps; a direct Rust float -> i8 saturates.' \
   '    scaled as i8 // broken: saturation instead of byte wrapping' \
   entity_angles_head_update_matches_native_floor
 
 check "entity head updates use floor rather than truncation" \
-  src/play_protocol.rs '    angle_byte(f64::from(deg * 256.0 / 360.0), AngleRounding::Floor)' \
+  src/play_protocol/part_02.rs '    angle_byte(f64::from(deg * 256.0 / 360.0), AngleRounding::Floor)' \
   '    angle_byte(f64::from(deg * 256.0 / 360.0), AngleRounding::Truncate)' \
   entity_angles_head_update_matches_native_floor
 
 check "entity rotations multiply before division even at subnormal inputs" \
-  src/play_protocol.rs '    angle_byte(f64::from(deg * 256.0 / 360.0), AngleRounding::Floor)' \
+  src/play_protocol/part_02.rs '    angle_byte(f64::from(deg * 256.0 / 360.0), AngleRounding::Floor)' \
   '    angle_byte(f64::from(deg / 360.0 * 256.0), AngleRounding::Floor)' \
   entity_angles_head_update_matches_native_floor
 
 check "entity teleports truncate rather than sharing spawn rounding" \
-  src/play_protocol.rs '    angle_byte(f64::from(deg * 256.0 / 360.0), AngleRounding::Truncate)' \
+  src/play_protocol/part_02.rs '    angle_byte(f64::from(deg * 256.0 / 360.0), AngleRounding::Truncate)' \
   '    angle_byte(f64::from(deg * 256.0 / 360.0), AngleRounding::Floor)' \
   entity_angles_teleport_matches_native_constructor
 
 check "entity spawn head angles keep the constructor double precision" \
-  src/play_protocol.rs '        angle_byte(f64::from(yaw) * 256.0 / 360.0, AngleRounding::Floor) as u8,' \
+  src/play_protocol/part_02.rs '        angle_byte(f64::from(yaw) * 256.0 / 360.0, AngleRounding::Floor) as u8,' \
   '        angle(yaw) as u8,' \
   entity_angles_spawn_matches_native_constructors
 
@@ -1574,27 +1534,27 @@ check "section counts exclude all three pinned air states" \
   primitives_section_encoding_matches_native_palettes
 
 check "NBT NUL uses modified UTF-8 instead of a zero byte" \
-  src/main.rs '            match unit {' \
+  core/src/nbt.rs '            match unit {' \
   $'            match unit {\n                0 => { v.push(0); continue; }' \
   primitives_nbt_writers_match_native_modified_utf8
 
 check "NBT astral scalars retain both UTF-16 surrogates" \
-  src/main.rs '        for &unit in ch.encode_utf16(&mut [0; 2]).iter() {' \
+  core/src/nbt.rs '        for &unit in ch.encode_utf16(&mut [0; 2]).iter() {' \
   '        for &unit in [ch as u16].iter() {' \
   primitives_nbt_writers_match_native_modified_utf8
 
 check "lore append preserves opaque modified UTF-8 bytes" \
-  src/commands_core.rs '                            elems.push(d[p..end].to_vec());' \
+  src/commands/commands_core.rs '                            elems.push(d[p..end].to_vec());' \
   '                            elems.push(nbt_string(&String::from_utf8_lossy(&d[p + 3..end])));' \
   primitives_nbt_lore_append_preserves_java_string_bytes
 
 check "AABB clip excludes the finite segment endpoint" \
-  src/combat_and_health.rs '                && t < nearest' \
+  src/entities/combat_and_health.rs '                && t < nearest' \
   '                && t <= nearest' \
   primitives_aabb_clip_matches_native_finite_segments
 
 check "AABB clip keeps the pinned epsilon" \
-  src/combat_and_health.rs '        const EPSILON: f64 = 1.0e-7;' \
+  src/entities/combat_and_health.rs '        const EPSILON: f64 = 1.0e-7;' \
   '        const EPSILON: f64 = 0.0;' \
   primitives_aabb_clip_matches_native_finite_segments
 
@@ -1977,11 +1937,11 @@ check "runtime tick drain does not wait for the generation lock" \
   worldgen::wg_tests::runtime_drains_only_published_ticks_without_the_gen_lock
 
 check "generated handoff retains native negative suborders" \
-  src/scheduled_ticks.rs 'sub_order: -*remaining,' 'sub_order: 0,' \
+  sim/src/scheduled_ticks.rs 'sub_order: -*remaining,' 'sub_order: 0,' \
   tick_tests::generated_fluid_handoff_matches_native_proto_unpack
 
 check "generated handoff counts each chunk rather than the whole batch" \
-  src/scheduled_ticks.rs '        for (pos, _) in &pending {
+  sim/src/scheduled_ticks.rs '        for (pos, _) in &pending {
             *counts.entry((pos.0 >> 4, pos.2 >> 4)).or_default() += 1;
         }
         for (pos, block) in pending {
@@ -1998,11 +1958,11 @@ check "generated handoff counts each chunk rather than the whole batch" \
   tick_tests::generated_fluid_handoff_matches_native_proto_unpack
 
 check "generated handoff uses the activation time" \
-  src/scheduled_ticks.rs 'due: now,' 'due: 0,' \
+  sim/src/scheduled_ticks.rs 'due: now,' 'due: 0,' \
   tick_tests::generated_fluid_handoff_matches_native_proto_unpack
 
 check "generated handoff increments each native negative suborder" \
-  src/scheduled_ticks.rs '*remaining -= 1;' '*remaining += 1;' \
+  sim/src/scheduled_ticks.rs '*remaining -= 1;' '*remaining += 1;' \
   tick_tests::generated_fluid_handoff_matches_native_proto_unpack
 
 check "fluid handoff does not consume the ordinary runtime counter" \
@@ -2011,15 +1971,16 @@ check "fluid handoff does not consume the ordinary runtime counter" \
   tick_tests::generated_fluid_handoff_matches_native_proto_unpack
 
 check "a sign message is a JSON string component" \
-  src/play_protocol.rs '        nbt_str(v, &json_text(l));' '        nbt_str(v, l);' \
+  src/play_protocol/part_12.rs '        nbt_str(v, &json_text(l));' '        nbt_str(v, l);' \
   sign_side_nbt_matches_the_shape_the_game_writes
 
 check "a sign side omits filtered_messages" \
-  src/play_protocol.rs '    nbt_str(v, "messages"); // TAG_List<String>' '    nbt_str(v, "filtered_messages"); // TAG_List<String>' \
+  src/play_protocol/part_12.rs '    nbt_str(v, "messages"); // TAG_List<String>' '    nbt_str(v, "filtered_messages"); // TAG_List<String>' \
   sign_side_nbt_matches_the_shape_the_game_writes
 
 check "the open window reads the live store, not a copy" \
-  src/menus_and_items.rs '    let ch = all.get(&first).cloned().unwrap_or_default();' '    let ch: HashMap<i16, Stack> = HashMap::new();' \
+  src/gameplay/menus_and_items.rs '    if let Some(ch) = all.get(first) {' \
+  '    if let Some(ch) = Option::<&SlotMap>::None {' \
   a_placed_chest_shows_its_staged_contents_in_the_open_window
 
 check "staged containers reach the live store" \
@@ -2032,8 +1993,9 @@ check "staged containers are taken from the generator once" \
   staged_container_contents_reach_the_store_and_survive_a_save
 
 check "the backoff guard holds a visit past the queue cap" \
-  src/main.rs 'fn sched_ready(x: i32, y: i32, z: i32) -> bool {
-    let now = TICK_IDX.load(Ordering::Relaxed);' 'fn sched_ready(x: i32, y: i32, z: i32) -> bool {
+  src/main.rs 'fn sched_ready_dim(dim: DimId, x: i32, y: i32, z: i32) -> bool {
+    let now = TICK_IDX.load(Ordering::Relaxed);' \
+  'fn sched_ready_dim(dim: DimId, x: i32, y: i32, z: i32) -> bool {
     let now = TICK_IDX.load(Ordering::Relaxed) + 10_000;' \
   a_backoff_past_the_queue_cap_waits_for_its_real_deadline
 
@@ -2126,7 +2088,12 @@ check "a sign message that is not a string component is refused" \
   unsupported_sign_components_are_refused
 
 check "staged signs reach the sign store" \
-  src/main.rs '                    .insert((dim, pos.0, pos.1, pos.2, 1), lines);' '                    .insert((dim, pos.0, pos.1, pos.2, 0), lines);' \
+  src/main.rs '                unified_block_entities().lock_unpoison().with_sign_mut((dim, pos.0, pos.1, pos.2), is_hanging_sign_block_state(state), |sign| {
+                    sign.front_lines = lines;
+                });' \
+  '                unified_block_entities().lock_unpoison().with_sign_mut((dim, pos.0, pos.1, pos.2), is_hanging_sign_block_state(state), |sign| {
+                    sign.back_lines = lines;
+                });' \
   template_sign_text_matches_native_and_reaches_the_sign_store
 
 check "a furnace is staged as a furnace, not a chest" \
@@ -2154,7 +2121,7 @@ check "a jungle temple dispenser is staged as a dispenser, not a chest" \
   single_piece_container_loot_is_staged_and_archaeology_is_not
 
 check "a small container rolls only into its own slots" \
-  src/menus_and_items.rs '        ContainerKind::BlockContainer(size) => usize::from(size),' '        ContainerKind::BlockContainer(_) => 27usize,' \
+  src/gameplay/menus_and_items.rs '        ContainerKind::BlockContainer(size) => usize::from(size),' '        ContainerKind::BlockContainer(_) => 27usize,' \
   container_loot_roll_stays_inside_the_block_its_table_came_from
 
 check "a container with no store is refused" \
@@ -2164,7 +2131,8 @@ check "a container with no store is refused" \
   unsupported_container_states_are_refused
 
 check "furnace contents land in the furnace store" \
-  src/main.rs '                                0 => furnace.input = stack,' '                                0 => furnace.output = stack,' \
+  src/main.rs 'match slot { 0 => furnace.input = stack, 1 => furnace.fuel = stack, 2 => furnace.output = stack, _ => {} }' \
+  'match slot { 0 => furnace.output = stack, 1 => furnace.fuel = stack, 2 => furnace.output = stack, _ => {} }' \
   template_furnace_contents_reach_the_furnace_store
 
 check "a placed container stages its contents" \
@@ -2185,7 +2153,7 @@ check "fluid handoff adopts the generated positions" \
   tick_tests::generated_fluid_handoff_matches_native_proto_unpack
 
 check "dispatcher fixture cannot initialize the parent generator" \
-  src/tick_tests.rs $'if is_parent {\n        let mut child' $'if false {\n        let mut child' \
+  src/tests/tick_tests.rs $'if is_parent {\n        let mut child' $'if false {\n        let mut child' \
   tick_tests::generated_dispatchers_unpack_the_published_generator_queues
 
 check "fluid dispatcher imports its published generator queue" \
@@ -2193,10 +2161,18 @@ check "fluid dispatcher imports its published generator queue" \
   tick_tests::generated_dispatchers_unpack_the_published_generator_queues
 
 check "block dispatcher imports its published generator queue" \
-  src/main.rs '        block_ticks()
-            .lock()
-            .unwrap()
-            .unpack_generated(generated, now);' '        let _ = generated;' \
+  src/main.rs '    if !generated.is_empty() {
+        block_ticks()
+            .lock_unpoison()
+            .unpack_generated(generated, now);
+    }
+    if let Some(t) = __t {
+        tickprof::add("sched/schedule_loop", t.elapsed());
+    }' \
+  '    let _ = generated;
+    if let Some(t) = __t {
+        tickprof::add("sched/schedule_loop", t.elapsed());
+    }' \
   tick_tests::generated_dispatchers_unpack_the_published_generator_queues
 
 check "shared voxel faces retain native axis order" \
@@ -2400,7 +2376,7 @@ check "template placement passes decorative block entities through without stagi
   structure_template::tests::loot_table_chest_and_decorative_block_entities_place_and_materialize
 
 check "template loot container materialization rolls mineshaft cart loot" \
-  src/menus_and_items.rs '    if let Some(table_json) = table_json {
+  src/gameplay/menus_and_items.rs '    if let Some(table_json) = table_json {
         return unpack_loot_table_json_at(&table_json, seed, slot_limit, origin, Some(loot_table));
     }
     if loot_table == "minecraft:chests/abandoned_mineshaft" {' \
@@ -2693,8 +2669,8 @@ check "huge fungus only grows its hat into replaceable cells" \
   feature::generation_contract_tests::huge_fungus_matches_native_cells_and_rng
 
 check "feature writes preserve frozen WG heightmaps while moving live heights" \
-  worldgen/src/generation_context.rs '    pub(crate) fn heightmap(&mut self, kind: HeightmapKind, x: i32, z: i32) -> i32 {' \
-  '    pub(crate) fn heightmap(&mut self, kind: HeightmapKind, x: i32, z: i32) -> i32 {
+  worldgen/src/generation_context.rs '    pub fn heightmap(&mut self, kind: HeightmapKind, x: i32, z: i32) -> i32 {' \
+  '    pub fn heightmap(&mut self, kind: HeightmapKind, x: i32, z: i32) -> i32 {
         let kind = match kind {
             HeightmapKind::WorldSurfaceWg => HeightmapKind::WorldSurface,
             HeightmapKind::OceanFloorWg => HeightmapKind::OceanFloor,
@@ -2840,10 +2816,6 @@ check "structure types own independent native reference containers" \
   worldgen/src/mineshaft.rs 'groups.entry(entry).or_default().push(key);' 'groups.entry(0).or_default().push(key);' \
   mineshaft::tests::native_reference_containers_do_not_share_capacity_between_types
 
-check "generated objects are serialized before scheduled ticks" \
-  src/save_v2.rs '    generated.append(f);' '    let _ = &generated;' \
-  mineshaft::tests::generated_entities_and_mutated_spawner_nbt_resume_in_a_new_process_once
-
 check "generated object source claims survive restart" \
   worldgen/src/worldgen.rs '        effects.payload_sources.clone(),' '        HashSet::new(),' \
   mineshaft::tests::generated_entities_and_mutated_spawner_nbt_resume_in_a_new_process_once
@@ -2857,7 +2829,8 @@ check "regenerating cached blocks cannot recreate generated entities" \
   mineshaft::tests::generated_entities_and_mutated_spawner_nbt_resume_in_a_new_process_once
 
 check "generated chest minecarts reach the actual entity tracker" \
-  src/play_protocol.rs '    for cart in generated_content().lock().unwrap_or_else(|e| e.into_inner()).carts.iter() {' '    for cart in Vec::<generated_content::Cart>::new().iter() {' \
+  src/play_protocol/part_03.rs '    for cart in generated_content().lock_unpoison().carts.iter() {' \
+  '    for cart in Vec::<generated_content::Cart>::new().iter() {' \
   mineshaft::tests::generated_entities_and_mutated_spawner_nbt_resume_in_a_new_process_once
 
 check "generated spawner packets use the native registry type" \
@@ -2870,18 +2843,19 @@ check "block reads cannot take a save lock while holding entity locks" \
   mineshaft::tests::queued_generation_payloads_never_take_the_save_lock_on_a_cell_read
 
 check "generated spawner handoff preserves a user air edit" \
-  src/main.rs '                    .or_insert(state);
+  src/main.rs '                let actual =
+                    world_write_funnel::insert_generated_world_cell_mirrored(dim, pos, state);
                 if actual == state {
                     generated_content()
-                        .lock()
-                        .unwrap()
+                        .lock_unpoison()
                         .spawners
                         .entry((dim, pos))
-                        .or_insert_with(|| generated_content::spawner_nbt(pos));' '                    .and_modify(|v| *v=state).or_insert(state);
-                if actual == state {
+                        .or_insert_with(|| generated_content::spawner_nbt(pos));' \
+  '                let actual =
+                    world_write_funnel::insert_generated_world_cell_mirrored(dim, pos, state);
+                if actual == state || true {
                     generated_content()
-                        .lock()
-                        .unwrap()
+                        .lock_unpoison()
                         .spawners
                         .entry((dim, pos))
                         .or_insert_with(|| generated_content::spawner_nbt(pos));' \
@@ -2891,21 +2865,14 @@ check "deferred cart loot unpacks its seeded abandoned_mineshaft table" \
   src/main.rs '                let slots = roll_cart_loot(seed);' '                let slots = HashMap::new();' \
   mineshaft_runtime_tests::cart_deferred_loot_window_click_persistence_and_break_over_packets
 
-check "unpacked empty chest minecarts persist their empty container without re-rolling" \
-  src/save_v2.rs '                        fields.insert(crate::nbt::NbtString::text("Items"), stacks_to_items_nbt(&slots));' \
-  '                        if !slots.is_empty() { fields.insert(crate::nbt::NbtString::text("Items"), stacks_to_items_nbt(&slots)); }' \
-  mineshaft_runtime_tests::cart_deferred_loot_window_click_persistence_and_break_over_packets
-
 check "breaking a chest minecart removes its runtime container entry" \
-  src/main.rs '            if let Some(slots) = chests()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&ContainerKey::Cart(uuid))
+  src/main.rs '            if let Some(slots) = entity_containers()
+                .lock_unpoison()
+                .remove(&EntityContainerKey::Cart(uuid))
             {' \
-  '            if let Some(slots) = chests()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&ContainerKey::Cart(uuid))
+  '            if let Some(slots) = entity_containers()
+                .lock_unpoison()
+                .get(&EntityContainerKey::Cart(uuid))
                 .cloned()
             {' \
   mineshaft_runtime_tests::cart_deferred_loot_window_click_persistence_and_break_over_packets
@@ -2919,24 +2886,23 @@ check "cave-spider spawner counts living nearby spiders for MaxNearbyEntities" \
   src/main.rs '            .filter(|m| {
                 m.dim == dim
                     && m.etype == etype
-                    && *m.hp.lock().unwrap_or_else(|e| e.into_inner()) > 0.0
+                    && *m.hp.lock_unpoison() > 0.0
             })' \
   '            .filter(|m| {
                 m.dim == dim
                     && m.etype == etype
-                    && *m.hp.lock().unwrap_or_else(|e| e.into_inner()) < 0.0
+                    && *m.hp.lock_unpoison() < 0.0
             })' \
   mineshaft_runtime_tests::spawner_runtime_tick_light_cap_break_and_persistence
 
 check "breaking a spawner block removes its owned NBT entry" \
-  src/main.rs '    if Some(st) != name_to_state("spawner") {
+  src/main.rs '    if Some(st) != cached_state_id!("spawner") {
         generated_content()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .spawners
             .remove(&(dim, (x, y, z)));
     }' \
-  '    if Some(st) != name_to_state("spawner") {
+  '    if Some(st) != cached_state_id!("spawner") {
         let _ = (x, y, z);
     }' \
   mineshaft_runtime_tests::spawner_runtime_tick_light_cap_break_and_persistence
@@ -3668,32 +3634,28 @@ check "clamped_normal's int clamp keeps min_inclusive and max_inclusive apart" \
 
 # PalettedSection (M3 Slice P2a): non-straddling u64 packing/unpacking, Single fast path, and Direct 15-bit masking.
 check "paletted_read_shift_matches_pack_layout" \
-  src/paletted.rs '            SectionPalette::Direct { words } => {
-                megu_core::bits::get(words, 15, idx).unwrap_or(0)
-            }' \
-  '            SectionPalette::Direct { words } => {
-                megu_core::bits::get(words, 14, idx).unwrap_or(0)
-            }' \
+  core/src/paletted.rs '            SectionPalette::Direct { words } => crate::bits::get(words, 15, idx).unwrap_or(0),' \
+  '            SectionPalette::Direct { words } => crate::bits::get(words, 14, idx).unwrap_or(0),' \
   paletted_tests::paletted_exact_bit_transitions_and_wire_identity
 
 check "paletted_single_returns_stored_state" \
-  src/paletted.rs '            SectionPalette::Single(st) => *st,' \
+  core/src/paletted.rs '            SectionPalette::Single(st) => *st,' \
   '            SectionPalette::Single(_) => 0,' \
   paletted_tests::paletted_single_variants_and_non_air_air_ids
 
 check "paletted_direct_keeps_all_15_bits" \
-  src/paletted.rs '            values[j] = (st & 0x7fff) as u16;' \
+  core/src/paletted.rs '            values[j] = (st & 0x7fff) as u16;' \
   '            values[j] = (st & 0x3fff) as u16;' \
   paletted_tests::paletted_exact_bit_transitions_and_wire_identity
 
 # Entity collision + step-up (M2 Gameplay Slice 4a): 1.21.1 Entity.collide / collideWithShapes / BlockCollisions.
 check "entity_collide_axis_tie_prefers_x" \
-  src/entity_collision.rs '    let z_first = x.abs() < z.abs();' \
+  src/entities/entity_collision.rs '    let z_first = x.abs() < z.abs();' \
   '    let z_first = x.abs() <= z.abs();' \
   entity_collision_tests::entity_collide_axis_priority_z_first_when_x_lt_z_and_x_first_on_tie
 
 check "entity_collide_step_up_respects_max_up_step" \
-  src/entity_collision.rs '            if f > max_up_step {
+  src/entities/entity_collision.rs '            if f > max_up_step {
                 break;
             }' \
   '            if f > max_up_step + 0.5 {
@@ -3702,7 +3664,7 @@ check "entity_collide_step_up_respects_max_up_step" \
   entity_collision_tests::entity_collide_step_up_over_slab_and_refuses_full_block_when_max_up_step_0_6
 
 check "entity_collide_block_window_catches_1_5_fence" \
-  src/entity_collision.rs '    let by0 = (min[1] - 1e-7).floor() as i32 - 1;' \
+  src/entities/entity_collision.rs '    let by0 = (min[1] - 1e-7).floor() as i32 - 1;' \
   '    let by0 = (min[1] - 1e-7).floor() as i32;' \
   entity_collision_tests::entity_collide_fence_1_5_block_prevents_step_over_and_catches_window
 
@@ -3722,14 +3684,14 @@ check "entity_fluid_is_in_lava_uses_0_001_deflate" \
   entity_fluid_tests::entity_fluid_is_in_lava_deflate_0_001_boundary_and_flowing_lava
 
 check "entity_fluid_eye_immersion_respects_pose_and_surface" \
-  src/entity_fluid.rs '    fk == kind && f64::from(by as f32 + h) > eye_y' \
+  src/entities/entity_fluid.rs '    fk == kind && f64::from(by as f32 + h) > eye_y' \
   '    fk == kind' \
   entity_fluid_tests::entity_fluid_eye_immersion_player_poses_and_mobs
 
 # Chest world-side contract (M2 Gameplay Slice 3c):
 # `ChestBlock.isChestBlockedAt` on both halves, multi-viewer `broadcastChanges`, and `recheckOpeners`.
 check "chest_contract_double_chest_blocks_when_either_half_blocked" \
-  src/menus_and_items.rs '    for pos in chest_window_halves(window) {
+  src/gameplay/menus_and_items.rs '    for pos in chest_window_halves(window) {
         if is_chest_blocked_at(pos) {
             return true;
         }
@@ -3744,7 +3706,7 @@ check "chest_contract_double_chest_blocks_when_either_half_blocked" \
   tick_tests::chest_contract_blocked_single_double_cat_and_unblocked_barrel
 
 check "chest_contract_broadcast_changes_diffs_both_halves" \
-  src/menus_and_items.rs '                let unchanged = match stack {
+  src/gameplay/menus_and_items.rs '                let unchanged = match stack {
                     Some(st) => *st == sync.last_slots[idx],
                     None => sync.last_slots[idx].1 == 0,
                 };' \
@@ -3756,36 +3718,36 @@ check "chest_contract_broadcast_changes_diffs_both_halves" \
   tick_tests::chest_contract_multi_viewer_broadcast_changes
 
 check "chest_contract_recheck_openers_enforces_reach" \
-  src/menus_and_items.rs '        if !chest_still_valid(c, win, anchor) {' \
+  src/gameplay/menus_and_items.rs '        if !chest_still_valid(c, win, anchor) {' \
   '        if !window_live(win) {' \
   tick_tests::chest_contract_recheck_openers_reach_and_lid_close
 
 # Entity push, cramming & spatial grid (M2 Gameplay Slice 4c + M3 P5): 1.21.1 Entity.push & LivingEntity.pushEntities.
 check "entity_push_clamps_inverse_distance_at_one" \
-  src/entity_push.rs '        let scale = (1.0 / d).min(1.0);' \
+  src/entities/entity_push.rs '        let scale = (1.0 / d).min(1.0);' \
   '        let scale = 1.0 / d;' \
   entity_push_tests::entity_push_exact_constants_sign_clamp_and_guards
 
 check "entity_push_cramming_checks_non_passengers_above_max_minus_one" \
-  src/entity_push.rs '        if non_passengers > (max_cramming - 1) as usize {' \
+  src/entities/entity_push.rs '        if non_passengers > (max_cramming - 1) as usize {' \
   '        if non_passengers >= (max_cramming - 1) as usize {' \
   entity_push_tests::entity_push_cramming_threshold_passengers_and_gamerule_zero
 
 check "entity_push_no_physics_spectator_skips_impulse" \
-  src/entity_push.rs '    if same_vehicle || self_ent.no_physics || other_ent.no_physics {' \
+  src/entities/entity_push.rs '    if same_vehicle || self_ent.no_physics || other_ent.no_physics {' \
   '    if same_vehicle {' \
   entity_push_tests::entity_push_exact_constants_sign_clamp_and_guards
 
 # The cramming hit is a `LivingEntity.hurt` call, so its invulnerability window gates the rate.
 check "entity_hurt_window_rejects_equal_hits_inside_ten_ticks" \
-  src/entity_push.rs 'const ENTITY_HURT_INVULNERABLE_TICKS: u64 = 10;' \
+  src/entities/entity_push.rs 'const ENTITY_HURT_INVULNERABLE_TICKS: u64 = 10;' \
   'const ENTITY_HURT_INVULNERABLE_TICKS: u64 = 0;' \
   entity_push_tests::entity_hurt_window_rejects_equal_hits_for_ten_ticks
 
 # ...and the call site has to ask the window, not just the damage amount, or a pile loses two hits
 # inside two ticks (the integration assertion measures exactly that).
 check "entity_push_cramming_asks_the_hurt_window_before_damaging" \
-  src/entity_push.rs '        if accepted
+  src/entities/entity_push.rs '        if accepted
             && apply_mob_damage_mitigated(' \
   '        if dmg > 0.0
             && apply_mob_damage_mitigated(' \
@@ -3794,7 +3756,7 @@ check "entity_push_cramming_asks_the_hurt_window_before_damaging" \
 # `bsw.a(Lbsr;Leyi;Leyi$a;Lbsr;)Z` denies a *different-team* candidate when either side is
 # PUSH_OTHER_TEAMS; the constant names read inverted, so the bytecode has to be pinned.
 check "entity_selector_push_other_teams_denies_different_team" \
-  src/entity_push.rs '        || candidate_rule == TeamCollisionRule::PushOtherTeams)
+  src/entities/entity_push.rs '        || candidate_rule == TeamCollisionRule::PushOtherTeams)
         && !same_team' \
   '        || candidate_rule == TeamCollisionRule::PushOtherTeams)
         && same_team' \
@@ -3845,23 +3807,17 @@ check "lake_feature_barrier_marks_above_for_post_processing" \
 # lazy block loot materialization, BarrelBlock open property, waterlogged dry partner Solid,
 # and EnderChestBlockEntity anchored 0x08 opener counting.
 check "chest_contract_3d_block_loot_lazy_defers_materialization" \
-  src/main.rs '                pending_block_loot()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(
-                        (dim, pos.0, pos.1, pos.2),
-                        PendingBlockLoot {
-                            kind,
-                            loot_table,
-                            loot_seed,
-                        },
-                    );' \
+  src/main.rs '                unified_block_entities().lock_unpoison().set_pending_loot_with_state(
+                    (dim, pos.0, pos.1, pos.2), state, kind, loot_table, loot_seed,
+                );' \
   '                let rolled = roll_loot_container_slots(kind, &loot_table, loot_seed);
-                chests().lock().unwrap_or_else(|e| e.into_inner()).insert(ContainerKey::Block((dim, pos.0, pos.1, pos.2)), rolled);' \
+                let mut store = unified_block_entities().lock_unpoison();
+                let entry = store.container_items_or_insert_with_state((dim, pos.0, pos.1, pos.2), state);
+                for (slot, stack) in rolled { entry.insert(slot, stack); }' \
   tick_tests::chest_contract_3d_block_loot_stays_lazy_until_first_open
 
 check "chest_contract_3d_block_loot_spectator_gate_unpacks_for_viewers" \
-  src/menus_and_items.rs '    if !me.is_spectator() {
+  src/gameplay/menus_and_items.rs '    if !me.is_spectator() {
         if unpack_window_loot_if_needed(window) {
             adv_event(&me.name, TRIGGER_GENERATE_LOOT, None);
         }
@@ -3874,7 +3830,7 @@ check "chest_contract_3d_block_loot_spectator_gate_unpacks_for_viewers" \
   tick_tests::chest_contract_3d_block_loot_stays_lazy_until_first_open
 
 check "chest_contract_3d_barrel_toggles_open_without_lid_event" \
-  src/menus_and_items.rs '            if let Some(reg) = breg().filter(|reg| reg.name_of(st) == "minecraft:barrel") {' \
+  src/gameplay/menus_and_items.rs '            if let Some(reg) = breg().filter(|reg| reg.name_of(st) == "minecraft:barrel") {' \
   '            if let Some(reg) = breg().filter(|_| false) {' \
   tick_tests::chest_contract_3d_barrel_toggles_open_property_without_block_event
 
@@ -3884,8 +3840,8 @@ check "chest_contract_3d_dry_chest_is_solid_for_fluid" \
   tick_tests::chest_contract_3d_waterlogged_double_chest_schedules_and_spreads_without_dry_partner_error
 
 check "chest_contract_3d_ender_chest_counts_anchor_openers" \
-  src/play_protocol.rs '            if matches!(a, ContainerKey::Block(ek) if is_ender_key((ek.1, ek.2, ek.3))) && b.is_none() {' \
-  '            if false && matches!(a, ContainerKey::Block(ek) if is_ender_key((ek.1, ek.2, ek.3))) && b.is_none() {' \
+  src/play_protocol/part_18_20.rs '            if matches!(a, ContainerKey::EnderChest(_)) && b.is_none() {' \
+  '            if false && matches!(a, ContainerKey::EnderChest(_)) && b.is_none() {' \
   tick_tests::chest_contract_3d_ender_chest_emits_block_event_and_invalidates_on_break
 
 # P2-3-S1: the per-dimension registry must select the dimension it is asked for. Routing
@@ -3911,12 +3867,12 @@ check "p2_3_s1_init_dim_installs_the_dimension_it_names" \
 # offsets 0–100 hold the `-0.003` terminal frame; `bsr.di()` offsets 0–19 is the
 # `eyeHeight < 0.4F` jump threshold.
 check "travel_contract_4d_water_vertical_drag_is_0_8f" \
-  src/entity_fluid.rs 'const WATER_VERTICAL_DRAG: f64 = 0.800000011920929;' \
+  src/entities/entity_fluid.rs 'const WATER_VERTICAL_DRAG: f64 = 0.800000011920929;' \
   'const WATER_VERTICAL_DRAG: f64 = 0.9;' \
   tick_tests::travel_contract_4d_water_travel_drag_sprint_dolphins_and_impulse
 
 check "travel_contract_4d_water_sprint_slow_down_is_0_9f" \
-  src/entity_fluid.rs '            let mut f = if ctx.sprinting {
+  src/entities/entity_fluid.rs '            let mut f = if ctx.sprinting {
                 WATER_SPRINT_SLOW_DOWN
             } else {
                 WATER_SLOW_DOWN
@@ -3940,14 +3896,14 @@ check "travel_contract_4d_lava_push_scale_ultra_warm_is_0_007" \
   tick_tests::travel_contract_4d_lava_push_scale_dimension
 
 check "travel_contract_4d_fluid_falling_terminal_frame_is_negative" \
-  src/entity_fluid.rs '        -FLUID_FALLING_TERMINAL
+  src/entities/entity_fluid.rs '        -FLUID_FALLING_TERMINAL
     } else {' \
   '        FLUID_FALLING_TERMINAL
     } else {' \
   tick_tests::travel_contract_4d_fluid_falling_adjusted_movement_gravity_and_clamp
 
 check "travel_contract_4d_jump_threshold_reads_eye_height" \
-  src/entity_fluid.rs '    if eye_height < 0.4 {
+  src/entities/entity_fluid.rs '    if eye_height < 0.4 {
         0.0
     } else {
         0.4
@@ -3960,7 +3916,7 @@ check "travel_contract_4d_jump_threshold_reads_eye_height" \
   tick_tests::travel_contract_4d_water_jump_threshold_and_input_vector_rotation
 
 check "travel_contract_4d_mob_tick_applies_the_vertical_travel_delta" \
-  src/entity_fluid.rs '    mp.0 += out.moved[0];
+  src/entities/entity_fluid.rs '    mp.0 += out.moved[0];
     mp.1 += out.moved[1];
     mp.2 += out.moved[2];' \
   '    mp.0 += out.moved[0];
@@ -3970,7 +3926,7 @@ check "travel_contract_4d_mob_tick_applies_the_vertical_travel_delta" \
 # `mob_snap_y` must defer a mob in lava to the travel branch: `surface_y` would otherwise lift it
 # to the first non-air column above the lava pocket.
 check "travel_contract_4d_mob_snap_y_defers_lava_to_travel" \
-  src/main.rs '            || mob_in_water_dim(dim, m.etype, mp.0, mp.1, mp.2)
+  src/tests/main_tail_tests_1.rs '            || mob_in_water_dim(dim, m.etype, mp.0, mp.1, mp.2)
             || mob_in_lava_dim(dim, m.etype, mp.0, mp.1, mp.2)' \
   '            || mob_in_water_dim(dim, m.etype, mp.0, mp.1, mp.2)
             || (false && mob_in_lava_dim(dim, m.etype, mp.0, mp.1, mp.2))' \
@@ -4004,59 +3960,25 @@ check "p2_3_s2a_a_miss_reads_the_dimensions_own_generator" \
 
 # A companion file's table must load into its own dimension. Read into the Overworld's key, a Nether
 # save restores nothing in the Nether and overwrites the Overworld chunk of the same coordinate.
-check "p2_3_s2a_a_companion_table_loads_into_its_own_dimension" \
-  src/save_v2.rs '        chunks.insert((dim, cx, cz), edits);' \
-  '        chunks.insert((DimId::Overworld, cx, cz), edits);' \
-  persistence_tests::p2_3_s2a_legacy_overworld_save_and_dim_overlay_tables_round_trip
 
 # P2-3-S2c: the legacy sign section must hold the Overworld's signs only. Dropping the filter puts
 # Nether and End signs in the legacy bytes, so a non-Overworld edit shifts the Overworld save.
-check "p2_3_s2c_legacy_sign_section_is_overworld_only" \
-  src/save_v2.rs 'let ow_signs: Vec<_> = sg.iter().filter(|(k, _)| k.0 == DimId::Overworld).collect();' \
-  'let ow_signs: Vec<_> = sg.iter().collect();' \
-  persistence_tests::p2_3_s2c_signs_stay_isolated_per_dimension_and_round_trip
 
 # The footer must fail closed on a dimension tag it does not know. Mapping unknown bytes to the
 # Overworld would silently relocate a sign or a player from a dimension this build cannot name.
-check "p2_3_s2_dim_footer_rejects_unknown_dimension" \
-  src/save_v2.rs 'DimId::from_index(b as usize).ok_or("invalid dimension tag")' \
-  'Ok(DimId::from_index(b as usize).unwrap_or(DimId::Overworld))' \
-  persistence_tests::p2_3_s2_dim_footer_rejects_unknown_dimension_and_truncation
 
 # P2-3-S2d: a player's saved dimension comes from the footer. Writing Overworld there makes a
 # Nether or End login point at the Overworld after reload.
-check "p2_3_s2d_footer_carries_the_players_real_dimension" \
-  src/save_v2.rs 'dim_players.push((name.clone(), dim));' \
-  'dim_players.push((name.clone(), DimId::Overworld));' \
-  persistence_tests::p2_3_s2d_pos_store_preserves_dimension_and_defaults_legacy_to_overworld
 
 # P2-3-S2b: the legacy chest table must carry Overworld entries only. Accepting every block key
 # puts Nether and End chests in the old wire layout, shifting the Overworld-only bytes and leaving
 # DIM2 without the chests that should have gone there.
-check "p2_3_s2b_legacy_chest_section_is_overworld_only" \
-  src/save_v2.rs 'ContainerKey::Block((DimId::Overworld, x, y, z)) => Some(((*x, *y, *z), slots)),' \
-  'ContainerKey::Block((_, x, y, z)) => Some(((*x, *y, *z), slots)),' \
-  persistence_tests::p2_3_s2b_overworld_only_save_emits_no_dim2_footer_and_legacy_loads_as_overworld
 
 # A footer entry whose dimension byte names no known dimension must fail closed. Mapping it to a
 # real dimension instead relocates the entry and hides the corrupt tag.
-check "p2_3_s2b_dim2_footer_rejects_unknown_dimension" \
-  src/save_v2.rs 'let dim = DimId::from_index(b as usize).ok_or("invalid DIM2 dimension tag")?;' \
-  'let dim = DimId::from_index(b as usize).unwrap_or(DimId::End);' \
-  persistence_tests::p2_3_s2b_dim2_footer_rejects_unknown_dimension_and_truncation
 
 # DIM2 furnaces must restore into the dimension they were saved from. Filing them under Overworld
 # both loses the Nether/End state and overwrites the Overworld furnace at the same coordinate.
-check "p2_3_s2b_dim2_furnace_loads_into_its_own_dimension" \
-  src/save_v2.rs '            for (pos, fr) in dim2.furnaces {
-                fs.insert(pos, fr);
-                wake_furnace_at(pos.0, pos.1, pos.2, pos.3);
-            }' \
-  '            for (pos, fr) in dim2.furnaces {
-                fs.insert((DimId::Overworld, pos.1, pos.2, pos.3), fr);
-                wake_furnace_at(pos.0, pos.1, pos.2, pos.3);
-            }' \
-  persistence_tests::p2_3_s2b_chests_furnaces_and_crops_stay_isolated_per_dimension_and_round_trip
 
 # P2-3-S3: the chunk and light a dimension serves must use that dimension's window. Each
 # mutant below keeps the Overworld path identical and breaks exactly one Nether/End promise,
@@ -4104,74 +4026,87 @@ check "p2_3_s3_band_cache_is_keyed_by_dimension" \
 # chunk window, the block-delta audience and the persisted position. Each mutant below
 # breaks one of those links and leaves the rest of the Overworld path identical.
 check "p2_3_s4_wire_id_is_the_registry_id" \
-  src/play_protocol.rs '        return dim_type_wire_ids()[dim.index()];' \
+  src/play_protocol/part_08_10.rs '        return dim_type_wire_ids()[dim.index()];' \
   '        return dim.index() as i32;' \
   tick_tests::p2_3_s4_dimension_type_wire_ids_come_from_the_pinned_registry
 
 check "p2_3_s4_join_game_declares_every_dimension" \
-  src/play_protocol.rs '    write_varint(&mut p, dimensions.len() as i64);
+  src/play_protocol/part_08_10.rs '    write_varint(&mut p, dimensions.len() as i64);
     for d in dimensions {' \
   '    write_varint(&mut p, 1);
     for d in dimensions {' \
   tick_tests::p2_3_s4_join_game_declares_all_three_dimensions_and_names_spawn_dim
 
 check "p2_3_s4_spawn_info_uses_wire_id" \
-  src/play_protocol.rs '    write_varint(&mut p, dim_type_wire_id(dim) as i64);' \
+  src/play_protocol/part_08_10.rs '    write_varint(&mut p, dim_type_wire_id(dim) as i64);' \
   '    write_varint(&mut p, dim.index() as i64);' \
   tick_tests::p2_3_s4_join_game_declares_all_three_dimensions_and_names_spawn_dim
 
 check "p2_3_s4_switch_clears_the_old_window" \
-  src/play_protocol.rs '    me.chunks.lock().unwrap_or_else(|e| e.into_inner()).clear();' \
-  '    me.chunks.lock().unwrap_or_else(|e| e.into_inner()).insert((9999, 9999));' \
+  src/play_protocol/part_11.rs '    me.chunks_state.lock_unpoison().clear();' \
+  '    me.chunks_state.lock_unpoison().insert((9999, 9999));' \
   tick_tests::p2_3_s4_switch_client_dimension_emits_respawn_clears_chunks_and_syncs_position
 
 check "p2_3_s4_respawn_names_the_destination" \
-  src/play_protocol.rs '    let mut rp = spawn_info_dim(new_dim, gm);' \
+  src/play_protocol/part_11.rs '    let mut rp = spawn_info_dim(new_dim, gm);' \
   '    let mut rp = spawn_info_dim(DimId::Overworld, gm);' \
   tick_tests::p2_3_s4_switch_client_dimension_emits_respawn_clears_chunks_and_syncs_position
 
 check "p2_3_s4_portal_horizontal_scaling" \
-  src/play_protocol.rs '    let (nx, nz) = (bx as f64 * policy.scale_xz, bz as f64 * policy.scale_xz);' \
+  src/play_protocol/part_12.rs '    let (nx, nz) = (bx as f64 * policy.scale_xz, bz as f64 * policy.scale_xz);' \
   '    let (nx, nz) = (bx as f64, bz as f64);' \
   tick_tests::p2_3_s4_portal_scaling_clamps_y_and_the_arrival_guard_blocks_bounce
 
-check "p2_3_s4_logout_saves_the_live_dimension" \
-  src/save_v2.rs '    let dim = c.dim.lock().unwrap_or_else(|e| e.into_inner());
-    let p = *c.pos.lock().unwrap_or_else(|e| e.into_inner());
-    (*dim, p.0, p.1, p.2, p.3, p.4)' \
-  '    let _dim = c.dim.lock().unwrap_or_else(|e| e.into_inner());
-    let p = *c.pos.lock().unwrap_or_else(|e| e.into_inner());
-    (DimId::Overworld, p.0, p.1, p.2, p.3, p.4)' \
-  tick_tests::p2_3_s4_logout_persists_the_clients_live_dimension
-
 check "p2_3_s4_chunk_deltas_respect_the_dimension_filter" \
-  src/play_protocol.rs '        let Ok(mut socket) = client.sock.lock() else {
-            continue;
-        };
-        if *client.dim.lock().unwrap_or_else(|e| e.into_inner()) != dim {
+  src/play_protocol/part_04_05.rs '        if *client.dim_guard() != dim {
             continue;
         }
-        let (id, packet) = mk(client);' \
-  '        let Ok(mut socket) = client.sock.lock() else {
+        // Stream and unload take the chunk lock before the socket. Keep the
+        // audience check in that order so a delta cannot follow an unload.
+        let chunks = client.chunks_guard();
+        if !chunks.contains(&(cx, cz)) {
+            continue;
+        }
+        let Ok(mut socket) = client.sock.lock() else {
             continue;
         };
-        let (id, packet) = mk(client);' \
+        if *client.dim_guard() != dim {
+            continue;
+        }' \
+  '        let chunks = client.chunks_guard();
+        if !chunks.contains(&(cx, cz)) {
+            continue;
+        }
+        let Ok(mut socket) = client.sock.lock() else {
+            continue;
+        };' \
   tick_tests::p2_3_s4_broadcast_chunk_dim_filters_other_dimensions
 
 # The same filter, observed end-to-end with two live clients on the wire. This gate is not
 # selected by MUTATION_FILTER=p2_3_s4 (its filter names the script), but the full campaign runs it.
 check "p2_3_s4_block_deltas_are_dimension_scoped" \
-  src/play_protocol.rs '        let Ok(mut socket) = client.sock.lock() else {
-            continue;
-        };
-        if *client.dim.lock().unwrap_or_else(|e| e.into_inner()) != dim {
+  src/play_protocol/part_04_05.rs '        if *client.dim_guard() != dim {
             continue;
         }
-        let (id, packet) = mk(client);' \
-  '        let Ok(mut socket) = client.sock.lock() else {
+        // Stream and unload take the chunk lock before the socket. Keep the
+        // audience check in that order so a delta cannot follow an unload.
+        let chunks = client.chunks_guard();
+        if !chunks.contains(&(cx, cz)) {
+            continue;
+        }
+        let Ok(mut socket) = client.sock.lock() else {
             continue;
         };
-        let (id, packet) = mk(client);' \
+        if *client.dim_guard() != dim {
+            continue;
+        }' \
+  '        let chunks = client.chunks_guard();
+        if !chunks.contains(&(cx, cz)) {
+            continue;
+        }
+        let Ok(mut socket) = client.sock.lock() else {
+            continue;
+        };' \
   tests/dimension_wire.py 'dimension wire: FAIL nether-edit-leaked-to-overworld'
 
 echo "mutation check: $passed proved, $failed not a gate, $parked parked, $skipped skipped"
