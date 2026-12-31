@@ -1010,6 +1010,7 @@ impl BlockTable {
                 name,
                 flag,
                 full_sides,
+                if solid { 15 } else { 0 },
                 collision,
                 &table.shapes,
             );
@@ -1116,7 +1117,10 @@ impl BlockTable {
     ) -> Result<Self, String> {
         let parsed = parse_block_states_json(raw)?;
         let count = parsed.flags.len();
-        if count == 0 || parsed.full_sides.len() != count || parsed.collision_shapes.len() != count
+        if count == 0
+            || parsed.full_sides.len() != count
+            || parsed.collision_shapes.len() != count
+            || (!parsed.light_block.is_empty() && parsed.light_block.len() != count)
         {
             return Err("inconsistent column lengths in block_states_1211.json".to_string());
         }
@@ -1143,12 +1147,15 @@ impl BlockTable {
             let name = owned_names[idx].as_str();
             let flag = parsed.flags[idx];
             air_mask.push(flag & FLAG_AIR != 0);
+            let full_sides = parsed.full_sides[idx] & ALL_FACES;
+            let light_block = parsed.light_block.get(idx).copied().unwrap_or(15);
             let (block, cell) = classify_parsed_state(
                 idx as u32,
                 base_ids[idx],
                 name,
                 flag,
-                parsed.full_sides[idx] & ALL_FACES,
+                full_sides,
+                light_block,
                 &parsed.collision_shapes[idx],
                 &parsed.shapes,
             );
@@ -1715,16 +1722,14 @@ fn state_name_is_leaves(name: &str) -> bool {
     visual_facts::active().is_some_and(|facts| facts.is_leaves_block(short))
 }
 
-/// Classify one `block_states_1211.json` row into its mesh block and fluid
-/// cell. `state_name` is the canonical name, with properties when the sibling
-/// registry manifest supplied them. Air rows get the air block and an empty
-/// cell; water/lava rows share [`fluid_block_and_cell`] with the builtin table.
+/// Classify one `block_states_1211.json` row into its mesh block and fluid cell.
 fn classify_parsed_state(
     sid: u32,
     base_id: u32,
     state_name: &str,
     flag: u8,
     full_sides: u8,
+    light_block: u8,
     collision_shapes: &[u16],
     shapes: &[LocalBox],
 ) -> (Block, FluidCell) {
@@ -1739,38 +1744,26 @@ fn classify_parsed_state(
     }
     let has_collision = !collision_shapes.is_empty();
     let is_ice = short == "ice" || short == "packed_ice" || short == "blue_ice";
-    // Which chunk pass vanilla renders this block through
-    // (`ItemBlockRenderTypes.getChunkRenderType`), from the pinned graphics
-    // facts. `None` means this artifact carries no `block_render_types`: the
-    // loader reports that once at install time and the cell keeps the mesher's
-    // own pass rules, exactly as it already renders untinted without
-    // `block_tint_providers`. There is no name-based stand-in here, because a
-    // Rust copy of vanilla's table is the defect this section removes.
+    // Chunk pass from Vanilla `ItemBlockRenderTypes` (`visual_facts`).
     let facts = visual_facts::active();
     let layer = facts.and_then(|facts| facts.block_render_layer(short));
     let is_leaves = state_name_is_leaves(state_name);
     let is_translucent = layer == Some(ChunkRenderLayer::Translucent);
     let (tint, _) = state_tint(short, state_name);
     let tint_flag = if tint != 0 { TINTED } else { 0 };
-    // `flag & FLAG_FLUID` is Vanilla's `BlockState.getFluidState()` being
-    // non-empty: the `waterlogged` families (slabs, stairs, fences, panes,
-    // bars, chains, candles, sea pickles, ladders, scaffolding, leaves,
-    // coral…), plus kelp, seagrass and the bubble column. Water and lava took
-    // the level arm above, so this arm always means a full source inside the
-    // block, whose own flags and render shape stay intact — `Block::fluid()`
-    // reports the water and `with_shape` stores the shape beside it.
+    // `FLAG_FLUID` = Vanilla `BlockState.getFluidState()` non-empty (waterlogged/kelp/seagrass).
     let (fluid_flags, fluid_tint) = if flag & FLAG_FLUID != 0 {
         (WATERLOGGED | FLUID_TINTED, 0x3f76e4)
     } else {
         (0, 0)
     };
-
-    // A full cube whose model vanilla draws through the cutout pass (glass) is
-    // not an opaque cube: its sheet carries alpha the solid pass would print.
-    // `cutout_mipped` full cubes (grass_block) stay opaque — their model is
-    // opaque and the pass only widens the alpha threshold of the overlay quads.
+    // Vanilla `BlockBehaviour.getLightBlock:282-287` & `isSolidRender:916-925`:
+    // non-translucent full cubes have `isSolidRender == true` iff `light_block == 15`.
+    // Full-cube `.noOcclusion()` blocks (`light_block < 15`, e.g. mangrove_roots,
+    // barrier, shulker_box) must not be OPAQUE or carry ALL_FACES occlusion.
     let full_cube = full_sides == ALL_FACES && flag & FLAG_SOLID != 0;
-    let occludes = layer != Some(ChunkRenderLayer::Cutout) && !is_leaves;
+    let non_occluding_full = full_sides == ALL_FACES && light_block < 15;
+    let occludes = layer != Some(ChunkRenderLayer::Cutout) && !is_leaves && !non_occluding_full;
     let block = if is_translucent {
         Block {
             state_id: sid,
@@ -1796,11 +1789,7 @@ fn classify_parsed_state(
             state_id: sid,
             tint,
             flags: CUTOUT | tint_flag | fluid_flags,
-            occlusion: if layer == Some(ChunkRenderLayer::Cutout) || is_leaves {
-                0
-            } else {
-                full_sides
-            },
+            occlusion: if !occludes { 0 } else { full_sides },
             fluid_kind: NO_FLUID,
             fluid_level: 0,
             fluid_tint,
@@ -2122,6 +2111,7 @@ struct ParsedBlockStates {
     blocks: Vec<(String, u32, u32)>,
     flags: Vec<u8>,
     full_sides: Vec<u8>,
+    light_block: Vec<u8>,
     shapes: Vec<LocalBox>,
     collision_shapes: Vec<Vec<u16>>,
 }
@@ -2269,6 +2259,7 @@ fn parse_block_states_json(raw: &[u8]) -> Result<ParsedBlockStates, String> {
         blocks: Vec::new(),
         flags: Vec::new(),
         full_sides: Vec::new(),
+        light_block: Vec::new(),
         shapes: Vec::new(),
         collision_shapes: Vec::new(),
     };
@@ -2277,6 +2268,7 @@ fn parse_block_states_json(raw: &[u8]) -> Result<ParsedBlockStates, String> {
             "blocks" => parsed.blocks = parse_state_block_rows(value)?,
             "flags" => parsed.flags = parse_u8_list(value, "flags")?,
             "full_sides" => parsed.full_sides = parse_u8_list(value, "full_sides")?,
+            "light_block" => parsed.light_block = parse_u8_list(value, "light_block")?,
             "shapes" => parsed.shapes = parse_shape_list(value)?,
             "collision_shapes" => parsed.collision_shapes = parse_collision_shapes(value)?,
             _ => {}

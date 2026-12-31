@@ -2640,7 +2640,7 @@ def block_class_sets(bytecode, mappings):
             local.add(class_ref(operand))
         elif opcode == "getstatic":
             ref = field_ref(operand, owner)
-            if ref is not None and ref[0] == REFERENCE_BLOCKS:
+            if ref is not None and ref[0] == REFERENCE_BLOCKS and key is None:
                 key = ref[1]
         elif opcode == "invokestatic":
             ref = method_ref(operand, owner)
