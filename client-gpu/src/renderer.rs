@@ -986,9 +986,11 @@ pub struct GpuRenderer {
     /// for the current flood, drained into `cull_result`'s bitmask.
     bfs_out: Vec<SectionKey>,
     /// Inputs the retained `bfs_out` was flooded with: the camera's
-    /// containing section and `cull_world_revision`. The flood is
-    /// view-independent, so a camera-only change reuses the retained
-    /// reachable set instead of re-running the BFS.
+    /// containing section and `cull_graph_revision`. The flood is
+    /// view-independent and depends only on `section_graphs` +
+    /// `section_render_meta`, so camera rotations and GPU upload
+    /// residency changes reuse the retained reachable set instead of
+    /// re-running the BFS.
     cull_flood_key: Option<(i32, i32, i32, u64)>,
     /// Composed frames that reused a retained `bfs_out` flood.
     pub cull_flood_reuses: u64,
@@ -1056,6 +1058,10 @@ pub struct GpuRenderer {
     /// Revision counter bumped whenever live-section residency or the
     /// mirrored visibility-graph set changes; part of the cull cache key.
     cull_world_revision: u64,
+    /// Revision counter bumped only when `section_graphs` or
+    /// `section_render_meta` changes; gates the 360° portal BFS cache
+    /// (`cull_flood_key`) so streaming GPU uploads do not re-run the flood.
+    cull_graph_revision: u64,
     /// Order-independent stamp of `section_graphs` keys from the last
     /// [`Self::update_live_terrain`] — detects graph-only world changes.
     cull_graphs_stamp: u64,
@@ -3712,41 +3718,5 @@ fn uniform_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
         count: None,
     }
 }
-/// Generic `bytemuck::Pod` vertex upload — used by the decoded
-/// `WaterVertex`/`LitTerrainVertex`/`StainedCasterVertex` streams
-/// (`PackedVertex` uploads go through the compact staging path — it has
-/// no `Pod` impl and serializes to three u32 words explicitly).
-fn typed_vertex_buffer<T: bytemuck::Pod>(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    label: &str,
-    verts: &[T],
-) -> wgpu::Buffer {
-    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some(label),
-        size: std::mem::size_of_val(verts).max(16) as u64,
-        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    if !verts.is_empty() {
-        queue.write_buffer(&buffer, 0, bytemuck::cast_slice(verts));
-    }
-    buffer
-}
-fn index_buffer(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    label: &str,
-    indices: &[u32],
-) -> wgpu::Buffer {
-    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some(label),
-        size: std::mem::size_of_val(indices).max(4) as u64,
-        usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    if !indices.is_empty() {
-        queue.write_buffer(&buffer, 0, bytemuck::cast_slice(indices));
-    }
-    buffer
-}
+mod buffer_helpers;
+use buffer_helpers::{index_buffer, typed_vertex_buffer};

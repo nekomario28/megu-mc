@@ -907,15 +907,12 @@ pub(crate) fn hud_chat_input(ctx: &mut Ctx, hud: &HudState, w: i32, h: i32) {
     if !hud.chat_input.open {
         return;
     }
-    // Clamp bounds in safe order: at ultra-narrow logical widths the
-    // maximum can be below the preferred 80px minimum, and reversing
-    // those operands panics in `clamp`.
-    let max_w = (w - 8).max(16);
-    let min_w = 80.min(max_w);
-    let box_w = ((w * 3) / 5).clamp(min_w, max_w);
-    let box_y = h - 13;
-    ctx.fill(2, box_y, box_w, 11, UiColor::rgba(0, 0, 0, 160));
-    ctx.border(2, box_y, box_w, 11, pal::PANEL_BORDER);
+    // Vanilla 1.21.1 `ChatScreen.render:185` & `init:42`:
+    // full-width unbordered bar `fill(2, height - 14, width - 2, height - 2, 0x80000000)`
+    // with `EditBox` text at `(4, height - 12)`.
+    let box_w = (w - 4).max(16);
+    let box_y = (h - 14).max(0);
+    ctx.fill(2, box_y, box_w, 12, UiColor::rgba(0, 0, 0, 128));
     let avail_px = (box_w - 8).max(0) as usize;
     let full = hud_str(
         &hud.chat_input.text,
@@ -924,7 +921,7 @@ pub(crate) fn hud_chat_input(ctx: &mut Ctx, hud: &HudState, w: i32, h: i32) {
     let (text, caret_px) = chat_input_window(&full, hud.chat_input.cursor(), avail_px);
     ctx.text(4, box_y + 2, 1, pal::TEXT, &text);
     let caret_x = (4 + caret_px).min(2 + box_w - 3);
-    ctx.fill(caret_x, box_y + 2, 1, 7, pal::TEXT);
+    ctx.fill(caret_x, box_y + 2, 1, 8, pal::TEXT);
 
     // `ChatSession`'s `CommandSuggestions` state is the authoritative
     // source: its `suggestion_rows()` window is vanilla `SuggestionsList`'s

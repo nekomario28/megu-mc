@@ -924,6 +924,8 @@ impl GpuApp {
         active: &ActiveWindow,
         frame_work: Duration,
         acquire_wait: Duration,
+        lod_requested_count: usize,
+        lod_stats: Option<megu_client::lod::LodStats>,
     ) -> F3DebugOverlay {
         let fps_cap_text = match render_config.max_fps {
             None => "inf".to_string(),
@@ -1014,6 +1016,14 @@ impl GpuApp {
                     frame_work.as_secs_f64() * 1_000.0,
                     acquire_wait.as_secs_f64() * 1_000.0,
                 ),
+                format!(
+                    "Megu staging: {} up, {} fb, {} defer, {} poll ({:.2} ms)",
+                    stats.staging_ring_uploads,
+                    stats.staging_ring_fallbacks,
+                    stats.staging_ring_dma_defers,
+                    stats.staging_ring_poll_waits,
+                    stats.staging_ring_poll_wait_us as f64 / 1_000.0,
+                ),
             ];
         }
         overlay.memory_used_mb = host.process_rss_mib.or(host.mem_used_mib);
@@ -1052,6 +1062,21 @@ impl GpuApp {
                 live.world.metrics.sections_rebuilt,
                 live.world.metrics.packed_vertices as f64 * 16.0 / (1024.0 * 1024.0),
                 live.mesh_build_ms_last_poll,
+            ));
+            overlay.megu_debug_lines.push(format!(
+                "Megu light: {} cols, {:.2} MiB",
+                live.world.light_engine_loaded_chunk_count(),
+                live.world.light_engine_heap_bytes() as f64 / (1024.0 * 1024.0),
+            ));
+            let lod_s = lod_stats.unwrap_or_default();
+            overlay.megu_debug_lines.push(format!(
+                "Megu lod: req {}, srv {}, stored {} (fine {}, coarse {}, skip_full {})",
+                lod_requested_count,
+                live.lod_server_columns().len(),
+                lod_s.stored_columns,
+                lod_s.fine_drawn,
+                lod_s.coarse_drawn,
+                lod_s.skipped_full_detail,
             ));
         }
         overlay.dimension = Some(live.world.dimension.name.clone());
@@ -1595,6 +1620,8 @@ impl GpuApp {
                     .expect("visible frame has an active window"),
                 self.last_frame_work,
                 self.swapchain_acquire_wait,
+                self.lod_requested_columns.len(),
+                self.lod_manager.as_ref().map(|lod| lod.stats()),
             );
             overlay.enabled = self.show_diagnostics;
             // Move the fresh overlay in and keep the previous one in
@@ -1720,13 +1747,16 @@ impl GpuApp {
             }
         }
         if self.shader_options_open {
-            let (list, _) = self.ui.shader_packs.render_with_atlas(
-                w,
-                h,
-                ui_lang,
-                self.gui_sprites_loaded.then_some(&self.gui_sprite_atlas),
-            );
-            self.ui_overlay_list.commands.extend(list.commands);
+            if let Some(space) = space {
+                let (lw, lh) = space.logical_size();
+                let (list, _) = self.ui.shader_packs.render_with_atlas(
+                    lw,
+                    lh,
+                    ui_lang,
+                    self.gui_sprites_loaded.then_some(&self.gui_sprite_atlas),
+                );
+                space.project(list, &mut self.ui_overlay_list);
+            }
         }
         // The advancements tree has exactly one painter: the `client-ui`
         // `Screen::Advancements` screen (`UiAction::ShowAdvancements` opens

@@ -3,7 +3,6 @@
 //! the sign editor and the toast stack.
 
 use crate::state::{Screen, UiState, tr};
-use megu_core::ui_contract::compute_gui_scale;
 use crate::draw::{UiColor, UiDrawList, UiRect, palette as pal, text_width};
 use crate::hud_widgets::{HudSnapshot, HudWidgetsRenderer};
 use crate::sign_and_chat::SIGN_LINE_COUNT;
@@ -166,7 +165,12 @@ pub fn layout_looking_at(state: &UiState, width: u32, height: u32, out: &mut UiD
     }
     // Canonical vanilla GUI scale — the same grid the rest of the HUD
     // and every other overlay snaps to.
-    let ms = compute_gui_scale(width, height, u32::from(state.ui_scale));
+    let ms = megu_core::ui_contract::compute_gui_scale_for_unicode(
+        width,
+        height,
+        u32::from(state.ui_scale),
+        state.settings.vanilla.force_unicode_font,
+    );
     let lw = (width / ms) as i32;
     let lh = (height / ms) as i32;
     if lw < 48 || lh < 44 {
@@ -306,7 +310,12 @@ pub(crate) fn layout_sign_editor_impl(
     };
     // Canonical vanilla GUI scale — the same grid the rest of the HUD
     // and every other overlay snaps to.
-    let ms = compute_gui_scale(width, height, u32::from(state.ui_scale));
+    let ms = megu_core::ui_contract::compute_gui_scale_for_unicode(
+        width,
+        height,
+        u32::from(state.ui_scale),
+        state.settings.vanilla.force_unicode_font,
+    );
     let lw = (width / ms) as i32;
     let lh = (height / ms) as i32;
 
@@ -324,10 +333,12 @@ pub(crate) fn layout_sign_editor_impl(
     let px_l = ((lw - panel_w) / 2).max(EDGE.min(lw - panel_w));
     let py_l = ((lh - panel_h) / 2).max(EDGE.min(lh - panel_h));
 
-    // Vanilla sign-edit backdrop: the world dims behind the editor.
-    out.fill_rect(
+    // Vanilla `AbstractSignEditScreen` (`Screen.renderTransparentBackground`):
+    // vertical translucent gradient `0xC0101010 -> 0xD0101010`.
+    out.fill_gradient(
         UiRect::new(0, 0, width, height),
-        UiColor::rgba(0, 0, 0, 128),
+        UiColor::rgba(16, 16, 16, 192),
+        UiColor::rgba(16, 16, 16, 208),
     );
 
     let px = px_l * ms as i32;
@@ -389,13 +400,12 @@ pub(crate) fn layout_sign_editor_impl(
         }
     }
 
-    // Bottom Done control: vanilla stone-button colors/bevels and a real
-    // hit region. The rows above already reserve HINT_H, so the button
-    // can never overlap the editable text slots.
-    let done_w = 98.min(inner_w).max(24);
-    let done_h = HINT_H;
-    let done_x_l = px_l + PAD + (inner_w - done_w) / 2;
-    let done_y_l = py_l + panel_h - PAD - HINT_H;
+    // Vanilla 1.21.1 `AbstractSignEditScreen.init:53`:
+    // `Done` button at `(width / 2 - 100, height / 4 + 144, 200, 20)`.
+    let done_w = 200.min((lw - 8).max(24));
+    let done_h = 20.min((lh - 4).max(12));
+    let done_x_l = lw / 2 - done_w / 2;
+    let done_y_l = (lh / 4 + 144).min((lh - done_h - 4).max(0));
     let done = UiRect::new(
         done_x_l * ms as i32,
         done_y_l * ms as i32,
@@ -450,7 +460,12 @@ pub fn layout_toast_stack(state: &UiState, width: u32, height: u32, out: &mut Ui
     }
     // Canonical vanilla GUI scale — the same grid the rest of the HUD
     // and every other overlay snaps to.
-    let ms = compute_gui_scale(width, height, u32::from(state.ui_scale));
+    let ms = megu_core::ui_contract::compute_gui_scale_for_unicode(
+        width,
+        height,
+        u32::from(state.ui_scale),
+        state.settings.vanilla.force_unicode_font,
+    );
     let lw = (width / ms) as i32;
     let lh = (height / ms) as i32;
     if lw < 64 || lh < 48 {

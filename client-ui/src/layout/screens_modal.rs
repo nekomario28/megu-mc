@@ -18,10 +18,14 @@ pub(crate) fn pause(ctx: &mut Ctx) {
     //     1  Advancements | Statistics
     //     2  Options...   | Open to LAN
     //     3  Save and Quit to Title    (204)
-    // Contiguous 4-row grid with no awkward empty hole and no non-vanilla
-    // dim difficulty/TPS status text above the buttons.
-    const PAUSE_GRID_ROWS: i32 = 4;
-    const PAUSE_OPTIONS_ROW: i32 = 2;
+    // Vanilla 1.21.1 `PauseScreen.createPauseMenu`: 5-row GridLayout:
+    //   0  Back to Game              (204)
+    //   1  Advancements | Statistics
+    //   2  Give Feedback | Report Bugs (reserved Vanilla feedback row)
+    //   3  Options...   | Open to LAN
+    //   4  Save and Quit to Title    (204)
+    const PAUSE_GRID_ROWS: i32 = 5;
+    const PAUSE_OPTIONS_ROW: i32 = 3;
 
     ctx.menu_background();
 
@@ -105,28 +109,9 @@ pub(crate) fn death(ctx: &mut Ctx) {
     // Vanilla `DeathScreen.renderBackground` (`fnh`): vertical translucent
     // red gradient `0x60500000` (`rgba(80,0,0,96)`) → `0xA0803030`
     // (`rgba(128,48,48,160)`).
-    const BANDS: i32 = 16;
     let top = UiColor::rgba(0x50, 0x00, 0x00, 0x60);
     let bot = UiColor::rgba(0x80, 0x30, 0x30, 0xA0);
-    for i in 0..BANDS {
-        let t = (i as u32 * 255 + BANDS as u32 / 2) / (BANDS as u32 - 1);
-        let lerp =
-            |a: u8, b: u8| ((u32::from(a) * (255 - t) + u32::from(b) * t + 127) / 255) as u8;
-        let y0 = ctx.h * i / BANDS;
-        let y1 = ctx.h * (i + 1) / BANDS;
-        ctx.fill(
-            0,
-            y0,
-            ctx.w,
-            y1 - y0,
-            UiColor::rgba(
-                lerp(top.r, bot.r),
-                lerp(top.g, bot.g),
-                lerp(top.b, bot.b),
-                lerp(top.a, bot.a),
-            ),
-        );
-    }
+    ctx.fill_gradient(0, 0, ctx.w, ctx.h, top, bot);
 
     // Vanilla's two 200×20 buttons stack at `h/4 + 72` and `h/4 + 96`.
     // A logical viewport too short for the pair lifts both together, so

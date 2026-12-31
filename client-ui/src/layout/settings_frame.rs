@@ -353,19 +353,23 @@ pub(crate) fn settings_vanilla_done(ctx: &mut Ctx) {
 /// band instead of the centred single `Done` the other sub-screens use.
 pub(crate) fn telemetry_footer(ctx: &mut Ctx) {
     let footer_y = footer_band_y(ctx.h, OPT_FOOTER_H);
-    let show_data = tr(ctx.lang, "View My Data", "データを見る");
-    let done = tr(ctx.lang, "Done", "完了");
-    // Both cells are one `OptionsList` column apart, so the shared row
-    // packer places them on `opt_col_x(w, 0)` and `opt_col_x(w, 1)`.
+    let x0 = ctx.w / 2 - (OPT_W * 2 + 8) / 2;
+    let show_data = ctx.vtr(
+        "telemetry_info.button.show_data",
+        "Open Data Folder",
+        "データフォルダを開く",
+    );
+    let done = ctx.vtr("gui.done", "Done", "完了");
+    // Vanilla 1.21.1 `TelemetryInfoScreen.init:69`: `LinearLayout.horizontal().spacing(8)`.
     footer_btn_row(
         ctx,
-        opt_col_x(ctx.w, 0),
+        x0,
         footer_y,
         &[
             (WidgetId::TelemetryShowData, show_data, true, OPT_W),
             (WidgetId::SettingsDone, done, true, OPT_W),
         ],
-        OPT_COL_ADVANCE - OPT_W,
+        8,
     );
 }
 

@@ -30,6 +30,7 @@ fn sign_editor_overlay_stays_inside_viewport() {
         for cmd in &out.commands {
             match cmd {
                 crate::draw::UiCommand::FillRect { rect, .. }
+                | crate::draw::UiCommand::FillGradient { rect, .. }
                 | crate::draw::UiCommand::BorderRect { rect, .. }
                 | crate::draw::UiCommand::ItemIcon { rect, .. }
                 | crate::draw::UiCommand::Sprite { rect, .. }

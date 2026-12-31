@@ -1339,6 +1339,13 @@ pub fn fingerprint_draw_list(width: u32, height: u32, list: &UiDrawList) -> u64 
                 fnv1a_rect(&mut hash, rect);
                 fnv1a_color(&mut hash, color);
             }
+            UiCommand::FillGradient { rect, top, bottom, layer } => {
+                hash.update_u8(6);
+                fnv1a_rect(&mut hash, rect);
+                fnv1a_color(&mut hash, top);
+                fnv1a_color(&mut hash, bottom);
+                hash.update_u8(*layer as u8);
+            }
             UiCommand::BorderRect {
                 rect,
                 color,

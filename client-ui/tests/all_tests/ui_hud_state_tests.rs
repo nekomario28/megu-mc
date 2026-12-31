@@ -390,6 +390,7 @@ fn all_three_features_compose_through_ui_state_render() {
     for cmd in &list.commands {
         match cmd {
             UiCommand::FillRect { rect, .. }
+            | UiCommand::FillGradient { rect, .. }
             | UiCommand::BorderRect { rect, .. }
             | UiCommand::ItemIcon { rect, .. }
             | UiCommand::Sprite { rect, .. }

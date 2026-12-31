@@ -99,7 +99,8 @@ fn gameplay_editors_and_hud_fields_are_operable() {
     credits.tick(1.0, true);
     assert!(credits.scroll > 0.0);
     let overlay = BedSleepOverlay { visible: true };
-    assert!(overlay.click(320, 202, 640, 360));
+    // Vanilla `InBedChatScreen.init:25`: Leave Bed button at `(w/2 - 100, h - 40, 200, 20)`.
+    assert!(overlay.click(320, 330, 640, 360));
     let mut ui = UiState::default();
     ui.hud.status_effects.push(LiveStatusEffect {
         effect_id: 1,

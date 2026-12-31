@@ -1959,7 +1959,6 @@ impl CreativeInventoryState {
             .map(|(x, y)| (x - SLOT / 2, y - SLOT / 2))
             .unwrap_or((panel.right() - 24, panel.bottom() - 24));
         let rect = UiRect::new(origin.0, origin.1, SLOT as u32, SLOT as u32);
-        out.border_rect(rect, palette::BUTTON_BORDER_HOVER, 1);
         self.draw_slot(rect, false, Some(item), out);
     }
 

@@ -375,6 +375,18 @@ pub const GUI_SCALE_MIN_LOGICAL_H: u32 = 240;
 /// font-path concern handled by `client-ui`, not this contract.
 #[must_use]
 pub fn compute_gui_scale(phys_w: u32, phys_h: u32, requested: u32) -> u32 {
+    compute_gui_scale_for_unicode(phys_w, phys_h, requested, false)
+}
+
+/// Vanilla 1.21.1 `Window.calculateScale(int guiScale, boolean forceUnicode)`:
+/// increments an odd scale by 1 when `force_unicode` is active so unifont 16px
+/// glyphs land on even pixel boundaries.
+pub fn compute_gui_scale_for_unicode(
+    phys_w: u32,
+    phys_h: u32,
+    requested: u32,
+    force_unicode: bool,
+) -> u32 {
     let mut scale: u32 = 1;
     while scale != requested
         && scale < phys_w
@@ -382,6 +394,9 @@ pub fn compute_gui_scale(phys_w: u32, phys_h: u32, requested: u32) -> u32 {
         && phys_w / (scale + 1) >= GUI_SCALE_MIN_LOGICAL_W
         && phys_h / (scale + 1) >= GUI_SCALE_MIN_LOGICAL_H
     {
+        scale += 1;
+    }
+    if force_unicode && scale % 2 != 0 {
         scale += 1;
     }
     scale

@@ -28,6 +28,7 @@ fn assert_commands_in_viewport(list: &UiDrawList, w: u32, h: u32) {
     for cmd in &list.commands {
         match cmd {
             UiCommand::FillRect { rect, .. }
+            | UiCommand::FillGradient { rect, .. }
             | UiCommand::BorderRect { rect, .. }
             | UiCommand::ItemIcon { rect, .. }
             | UiCommand::Sprite { rect, .. }

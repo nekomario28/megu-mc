@@ -89,9 +89,6 @@ const FOOTER_BOTTOM_GAP: f32 = 27.0;
 /// Width of the hover-arrow gutter at a row's right edge.
 const ARROW_BOX: f32 = 12.0;
 
-/// `Screen.renderMenuBackground` — the `menu_background` sprite tile,
-/// `rgba(0, 0, 0, 64)` as its vector fallback.
-const MENU_BACKDROP: UiColor = UiColor::rgba(0, 0, 0, 64);
 /// `AbstractSelectionList`'s `menu_list_background` behind each column
 /// list, `rgba(0, 0, 0, 112)`.
 const LIST_BACKDROP: UiColor = UiColor::rgba(0, 0, 0, 112);
@@ -689,7 +686,11 @@ impl ResourcePacksState {
             if atlas.is_some_and(|a| a.has(bg)) {
                 out.sprite_scaled(frame.whole(), bg, frame.scale);
             } else {
-                out.fill_rect(frame.whole(), MENU_BACKDROP);
+                out.fill_gradient(
+                    frame.whole(),
+                    UiColor::rgba(16, 16, 16, 192),
+                    UiColor::rgba(16, 16, 16, 208),
+                );
             }
         }
         self.paint_header(frame, lang, out);
@@ -726,6 +727,7 @@ impl ResourcePacksState {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn paint_column(
         &self,
         frame: PackFrame,
@@ -830,6 +832,7 @@ impl ResourcePacksState {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn paint_row(
         &self,
         frame: PackFrame,
@@ -1841,9 +1844,11 @@ mod tests {
         // never the opaque stone fill the older layout painted.
         assert_eq!(
             list.commands.first(),
-            Some(&UiCommand::FillRect {
+            Some(&UiCommand::FillGradient {
                 rect: frame.whole(),
-                color: MENU_BACKDROP,
+                top: UiColor::rgba(16, 16, 16, 192),
+                bottom: UiColor::rgba(16, 16, 16, 208),
+                layer: crate::draw::UiRenderLayer::Gui,
             })
         );
         let scrims: Vec<&UiCommand> = list
@@ -2118,11 +2123,13 @@ mod tests {
         state.render_with_atlas(width, height, UiLang::En, Some(&atlas), &mut list);
         assert_eq!(
             list.commands.first(),
-            Some(&UiCommand::FillRect {
+            Some(&UiCommand::FillGradient {
                 rect: frame.whole(),
-                color: MENU_BACKDROP,
+                top: UiColor::rgba(16, 16, 16, 192),
+                bottom: UiColor::rgba(16, 16, 16, 208),
+                layer: crate::draw::UiRenderLayer::Gui,
             }),
-            "the title screen keeps renderMenuBackground's scrim"
+            "the title screen keeps Vanilla renderTransparentBackground gradient scrim"
         );
         assert!(
             uv_rects(&list).is_empty(),

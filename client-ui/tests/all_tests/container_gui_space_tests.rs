@@ -44,6 +44,7 @@ fn painted_panel(list: &UiDrawList) -> UiRect {
     match list.commands.get(1) {
         Some(
             UiCommand::FillRect { rect, .. }
+            | UiCommand::FillGradient { rect, .. }
             | UiCommand::BorderRect { rect, .. }
             | UiCommand::Sprite { rect, .. },
         ) => *rect,
@@ -219,6 +220,7 @@ fn painted_rects(list: &UiDrawList) -> Vec<UiRect> {
         .iter()
         .filter_map(|command| match command {
             UiCommand::FillRect { rect, .. }
+            | UiCommand::FillGradient { rect, .. }
             | UiCommand::BorderRect { rect, .. }
             | UiCommand::ProgressBar { rect, .. }
             | UiCommand::ItemIcon { rect, .. }
@@ -235,6 +237,7 @@ fn painted_geometry(list: &UiDrawList) -> Vec<(u8, UiRect)> {
         .iter()
         .map(|command| match command {
             UiCommand::FillRect { rect, .. } => (0, *rect),
+            UiCommand::FillGradient { rect, .. } => (6, *rect),
             UiCommand::BorderRect { rect, .. } => (1, *rect),
             UiCommand::ProgressBar { rect, .. } => (2, *rect),
             UiCommand::ItemIcon { rect, .. } => (3, *rect),
@@ -550,7 +553,7 @@ fn gameplay_overlays_scale_like_containers() {
     for (space, scale) in [(space1, 1u32), (space4, 4)] {
         let (lw, lh) = space.logical_size();
         let button =
-            space.to_device_rect(UiRect::new(lw as i32 / 2 - 48, lh as i32 / 2 + 12, 96, 20));
+            space.to_device_rect(UiRect::new(lw as i32 / 2 - 100, lh as i32 - 40, 200, 20));
         assert!(
             bed.click_device(
                 space,

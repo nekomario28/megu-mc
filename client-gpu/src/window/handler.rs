@@ -233,12 +233,14 @@ impl ApplicationHandler for GpuApp {
                         .active
                         .as_ref()
                         .map_or((0, 0), |a| (a.size.width, a.size.height));
-                    let action = self.ui.shader_packs.pointer_action(
-                        w,
-                        h,
-                        self.mouse_pos.0,
-                        self.mouse_pos.1,
-                    );
+                    let action =
+                        GuiSpace::from_physical(w as f32, h as f32, self.ui.effective_scale(h))
+                            .and_then(|space| {
+                                let (lw, lh) = space.logical_size();
+                                let (lx, ly) =
+                                    space.to_logical_point(self.mouse_pos.0, self.mouse_pos.1);
+                                self.ui.shader_packs.pointer_action(lw, lh, lx, ly)
+                            });
                     if let Some(action) = action {
                         let selection = self.ui.shader_packs.apply_action(action);
                         if let Some(selection) = selection {

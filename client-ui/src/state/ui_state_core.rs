@@ -70,7 +70,7 @@ impl UiState {
     /// live output width comes from `render_w`; before any render the width
     /// is unconstrained so pre-render callers keep a height-only answer.
     pub fn effective_scale(&self, height: u32) -> u32 {
-        megu_core::ui_contract::compute_gui_scale(
+        megu_core::ui_contract::compute_gui_scale_for_unicode(
             if self.render_w == 0 {
                 u32::MAX
             } else {
@@ -78,6 +78,7 @@ impl UiState {
             },
             height.max(1),
             u32::from(self.ui_scale),
+            self.settings.vanilla.force_unicode_font,
         )
     }
 

@@ -433,10 +433,10 @@ fn advancement_background_sprite(background: &str) -> &str {
 
 /// The tab's root node: `AdvancementTab.create` keys a tab off the root
 /// advancement, and only root displays carry the tab's icon and background.
-fn advancement_root<'a>(
-    adv: &'a AdvancementsState,
+fn advancement_root(
+    adv: &AdvancementsState,
     tab: AdvancementTab,
-) -> Option<&'a AdvancementNode> {
+) -> Option<&AdvancementNode> {
     adv.tab_nodes(tab)
         .into_iter()
         .map(|(_, node)| node)
@@ -701,7 +701,7 @@ fn format_statistic_value(value: i64) -> String {
         out.push('-');
     }
     for (i, ch) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i) % 3 == 0 {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(ch);

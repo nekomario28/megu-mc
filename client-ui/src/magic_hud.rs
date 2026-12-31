@@ -483,6 +483,7 @@ mod tests {
         for cmd in &list.commands {
             match cmd {
                 UiCommand::FillRect { rect, .. }
+                | UiCommand::FillGradient { rect, .. }
                 | UiCommand::BorderRect { rect, .. }
                 | UiCommand::ItemIcon { rect, .. }
                 | UiCommand::Sprite { rect, .. }

@@ -35,6 +35,7 @@ fn text_commands(commands: &[UiCommand]) -> Vec<&str> {
 fn command_bounds(command: &UiCommand) -> Option<UiRect> {
     match command {
         UiCommand::FillRect { rect, .. }
+        | UiCommand::FillGradient { rect, .. }
         | UiCommand::BorderRect { rect, .. }
         | UiCommand::ItemIcon { rect, .. }
         | UiCommand::Sprite { rect, .. }

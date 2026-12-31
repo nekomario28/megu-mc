@@ -671,22 +671,24 @@ fn pause_grid_uses_the_vanilla_quarter_vertical_alignment() {
         .find(|r| r.id == WidgetId::PauseBackToGame)
         .expect("pause back")
         .rect;
-    assert_eq!(back.y, 104);
-    assert_eq!(back, UiRect::new(218, 104, 204, 20));
+    // Vanilla 1.21.1 `PauseScreen` 5-row GridLayout at LH=360:
+    // total = 50 + (5*20 + 4*4) = 166; y0 = floor((360 - 166) * 0.25) = 48; first_btn_y = 98.
+    assert_eq!(back.y, 98);
+    assert_eq!(back, UiRect::new(218, 98, 204, 20));
     let options = ui
         .hit_regions
         .iter()
         .find(|r| r.id == WidgetId::PauseSettings)
         .expect("pause options")
         .rect;
-    assert_eq!(options.y, 104 + 2 * 24);
+    assert_eq!(options.y, 98 + 3 * 24);
     let quit = ui
         .hit_regions
         .iter()
         .find(|r| r.id == WidgetId::PauseSaveQuit)
         .expect("pause quit")
         .rect;
-    assert_eq!(quit.y, 104 + 3 * 24, "contiguous bottom row with no empty hole");
+    assert_eq!(quit.y, 98 + 4 * 24, "Vanilla 5-row PauseScreen bottom row");
 }
 
 #[test]

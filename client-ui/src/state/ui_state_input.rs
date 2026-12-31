@@ -82,6 +82,11 @@ impl UiState {
                     .iter()
                     .find(|r| r.contains(x, y))
                     .map(|r| r.id);
+                self.side_effects.cursor_shape = if self.hover.is_some_and(Self::is_widget_text_input) {
+                    super::ui_state::UiCursorShape::IBeam
+                } else {
+                    super::ui_state::UiCursorShape::Default
+                };
                 // A captured slider keeps the pointer for the whole drag
                 // (`Screen.mouseDragged`), even once it leaves the track's
                 // vertical bounds: the value follows `x` only.
@@ -135,6 +140,76 @@ impl UiState {
     pub fn pointer_up(&mut self, _x: i32, _y: i32) -> Vec<UiAction> {
         self.pointer_capture = None;
         Vec::new()
+    }
+
+    /// Clear per-step transient side effects (sounds and narration) while preserving
+    /// persistent pointer cursor shape and EditBox selection state.
+    pub fn clear_step_side_effects(&mut self) {
+        self.side_effects.sounds.clear();
+        self.side_effects.narration.clear();
+    }
+
+    /// `true` when `id` is an editable text input (`EditBox`).
+    pub(super) fn is_widget_text_input(id: WidgetId) -> bool {
+        id.is_text_field() || id == WidgetId::SingleplayerSearchField
+    }
+
+    /// Select all text inside the currently focused `EditBox` (`Ctrl+A`).
+    pub fn select_all_focused_text(&mut self) -> bool {
+        let has_text = if self.world_search_owns_typing() {
+            !self.singleplayer.search_text.is_empty()
+        } else {
+            self.focused_text_field_text().is_some_and(|t| !t.is_empty())
+        };
+        self.side_effects.text_selection_all = has_text;
+        has_text
+    }
+
+    /// Copy selected text from the currently focused `EditBox` (`Ctrl+C`), returning
+    /// `Some(UiAction::CopyText(...))` when a selection is active.
+    pub fn copy_selected_text(&self) -> Option<UiAction> {
+        if !self.side_effects.text_selection_all {
+            return None;
+        }
+        let text = if self.world_search_owns_typing() {
+            Some(self.singleplayer.search_text.clone())
+        } else {
+            self.focused_text_field_text()
+        }?;
+        if text.is_empty() {
+            None
+        } else {
+            Some(UiAction::CopyText(text))
+        }
+    }
+
+    /// Canonical Vanilla-style narration token (`<kind>:<label>`) for focus/click events.
+    pub(super) fn widget_narration(&self, id: WidgetId) -> Option<String> {
+        if Self::is_widget_text_input(id) {
+            return Some("edit_box:".to_string());
+        }
+        let kind = if Self::is_slider_track(id) { "slider" } else { "button" };
+        let resolve = |k: &str, fb: &str| -> String {
+            self.translations
+                .get(k)
+                .cloned()
+                .unwrap_or_else(|| fb.to_string())
+        };
+        let label = match id {
+            WidgetId::TitleSingleplayer => resolve("menu.singleplayer", "Singleplayer"),
+            WidgetId::TitleMultiplayer => resolve("menu.multiplayer", "Multiplayer"),
+            WidgetId::TitleSettings | WidgetId::PauseSettings => resolve("menu.options", "Options..."),
+            WidgetId::TitleQuit => resolve("menu.quit", "Quit Game"),
+            WidgetId::PauseBackToGame => resolve("menu.returnToGame", "Back to Game"),
+            WidgetId::PauseAdvancements => resolve("gui.advancements", "Advancements"),
+            WidgetId::PauseStatistics => resolve("gui.stats", "Statistics"),
+            WidgetId::PauseSaveQuit => resolve("menu.returnToMenu", "Save and Quit to Title"),
+            WidgetId::DeathRespawn => resolve("deathScreen.respawn", "Respawn"),
+            WidgetId::DeathTitleScreen => resolve("deathScreen.titleScreen", "Title Screen"),
+            WidgetId::SettingsDone => resolve("gui.done", "Done"),
+            other => format!("{other:?}"),
+        };
+        Some(format!("{kind}:{label}"))
     }
 
     /// Bridge from the [`crate::gamepad`] engine: feed one physical
@@ -356,9 +431,30 @@ impl UiState {
             // Click on empty space releases any text field and ends a drag.
             self.pointer_capture = None;
             self.unfocus_fields();
+            self.side_effects.text_selection_all = false;
+            self.side_effects.cursor_shape = super::ui_state::UiCursorShape::Default;
             return Vec::new();
         };
         self.focus_index = self.hit_regions.iter().position(|r| r.id == region.id);
+        let is_text = Self::is_widget_text_input(region.id);
+        self.side_effects.cursor_shape = if is_text {
+            super::ui_state::UiCursorShape::IBeam
+        } else {
+            super::ui_state::UiCursorShape::Default
+        };
+        self.side_effects.text_selection_all = false;
+        // Vanilla `AbstractWidget.playDownSound`: buttons/sliders emit `ui.button.click` (1.0, 0.25);
+        // `EditBox.playDownSound` is a no-op.
+        if !is_text {
+            self.side_effects.sounds.push(super::ui_state::UiSoundEffect {
+                event: "minecraft:ui.button.click",
+                pitch: 1.0,
+                volume: 0.25,
+            });
+        }
+        if let Some(narr) = self.widget_narration(region.id) {
+            self.side_effects.narration.push(narr);
+        }
         if !region.id.is_text_field() {
             self.unfocus_fields();
         }
@@ -706,12 +802,16 @@ impl UiState {
             }
         }
         if self.world_search_owns_typing() {
-            if !c.is_control()
-                && self.singleplayer.search_text.chars().count() < WORLD_SEARCH_FIELD_MAX_LEN
-            {
-                self.singleplayer.search_text.push(c);
-                // A narrowed list can leave the old offset past the end.
-                self.singleplayer.scroll = 0;
+            if !c.is_control() {
+                if self.side_effects.text_selection_all {
+                    self.singleplayer.search_text.clear();
+                    self.side_effects.text_selection_all = false;
+                }
+                if self.singleplayer.search_text.chars().count() < WORLD_SEARCH_FIELD_MAX_LEN {
+                    self.singleplayer.search_text.push(c);
+                    // A narrowed list can leave the old offset past the end.
+                    self.singleplayer.scroll = 0;
+                }
             }
             return Vec::new();
         }

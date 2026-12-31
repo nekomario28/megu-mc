@@ -534,9 +534,9 @@ impl GpuApp {
                     .live
                     .as_ref()
                     .is_some_and(|live| live.world.world_age > 0 && live.world.world_age % 6000 < 40);
-            let hud_widgets = megu_ui::hud_widgets::HudWidgetsRenderer::with_gui_scale(u32::from(
-                self.ui.settings.gui_scale,
-            ));
+            let hud_widgets = megu_ui::hud_widgets::HudWidgetsRenderer::with_gui_scale(
+                self.ui.effective_scale(h),
+            );
             let _ = hud_widgets.render_autosave_indicator(
                 autosave_active,
                 &self.ui.settings.vanilla,

@@ -65,14 +65,15 @@ fn japanese_chat_caret_uses_cjk_glyph_advance_and_scrolls() {
         .iter()
         .filter_map(|cmd| match cmd {
             UiCommand::FillRect { rect, .. }
-                if rect.w == 1 && rect.h == 7 && rect.y >= 220 => Some(rect.x),
+                if rect.w == 1 && (rect.h == 7 || rect.h == 8) && rect.y >= 220 => Some(rect.x),
             _ => None,
         })
         .max()
         .expect("chat caret fill missing");
     assert_eq!(cjk_caret, 16, "one CJK glyph must advance the caret by 12px from x=4");
 
-    ui.hud.chat_input.text = "いろはにほへとちりぬるをわかよたれそ".into();
+    // Full-width Vanilla chat bar at 320px fits ~25 CJK glyphs; 32 glyphs must scroll around the caret.
+    ui.hud.chat_input.text = "いろはにほへとちりぬるをわかよたれつねならむうゐのおくやまけふそ".into();
     ui.hud.chat_input.cursor = ui.hud.chat_input.char_count();
     let (draw, _) = layout_screen(&ui, 320, 240);
     let visible = draw

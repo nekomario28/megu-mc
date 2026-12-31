@@ -338,6 +338,7 @@ impl LiveSession {
             PlayEvent::BundleDelimiter => {}
             PlayEvent::StartConfiguration => {}
             PlayEvent::UpdateTags { .. } => {}
+            // Unknown/unmodeled wire IDs are already recorded via `S2cUnmodeled` in `client-app/src/protocol.rs`.
             PlayEvent::Other(..) => {}
         }
         Ok(())

@@ -722,13 +722,17 @@ impl GpuRenderer {
         // fed, so every entry point (window, capture, offscreen composed)
         // draws the same overlay set for the active style.
         let overlay = gameplay_overlay_for_style(self.visual_style, self.gameplay_screen_overlay);
-        self.textured_overlay_pass.encode(
+        let [fx, fy, fz] = self.frame_camera_forward;
+        let yaw_deg = (-fx).atan2(fz).to_degrees();
+        let pitch_deg = (-fy).clamp(-1.0, 1.0).asin().to_degrees();
+        self.textured_overlay_pass.encode_with_water_uv_offset(
             encoder,
             target,
             width,
             height,
             &overlay,
             self.spyglass_alpha,
+            [-yaw_deg / 64.0, pitch_deg / 64.0],
         );
     }
 

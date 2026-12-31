@@ -341,9 +341,15 @@ fn book_editor_separates_edit_signing_and_written_modes_with_real_buttons() {
     assert_eq!(book.press_enter(), None, "Enter in page body must not save");
     assert_eq!(book.pages[0], "A\n");
 
-    // Every explicit control has a distinct shared draw/hit-test rectangle.
+    // Every visible control in Edit mode has a distinct shared draw/hit-test rectangle
+    // (Vanilla `BookEditScreen` swaps `Done` and `Cancel` at `(w/2 + 2, 196, 98, 20)` across modes).
     let mut rects = Vec::new();
-    for button in BookEditorButton::ALL {
+    for button in [
+        BookEditorButton::PrevPage,
+        BookEditorButton::NextPage,
+        BookEditorButton::Sign,
+        BookEditorButton::Done,
+    ] {
         let rect = book.button_rect(button, 640, 360);
         for other in &rects {
             assert!(!rect.intersects(*other), "{button:?} rect overlaps");

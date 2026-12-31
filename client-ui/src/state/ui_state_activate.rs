@@ -92,6 +92,10 @@ impl UiState {
             .map(|i| (i as i32 + dir).rem_euclid(n))
             .unwrap_or(if dir >= 0 { 0 } else { n - 1 });
         self.focus_index = Some(i as usize);
+        let wid = self.hit_regions[i as usize].id;
+        if let Some(narr) = self.widget_narration(wid) {
+            self.side_effects.narration.push(narr);
+        }
     }
 
     pub(super) fn arrow_adjust(&mut self, dir: i32) -> Vec<UiAction> {

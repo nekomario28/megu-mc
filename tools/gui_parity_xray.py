@@ -924,9 +924,80 @@ def run_xray() -> dict[str, Any]:
         if not re.search(pattern, text):
             findings.append(Finding("F_INTERACTION", "container_clicks", label, True, False, rel))
 
+    # ------------------------------------------------------------------
+    # Cat G: Runtime Scale / Slot-Interior / Overlay Bounds Parity
+    # ------------------------------------------------------------------
+    hud_rel = "client-gpu/src/window/hud.rs"
+    screens_mod_rel = "client-gpu/src/window/screens/mod.rs"
+    env_rel = "client-gpu/src/world_env_pass.rs"
+    hud_text = _read_megu(hud_rel)
+    screens_mod_text = _read_megu(screens_mod_rel)
+    env_text = _read_megu(env_rel)
+
+    # G1: Container slot highlight must use 16x16 interior + GuiOverlay fill (not BorderRect)
+    checks_total += 1
+    if not re.search(r"fill_gradient_layer\(slot_inner,\s*highlight,\s*highlight,\s*UiRenderLayer::GuiOverlay\)", cs_text):
+        findings.append(
+            Finding(
+                "G_SCALE_BOUNDS",
+                "container_slots",
+                "slot_highlight_interior_16x16",
+                "16x16",
+                "18x18_or_missing",
+                cs_rel,
+                note="Vanilla AbstractContainerScreen.renderSlotHighlight uses 16x16 interior at (slot.x, slot.y)",
+            )
+        )
+
+    # G2: HudWidgetsRenderer::with_gui_scale must not receive raw settings.gui_scale (0=Auto)
+    checks_total += 1
+    if re.search(r"HudWidgetsRenderer::with_gui_scale\(\s*u32::from\(\s*self\.ui\.settings\.gui_scale", screens_mod_text):
+        findings.append(
+            Finding(
+                "G_SCALE_BOUNDS",
+                "hud_widgets",
+                "effective_gui_scale_resolved",
+                "self.ui.effective_scale(h)",
+                "raw settings.gui_scale (0=Auto)",
+                screens_mod_rel,
+            )
+        )
+
+    # G3: ShaderPacksScreen overlay must project through GuiSpace, not raw physical (w, h)
+    checks_total += 1
+    if re.search(r"shader_packs\.render_with_atlas\(\s*w,\s*h,", hud_text):
+        findings.append(
+            Finding(
+                "G_SCALE_BOUNDS",
+                "shader_packs",
+                "gui_space_projection",
+                "space.logical_size() + space.project()",
+                "raw physical (w, h)",
+                hud_rel,
+            )
+        )
+
+    # G4: Underwater overlay alpha must match Vanilla ScreenEffectRenderer.renderWater (0.1)
+    checks_total += 1
+    m_water_alpha = re.search(r"underwater\.a\s*\*\s*overlay\.effects_a\.z\s*\*\s*([0-9.]+)", env_text)
+    if m_water_alpha and abs(float(m_water_alpha.group(1)) - 0.1) > 0.02:
+        findings.append(
+            Finding(
+                "G_SCALE_BOUNDS",
+                "screen_effects",
+                "underwater_overlay_alpha",
+                0.1,
+                float(m_water_alpha.group(1)),
+                f"{env_rel}:{_find_line(env_text, 'underwater.a')}",
+                note="Vanilla ScreenEffectRenderer.renderWater uses alpha 0.1f",
+            )
+        )
+
     errors = [f for f in findings if f.severity == "ERROR"]
     warns = [f for f in findings if f.severity == "WARN"]
     return {
+        "role": "auxiliary_static_lint",
+        "is_parity_proof": False,
         "ok": len(errors) == 0,
         "checks_total": checks_total,
         "error_count": len(errors),
@@ -946,11 +1017,11 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(rep, indent=2))
     else:
         print(
-            f"=== GUI PARITY X-RAY (Vanilla 1.21.1 .java vs Megu) | "
+            f"=== AUXILIARY STATIC GUI LINT (NOT parity proof; use `tools/megu gui-parity all`) | "
             f"checks={rep['checks_total']} errors={rep['error_count']} warns={rep['warn_count']} ==="
         )
         if not rep["findings"]:
-            print("ALL CHECKS MATCH VANILLA 1.21.1")
+            print("NO STATIC LINT FINDINGS (NOT A VANILLA PARITY PROOF — UNOBSERVED SEMANTICS/PIXELS ARE UNKNOWN)")
         else:
             for f in rep["findings"]:
                 note = f"  ({f['note']})" if f.get("note") else ""

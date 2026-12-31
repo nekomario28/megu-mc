@@ -23,6 +23,7 @@ fn overlaps(a: UiRect, b: UiRect) -> bool {
 fn command_rect(command: &UiCommand) -> Option<UiRect> {
     match command {
         UiCommand::FillRect { rect, .. }
+        | UiCommand::FillGradient { rect, .. }
         | UiCommand::BorderRect { rect, .. }
         | UiCommand::ProgressBar { rect, .. }
         | UiCommand::ItemIcon { rect, .. }

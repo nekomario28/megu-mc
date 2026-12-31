@@ -67,6 +67,12 @@ impl<'a> Ctx<'a> {
         }
     }
 
+    pub(crate) fn fill_gradient(&mut self, x: i32, y: i32, w: i32, h: i32, top: UiColor, bottom: UiColor) {
+        if let Some(r) = self.vis(lr(x, y, w, h)) {
+            self.list.fill_gradient(self.phys(r), top, bottom);
+        }
+    }
+
     pub(crate) fn border(&mut self, x: i32, y: i32, w: i32, h: i32, color: UiColor) {
         if let Some(r) = self.vis(lr(x, y, w, h)) {
             self.list
@@ -525,6 +531,9 @@ impl<'a> Ctx<'a> {
             return;
         }
         let (x, y, w, h) = (r.x, r.y, r.w as i32, r.h as i32);
+        // Vanilla `EditBox`: clip background, text, and `RenderType.guiTextHighlight()`
+        // selection box to the widget bounds.
+        self.list.push_scissor(self.phys(r));
         let sprite = if focused {
             megu_core::ui_contract::SpriteId::TextFieldHighlighted
         } else {
@@ -566,7 +575,18 @@ impl<'a> Ctx<'a> {
             let max_px = (w - 2 * pad).max(0) as usize;
             let clipped = crate::draw::first_px(&shown, max_px);
             self.text(x + pad, ty, 1, UiColor::rgb(0xE0, 0xE0, 0xE0), clipped);
+            if focused && self.state.side_effects.text_selection_all && !content.is_empty() {
+                // Vanilla `EditBox.renderHighlight`: `fill(RenderType.guiTextHighlight(), ..., -16776961)`.
+                let sel_w = ((content.chars().count() as i32) * 6).max(6).min((w - 8).max(0));
+                self.list.fill_gradient_layer(
+                    self.phys(lr(x + 4, y + 5, sel_w, 10)),
+                    UiColor::rgba(0, 0, 255, 255),
+                    UiColor::rgba(0, 0, 255, 255),
+                    crate::draw::UiRenderLayer::GuiTextHighlight,
+                );
+            }
         }
+        self.list.pop_scissor();
         self.region(id, r);
     }
 
@@ -582,7 +602,8 @@ impl<'a> Ctx<'a> {
                     .sprite_scaled(self.phys(r), sprite, self.s.max(1) as u32);
             }
         } else {
-            self.fill(0, 0, self.w, self.h, UiColor::rgba(0, 0, 0, 64));
+            // Vanilla `Screen.renderTransparentBackground`: `fillGradient(0, 0, w, h, -1072689136, -804253680)`.
+            self.fill_gradient(0, 0, self.w, self.h, UiColor::rgba(16, 16, 16, 192), UiColor::rgba(16, 16, 16, 208));
         }
     }
 

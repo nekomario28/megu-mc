@@ -758,10 +758,8 @@ mod tests {
             cache.update_layer(layer, &list, 32, 32, &icons, &sprites);
         }
         cache.begin_frame(&bus);
-        let mut other = Vec::new();
-        other.push(UiVertex::default());
-        let mut other_indices = Vec::new();
-        other_indices.push(0u32);
+        let other = vec![UiVertex::default()];
+        let other_indices = vec![0u32];
         let adopted = {
             let (vertices, indices) = cache.composite();
             let adopted = with_composite_upload(vertices, indices, |raw, census| {

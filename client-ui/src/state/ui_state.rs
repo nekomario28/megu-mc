@@ -19,9 +19,40 @@ use megu_core::crash_report::CrashContext;
 use megu_core::i18n::I18nCatalog;
 use std::collections::HashMap;
 
+/// Host cursor shape requested by the active UI widget under the pointer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UiCursorShape {
+    #[default]
+    Default,
+    IBeam,
+}
+
+/// Sound event triggered by a UI widget interaction (Vanilla `AbstractWidget.playDownSound`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct UiSoundEffect {
+    pub event: &'static str,
+    pub pitch: f32,
+    pub volume: f32,
+}
+
+/// Observable side effects emitted by [`UiState`] during input handling.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct UiSideEffects {
+    /// Sounds triggered during the current input step (e.g. `minecraft:ui.button.click`).
+    pub sounds: Vec<UiSoundEffect>,
+    /// Pointer cursor shape requested by the hovered/active widget.
+    pub cursor_shape: UiCursorShape,
+    /// Accessibility narration messages emitted during the current input step.
+    pub narration: Vec<String>,
+    /// Whether the currently focused `EditBox` has an active select-all highlight (`Ctrl+A`).
+    pub text_selection_all: bool,
+}
+
 /// The whole client UI state machine.
 #[derive(Clone, Debug)]
 pub struct UiState {
+    /// Observable side effects (sounds, cursor shape, narration, EditBox selection).
+    pub side_effects: UiSideEffects,
     /// Runtime-provided vanilla or mod translation overrides.
     pub translations: HashMap<String, String>,
     /// Selectable locales shown in `LanguageSelectScreen` (all 145 Vanilla
@@ -287,6 +318,7 @@ impl Default for UiState {
         // `Reset All` and conflict detection all see them.
         keybinds.register_mods(&megu_keybind_descriptors());
         Self {
+            side_effects: UiSideEffects::default(),
             translations: HashMap::new(),
             available_locales: AvailableLocale::builtin_defaults(),
             creative_inventory: crate::creative_screen::CreativeInventoryState::default(),

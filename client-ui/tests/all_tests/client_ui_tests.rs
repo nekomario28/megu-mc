@@ -130,6 +130,7 @@ fn assert_draws_within_viewport(list: &UiDrawList, w: u32, h: u32) {
     for cmd in &list.commands {
         match cmd {
             UiCommand::FillRect { rect, .. }
+            | UiCommand::FillGradient { rect, .. }
             | UiCommand::BorderRect { rect, .. }
             | UiCommand::ItemIcon { rect, .. }
             | UiCommand::Sprite { rect, .. }
@@ -496,12 +497,12 @@ fn title_panorama_flag_swaps_opaque_gradient_for_vignette() {
     };
 
     // Fallback without live panorama: draws the translucent Vanilla 1.21.1
-    // `menu_background` scrim (`rgba(0, 0, 0, 64)`), never an opaque wall.
+    // `Screen.renderTransparentBackground` gradient (`0xC0101010 -> 0xD0101010`), never an opaque wall.
     let list = ui.render(w, h);
     assert!(list.commands.iter().any(|cmd| matches!(
         cmd,
-        UiCommand::FillRect { rect, color }
-            if rect.x == 0 && rect.w == w && color.a > 0 && color.a < 255
+        UiCommand::FillGradient { rect, top, bottom, .. }
+            if rect.x == 0 && rect.w == w && top.a > 0 && top.a < 255 && bottom.a > 0 && bottom.a < 255
     )));
 
     // Live panorama: Vanilla `TitleScreen.renderBackground` is empty — zero
@@ -511,7 +512,8 @@ fn title_panorama_flag_swaps_opaque_gradient_for_vignette() {
     assert_eq!(opaque_full_width(&list), 0);
     assert!(!list.commands.iter().any(|cmd| matches!(
         cmd,
-        UiCommand::FillRect { rect, .. } if rect.x == 0 && rect.w == w
+        UiCommand::FillRect { rect, .. } | UiCommand::FillGradient { rect, .. }
+            if rect.x == 0 && rect.w == w
     )));
     assert_hit_regions_within_viewport(&ui.hit_regions, w, h);
     assert!(

@@ -13,9 +13,12 @@ pub struct BedSleepOverlay {
     pub visible: bool,
 }
 impl BedSleepOverlay {
-    /// The leave-bed control at this GUI-unit viewport.
+    /// Vanilla 1.21.1 `InBedChatScreen.init:25`: `bounds(width / 2 - 100, height - 40, 200, 20)`.
     fn button_rect(w: u32, h: u32) -> UiRect {
-        UiRect::new(w as i32 / 2 - 48, h as i32 / 2 + 12, 96, 20)
+        let bw = 200.min((w as i32 - 8).max(48));
+        let bx = (w as i32 - bw) / 2;
+        let by = (h as i32 - 40).max(4);
+        UiRect::new(bx, by, bw as u32, 20)
     }
     /// Returns true when the GUI-unit pointer is over the leave-bed control;
     /// all other input can be passed through to chat/gameplay by the host.
@@ -162,8 +165,9 @@ impl Default for BookEditorState {
 }
 
 impl BookEditorState {
-    const PANEL_W: i32 = 244;
-    const PANEL_H: i32 = 196;
+    // Vanilla 1.21.1 `BookViewScreen` / `BookEditScreen`: 192x192 parchment at `((w - 192) / 2, 2)`.
+    const PANEL_W: i32 = 192;
+    const PANEL_H: i32 = 192;
 
     pub fn new(slot: i16) -> Self {
         Self {
@@ -361,49 +365,60 @@ impl BookEditorState {
     }
 
     pub fn panel_rect(&self, w: u32, h: u32) -> UiRect {
-        let pw = (w as i32 - 8).clamp(160.min(w as i32), Self::PANEL_W).max(1);
-        let ph = (h as i32 - 8).clamp(96.min(h as i32), Self::PANEL_H).max(1);
+        let pw = (w as i32).min(Self::PANEL_W).max(1);
+        let ph = (h as i32).min(Self::PANEL_H).max(1);
         UiRect::new(
             (w as i32 - pw) / 2,
-            (h as i32 - ph) / 2,
+            2.min((h as i32 - ph).max(0)),
             pw as u32,
             ph as u32,
         )
     }
 
-    /// Exact rectangle shared by drawing and hit-testing for `button`.
+    /// Exact Vanilla 1.21.1 button rectangles (`BookViewScreen.java:93,97-100`,
+    /// `BookEditScreen.java:120-135`), shared by drawing and hit-testing.
     pub fn button_rect(&self, button: BookEditorButton, w: u32, h: u32) -> UiRect {
         let panel = self.panel_rect(w, h);
-        let y = panel.bottom() - 22;
-        let inner = (panel.w as i32 - 16).max(60);
-        let gap = 4;
-        // 5 buttons with slightly wider Cancel so Japanese "キャンセル" never clips.
-        let weights: [i32; 5] = [16, 16, 18, 18, 26];
-        let total_w: i32 = weights.iter().sum();
-        let avail = (inner - gap * 4).max(20);
-        let idx = match button {
-            BookEditorButton::PrevPage => 0,
-            BookEditorButton::NextPage => 1,
-            BookEditorButton::Done => 2,
-            BookEditorButton::Sign => 3,
-            BookEditorButton::Cancel => 4,
-        };
-        let mut x = panel.x + 8;
-        for &wt in &weights[..idx] {
-            x += (avail * wt) / total_w + gap;
+        let cx = w as i32 / 2;
+        let footer_y = 196.min((h as i32 - 22).max(panel.bottom()));
+        let page_y = (panel.y + 157).min((panel.bottom() - 15).max(panel.y));
+        match button {
+            BookEditorButton::PrevPage => UiRect::new(panel.x + 43, page_y, 23, 13),
+            BookEditorButton::NextPage => UiRect::new(panel.x + 116, page_y, 23, 13),
+            BookEditorButton::Done => {
+                if self.is_read_only() {
+                    let bw = 200.min((w as i32 - 8).max(48));
+                    UiRect::new(cx - bw / 2, footer_y, bw as u32, 20)
+                } else {
+                    UiRect::new(cx + 2, footer_y, 98, 20)
+                }
+            }
+            BookEditorButton::Sign => UiRect::new(cx - 100, footer_y, 98, 20),
+            BookEditorButton::Cancel => UiRect::new(cx + 2, footer_y, 98, 20),
         }
-        let width = if idx == 4 {
-            (panel.right() - 8 - x).max(16)
-        } else {
-            ((avail * weights[idx]) / total_w).max(16)
-        };
-        UiRect::new(x, y, width as u32, 16)
     }
 
     pub fn hit_test_button(&self, x: i32, y: i32, w: u32, h: u32) -> Option<BookEditorButton> {
-        BookEditorButton::ALL
-            .into_iter()
-            .find(|button| self.button_rect(*button, w, h).contains(x, y))
+        let candidates: &[BookEditorButton] = if self.is_read_only() {
+            &[
+                BookEditorButton::PrevPage,
+                BookEditorButton::NextPage,
+                BookEditorButton::Done,
+            ]
+        } else if self.mode == BookEditorMode::Signing {
+            &[BookEditorButton::Sign, BookEditorButton::Cancel]
+        } else {
+            &[
+                BookEditorButton::PrevPage,
+                BookEditorButton::NextPage,
+                BookEditorButton::Sign,
+                BookEditorButton::Done,
+            ]
+        };
+        candidates
+            .iter()
+            .copied()
+            .find(|&button| self.button_rect(button, w, h).contains(x, y))
     }
 
     /// [`Self::hit_test_button`] with the physical pointer — the book panel is
@@ -427,6 +442,7 @@ impl BookEditorState {
         space.to_device_rect(self.panel_rect(w, h))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_button(
         &self,
         out: &mut UiDrawList,
@@ -483,12 +499,16 @@ impl BookEditorState {
         out: &mut UiDrawList,
     ) {
         let r = self.panel_rect(w, h);
-        out.fill_rect(UiRect::new(0, 0, w, h), UiColor::rgba(0, 0, 0, 120));
+        // Vanilla `BookViewScreen` / `BookEditScreen`: `Screen.renderTransparentBackground` gradient
+        out.fill_gradient(
+            UiRect::new(0, 0, w, h),
+            UiColor::rgba(16, 16, 16, 192),
+            UiColor::rgba(16, 16, 16, 208),
+        );
         let book_uv = atlas.and_then(|a| a.named_sprite(gui_texture_ids::BOOK));
         let parchment = book_uv.is_some();
         if let Some(uv) = book_uv {
-            let page_frame = UiRect::new(r.x, r.y, r.w, r.h.saturating_sub(30));
-            out.texture_uv(page_frame, uv);
+            out.texture_uv(r, uv);
         } else {
             out.fill_rect(r, palette::PANEL);
             out.border_rect(r, palette::PANEL_BORDER, 1);
@@ -583,55 +603,69 @@ impl BookEditorState {
 
         let signing = self.mode == BookEditorMode::Signing;
         let written = self.mode == BookEditorMode::Written;
-        self.draw_button(
-            out,
-            w,
-            h,
-            BookEditorButton::PrevPage,
-            tr(lang, "Prev", "前へ"),
-            self.page > 0,
-            atlas,
-        );
-        self.draw_button(
-            out,
-            w,
-            h,
-            BookEditorButton::NextPage,
-            tr(lang, "Next", "次へ"),
-            if written {
-                self.page + 1 < self.pages.len()
-            } else {
-                self.page + 1 < 100
-            },
-            atlas,
-        );
-        self.draw_button(
-            out,
-            w,
-            h,
-            BookEditorButton::Done,
-            tr(lang, "Done", "完了"),
-            true,
-            atlas,
-        );
-        self.draw_button(
-            out,
-            w,
-            h,
-            BookEditorButton::Sign,
-            tr(lang, "Sign", "署名"),
-            !written && (!signing || !self.title.is_empty()),
-            atlas,
-        );
-        self.draw_button(
-            out,
-            w,
-            h,
-            BookEditorButton::Cancel,
-            tr(lang, "Cancel", "キャンセル"),
-            true,
-            atlas,
-        );
+        if !signing {
+            self.draw_button(
+                out,
+                w,
+                h,
+                BookEditorButton::PrevPage,
+                tr(lang, "Prev", "前へ"),
+                self.page > 0,
+                atlas,
+            );
+            self.draw_button(
+                out,
+                w,
+                h,
+                BookEditorButton::NextPage,
+                tr(lang, "Next", "次へ"),
+                if written {
+                    self.page + 1 < self.pages.len()
+                } else {
+                    self.page + 1 < 100
+                },
+                atlas,
+            );
+            self.draw_button(
+                out,
+                w,
+                h,
+                BookEditorButton::Done,
+                tr(lang, "Done", "完了"),
+                true,
+                atlas,
+            );
+            if !written {
+                self.draw_button(
+                    out,
+                    w,
+                    h,
+                    BookEditorButton::Sign,
+                    tr(lang, "Sign", "署名"),
+                    true,
+                    atlas,
+                );
+            }
+        } else {
+            self.draw_button(
+                out,
+                w,
+                h,
+                BookEditorButton::Sign,
+                tr(lang, "Sign and Close", "署名して閉じる"),
+                !self.title.is_empty(),
+                atlas,
+            );
+            self.draw_button(
+                out,
+                w,
+                h,
+                BookEditorButton::Cancel,
+                tr(lang, "Cancel", "キャンセル"),
+                true,
+                atlas,
+            );
+        }
     }
 
     /// [`Self::render`] projected to device pixels through the coordinate

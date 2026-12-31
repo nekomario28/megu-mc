@@ -409,7 +409,9 @@ fn multiplayer_server_form(
     ctx.ctext(cx, 17, 1, pal::TEXT, ctx.vtr(title_key, title_en, title_ja));
     let fw = 200.min(ctx.w - 16).max(80);
     let x0 = cx - fw / 2;
-    let btn1_y = (ctx.h / 4 + 108).min((ctx.h - 48).max(114));
+    // Vanilla 1.21.1 `EditServerScreen.init:48-49`: `h / 4 + 96 + 18` (= `h / 4 + 114`)
+    // and `h / 4 + 120 + 18` (= `h / 4 + 138`).
+    let btn1_y = (ctx.h / 4 + 114).min((ctx.h - 46).max(114));
     let addr_field_y = 106.min((btn1_y - 30).max(74));
     let addr_label_y = (addr_field_y - 12).max(62);
     let name_field_y = 66.min((addr_label_y - 24).max(38));
