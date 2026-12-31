@@ -18,6 +18,7 @@ from .extract_v2 import format_preflight_report, preflight_extract
 from .gate import detect_changed_files, run_gate, run_preflight
 from .index import compute_extract_plan, load_or_update_index, locate_symbols, slice_target
 from .oracle import run_catalog, run_doctor, run_oracle
+from .ledger import DOMAINS as LEDGER_DOMAINS, run_ledger_cli
 from .perf import run_perf
 from .playability_xray import run_playability_xray
 from .ratify import run_ratify
@@ -230,7 +231,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_st.add_argument("--area", default=None, help="Filter to one directory/crate prefix")
     p_st.add_argument("--groups", action="store_true", help="Bucket uncommitted files into logical commit groups")
 
+    p_led = sub.add_parser("ledger", help="Unified 8-domain x T0-T3 3-valued Coverage Ledger + Differences Registry (<=25 lines)")
+    p_led.add_argument("--domain", choices=["all", *LEDGER_DOMAINS], default="all")
+    p_led.add_argument("--save-baseline", action="store_true", help="Pin snapshot to .megu-index/baselines/ledger_baseline.json")
+    p_led.add_argument("--baseline", default=None, help="Compare delta against an explicit baseline JSON path")
+    p_led.add_argument("--check-registry", action="store_true", help="Validate specs/differences_registry.json only")
+    p_led.add_argument("--strict", action="store_true", help="Exit non-zero on any DIFF or unregistered diff")
+    p_led.add_argument("--json", action="store_true")
+
     p_gp = sub.add_parser("gui-parity", help="3-Tier Warm Vanilla 1.21.1 GUI differential parity engine (ledger, diff, mutate, fuzz, triage, compare, pixel, bug-bundle, probe-pixel)")
+    p_rp = sub.add_parser("render-parity", help="3D Render & 2D Texture/Model differential parity engine (blocks/items/9-slice/models/culling/lighting + mutations)")
+    p_rp.add_argument("--strict", action="store_true")
+    p_rp.add_argument("--json", action="store_true")
+    p_rp.add_argument("--no-mutate", action="store_true")
+    p_rp.add_argument("--out", default="/data/tmp/megu-render-parity-report.json")
     p_gp.add_argument("action", choices=["ledger", "diff", "mutate", "fuzz", "all", "triage", "compare", "pixel", "bug-bundle", "probe-pixel"])
     p_gp.add_argument("--suite", default="all", help="Scenario suite: required | pairwise | boundary | menus | screens | all")
     p_gp.add_argument("--refresh-vanilla", action="store_true")
@@ -428,6 +442,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         return run_ctx_cli(args)
     if sc == "status":
         return run_status_cli(args)
+    if sc == "ledger":
+        return run_ledger_cli(args)
+    if sc == "render-parity":
+        import subprocess
+        import sys
+        from pathlib import Path
+        script = Path(__file__).resolve().parent.parent / "render_parity" / "runner.py"
+        cmd = [sys.executable, str(script), "--out", args.out]
+        if args.strict:
+            cmd.append("--strict")
+        if args.json:
+            cmd.append("--json")
+        if args.no_mutate:
+            cmd.append("--no-mutate")
+        return subprocess.run(cmd, check=False).returncode
     if sc == "gui-parity":
         import subprocess
         import sys
