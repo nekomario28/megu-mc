@@ -90,7 +90,7 @@ mod tests {
         assert_eq!(flat.len(), 4);
         assert_eq!(flat[2].1, UiRect::new(165, 332, 150, 20));
         let exp = render_world_subscreen("experiments", 640, 360, &mut dl).unwrap();
-        assert_eq!(exp[0].1, UiRect::new(166, 333, 150, 20));
-        assert_eq!(exp[1].1, UiRect::new(324, 333, 150, 20));
+        assert_eq!(exp[0].1, UiRect::new(166, 334, 150, 20));
+        assert_eq!(exp[1].1, UiRect::new(324, 334, 150, 20));
     }
 }

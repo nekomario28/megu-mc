@@ -1578,3 +1578,29 @@ pub(in crate::window) fn transition_to_ui_screen_clears_all_competing_modals() {
         );
     }
 }
+
+#[test]
+fn f3_gamemode_switcher_and_debug_charts_render_in_live_build_screen_ui() {
+    let (mut app, _rx) = creative_app();
+    app.ui.screen = Screen::InGameHud;
+    app.ui.hud.hud_hidden = false;
+
+    assert!(app.build_screen_ui([1280, 720], None));
+    let baseline_cmds = app.ui_draw_list.commands.len();
+
+    // F3+F4 opens GameModeSwitcherScreen live through `vanilla_screens::gameplay`
+    app.input_router.debug_chords.gamemode_switcher = Some(DebugGameMode::Creative);
+    assert!(app.build_screen_ui([1280, 720], None));
+    let gms_cmds = app.ui_draw_list.commands.len();
+    assert!(gms_cmds > baseline_cmds, "F3+F4 GameModeSwitcher must emit draw commands");
+
+    // F3+2 + F3+3 render Fps/Tps/Ping/Bandwidth charts live through `vanilla_components::debug_charts`
+    app.input_router.debug_chords.gamemode_switcher = None;
+    app.input_router.debug_chords.fps_tps_chart = true;
+    app.input_router.debug_chords.net_chart = true;
+    assert!(app.build_screen_ui([1280, 720], None));
+    assert!(
+        app.ui_draw_list.commands.len() > baseline_cmds + 40,
+        "F3+2/F3+3 telemetry charts must emit backdrop + sample bars"
+    );
+}

@@ -14,7 +14,7 @@ pub mod dialogs;
 pub mod gameplay;
 pub mod world_subscreens;
 
-use crate::draw::{UiColor, UiDrawList, UiRect, UiRenderLayer};
+use crate::draw::{UiColor, UiCommand, UiDrawList, UiRect, UiRenderLayer};
 use crate::vanilla_components::debug_charts::{DebugChartKind, DebugChartRenderer};
 use crate::vanilla_components::tabs::{GridLayoutTab, TabNavigationBar};
 use crate::vanilla_components::{
@@ -37,19 +37,70 @@ pub fn render_transparent_background(w: u32, h: u32, list: &mut UiDrawList) {
 }
 
 /// Vanilla `HeaderAndFooterLayout` single centered 200×20 footer button rect.
+/// `AbstractLayout$AbstractChildWrapper.setY` computes `Math.round(0.5f * (33 - 20)) = 7`,
+/// placing the button at `h - 33 + 7 = h - 26`.
 #[inline]
 pub fn header_footer_single_btn(w: u32, h: u32) -> UiRect {
-    UiRect::new(w as i32 / 2 - 100, h as i32 - 27, 200, 20)
+    UiRect::new(w as i32 / 2 - 100, h as i32 - 26, 200, 20)
 }
 
 /// Vanilla `HeaderAndFooterLayout` horizontal 2-button footer (150px each, 8px spacing).
 #[inline]
 pub fn header_footer_two_btns(w: u32, h: u32) -> (UiRect, UiRect) {
-    let y = h as i32 - 27;
+    let y = h as i32 - 26;
     (
         UiRect::new(w as i32 / 2 - 154, y, 150, 20),
         UiRect::new(w as i32 / 2 + 4, y, 150, 20),
     )
+}
+
+/// Projects a logical-pixel `UiDrawList` into physical pixels at `scale` and appends it to `dst`.
+pub fn append_scaled_logical_draw_list(logical: &UiDrawList, scale: u32, dst: &mut UiDrawList) {
+    let s = scale.max(1);
+    let si = s as i32;
+    let scale_rect = |r: UiRect| UiRect::new(r.x * si, r.y * si, r.w * s, r.h * s);
+    for (ci, cmd) in logical.commands.iter().enumerate() {
+        let clip = logical.command_clip(ci).map(scale_rect);
+        let mapped = match cmd {
+            UiCommand::FillRect { rect, color } => UiCommand::FillRect { rect: scale_rect(*rect), color: *color },
+            UiCommand::FillGradient { rect, top, bottom, layer } => UiCommand::FillGradient {
+                rect: scale_rect(*rect),
+                top: *top,
+                bottom: *bottom,
+                layer: *layer,
+            },
+            UiCommand::BorderRect { rect, color, thickness } => UiCommand::BorderRect {
+                rect: scale_rect(*rect),
+                color: *color,
+                thickness: (*thickness).max(1) * s,
+            },
+            UiCommand::Text { x, y, scale: ts, color, text, shadow } => UiCommand::Text {
+                x: *x * si,
+                y: *y * si,
+                scale: (*ts).max(1) * s,
+                color: *color,
+                text: text.clone(),
+                shadow: *shadow,
+            },
+            UiCommand::Sprite { rect, sprite, scale: ss } => UiCommand::Sprite {
+                rect: scale_rect(*rect),
+                sprite: *sprite,
+                scale: *ss * s,
+            },
+            UiCommand::ItemIcon { rect, item_id } => UiCommand::ItemIcon {
+                rect: scale_rect(*rect),
+                item_id: item_id.clone(),
+            },
+            UiCommand::ProgressBar { rect, fraction, fill, back, border } => UiCommand::ProgressBar {
+                rect: scale_rect(*rect),
+                fraction: *fraction,
+                fill: *fill,
+                back: *back,
+                border: *border,
+            },
+        };
+        dst.push_with_clip(mapped, clip);
+    }
 }
 
 /// Unified renderer for any Vanilla 1.21.1 screen or widget probe key.

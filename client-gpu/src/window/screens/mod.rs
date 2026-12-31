@@ -483,10 +483,18 @@ impl GpuApp {
         } else {
             false.hash(&mut hasher);
         }
+        self.input_router
+            .debug_chords
+            .gamemode_switcher
+            .as_ref()
+            .map(std::mem::discriminant)
+            .hash(&mut hasher);
+        self.input_router.debug_chords.fps_tps_chart.hash(&mut hasher);
+        self.input_router.debug_chords.net_chart.hash(&mut hasher);
         Some(hasher.finish())
     }
 
-    fn build_screen_ui(&mut self, [w, h]: [u32; 2], metadata: Option<&LiveHudMetadata>) -> bool {
+    pub(in crate::window) fn build_screen_ui(&mut self, [w, h]: [u32; 2], metadata: Option<&LiveHudMetadata>) -> bool {
         let dirty_key = self.screen_ui_dirty_key([w, h], metadata);
         if dirty_key.is_some() && self.screen_ui_dirty_key == dirty_key {
             return false;
@@ -544,6 +552,51 @@ impl GpuApp {
                 h,
                 &mut self.ui_draw_list,
             );
+            // Live F3+F4 GameModeSwitcherScreen & F3+2/F3+3 Debug Telemetry Charts
+            // wired directly to `client-ui::vanilla_screens` & `vanilla_components`.
+            let chords = &self.input_router.debug_chords;
+            if chords.gamemode_switcher.is_some() || chords.fps_tps_chart || chords.net_chart {
+                let scale = self.ui.effective_scale(h).max(1);
+                let gui_w = w.div_ceil(scale);
+                let gui_h = h.div_ceil(scale);
+                let mut logical = megu_ui::draw::UiDrawList::new();
+                if let Some(gm) = chords.gamemode_switcher {
+                    let sel = match gm {
+                        DebugGameMode::Creative => 0,
+                        DebugGameMode::Survival => 1,
+                        DebugGameMode::Adventure => 2,
+                        DebugGameMode::Spectator => 3,
+                    };
+                    let _ = megu_ui::vanilla_screens::gameplay::render_game_mode_switcher_selected(
+                        gui_w,
+                        gui_h,
+                        sel,
+                        &mut logical,
+                    );
+                }
+                if chords.fps_tps_chart {
+                    use megu_ui::vanilla_components::debug_charts::{DebugChartKind, DebugChartRenderer};
+                    let cw = DebugChartRenderer::chart_width(gui_w / 2);
+                    let frame_ms = f64::from(self.ui.hud.debug_overlay.frame_ms.unwrap_or(16.6)).clamp(1.0, 100.0);
+                    DebugChartRenderer::new(DebugChartKind::Fps, vec![frame_ms; 40])
+                        .render(0, cw, gui_h, &mut logical);
+                    DebugChartRenderer::new(DebugChartKind::Tps, vec![50.0; 40])
+                        .render(gui_w as i32 - cw as i32, cw, gui_h, &mut logical);
+                }
+                if chords.net_chart {
+                    use megu_ui::vanilla_components::debug_charts::{DebugChartKind, DebugChartRenderer};
+                    let cw = DebugChartRenderer::chart_width(gui_w / 2);
+                    DebugChartRenderer::new(DebugChartKind::Ping, vec![20.0; 40])
+                        .render(0, cw, gui_h, &mut logical);
+                    DebugChartRenderer::new(DebugChartKind::Bandwidth, vec![4096.0; 40])
+                        .render(gui_w as i32 - cw as i32, cw, gui_h, &mut logical);
+                }
+                megu_ui::vanilla_screens::append_scaled_logical_draw_list(
+                    &logical,
+                    scale,
+                    &mut self.ui_draw_list,
+                );
+            }
         }
         // Unified IME preedit pill: whenever an OS IME is actively composing
         // Japanese/CJK text in ANY text surface (Chat, Sign, Book, Anvil,

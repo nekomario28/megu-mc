@@ -472,12 +472,17 @@ pub fn layout_toast_stack(state: &UiState, width: u32, height: u32, out: &mut Ui
         return false;
     }
 
+    // Vanilla 1.21.1 `Toast` geometry (`Toast.java` / `ToastComponent.java:149`):
+    // 160×32 card flush at top-right `(lw - 160, index * 32)`.
+    const VANILLA_TOAST_W: i32 = 160;
+    const VANILLA_TOAST_H: i32 = 32;
     const EDGE: i32 = 4;
     const ROW_H: i32 = 10;
-    const PAD: i32 = 3;
+    const PAD: i32 = 5;
     const STRIPE_W: i32 = 3;
-    let max_w = (lw / 2).clamp(40, 190);
-    let text_cells = ((max_w - 2 * PAD - STRIPE_W) / 8).max(1) as usize;
+    let pw = VANILLA_TOAST_W.min(lw);
+    let ph = VANILLA_TOAST_H;
+    let text_cells = ((pw - 2 * PAD - STRIPE_W) / 6).max(1) as usize;
 
     // Reserved HUD chrome in this overlay's logical space; empty on
     // menus where the top-right corner is already clear.
@@ -496,21 +501,12 @@ pub fn layout_toast_stack(state: &UiState, width: u32, height: u32, out: &mut Ui
         Vec::new()
     };
 
-    let mut y = EDGE;
+    let mut y = 0;
     let mut drew = false;
     for toast in state.toasts.visible() {
         let title = hud_str(&toast.title, text_cells);
         let body = hud_str(&toast.body, text_cells);
-        let rows = 1 + usize::from(!body.is_empty());
-        let line_w = [title.as_str(), body.as_str()]
-            .iter()
-            .filter(|s| !s.is_empty())
-            .map(|s| text_width(s, 1) as i32)
-            .max()
-            .unwrap_or(0);
-        let pw = (line_w + 2 * PAD + STRIPE_W + 2).min(max_w);
-        let ph = rows as i32 * ROW_H + 2 * PAD - 1;
-        let px = (lw - EDGE - pw).max(EDGE);
+        let px = (lw - pw).max(0);
         // Slide below whatever HUD chrome the panel would intersect.
         loop {
             let rect = UiRect::new(px, y, pw as u32, ph as u32);
@@ -518,11 +514,11 @@ pub fn layout_toast_stack(state: &UiState, width: u32, height: u32, out: &mut Ui
                 Some(r) => y = r.bottom() + 2,
                 None => break,
             }
-            if y + ph > lh - EDGE {
+            if y + ph > lh {
                 break;
             }
         }
-        if y + ph > lh - EDGE {
+        if y + ph > lh {
             break; // No room for this toast or anything below it.
         }
         let a = toast.alpha();
@@ -543,7 +539,7 @@ pub fn layout_toast_stack(state: &UiState, width: u32, height: u32, out: &mut Ui
         );
         out.text_str(
             (px + STRIPE_W + PAD) * ms as i32,
-            (y + PAD) * ms as i32,
+            (y + 7) * ms as i32,
             ms,
             fade(pal::TEXT),
             &title,
@@ -551,13 +547,13 @@ pub fn layout_toast_stack(state: &UiState, width: u32, height: u32, out: &mut Ui
         if !body.is_empty() {
             out.text_str(
                 (px + STRIPE_W + PAD) * ms as i32,
-                (y + PAD + ROW_H) * ms as i32,
+                (y + 7 + ROW_H) * ms as i32,
                 ms,
                 fade(pal::TEXT_DIM),
                 &body,
             );
         }
-        y += ph + 4;
+        y += ph;
         drew = true;
     }
     // "+N more" tail for toasts waiting behind the visible window.

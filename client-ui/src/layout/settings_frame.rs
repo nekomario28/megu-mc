@@ -271,11 +271,11 @@ pub(crate) fn settings_vanilla_sub(ctx: &mut Ctx, page: VanillaPage) {
     }
 }
 
-/// Vanilla `HeaderAndFooterLayout` footer row: the 20px widget row sits
-/// centred inside a band `band_h` px tall. Every options footer derives
-/// its y here instead of repeating the formula.
+/// Vanilla `HeaderAndFooterLayout` footer row: `AbstractLayout$AbstractChildWrapper.setY`
+/// uses `Math.round(Mth.lerp(0.5f, 0, band_h - 20))`, which rounds `6.5f -> 7` for the
+/// default 33px footer (`h - 33 + 7 = h - 26`).
 fn footer_band_y(h: i32, band_h: i32) -> i32 {
-    h - band_h + (band_h - OPT_H) / 2
+    h - band_h + (band_h - OPT_H + 1) / 2
 }
 
 /// Emit one packed footer row left to right from `x`, advancing by each

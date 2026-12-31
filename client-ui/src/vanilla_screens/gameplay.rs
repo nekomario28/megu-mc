@@ -22,6 +22,44 @@ pub const GMS_ALL_SLOTS_WIDTH: i32 = 4 * 31 - 5; // 119
 pub const TOAST_WIDTH: u32 = 160;
 pub const TOAST_HEIGHT: u32 = 32;
 
+/// Renders Vanilla 1.21.1 `GameModeSwitcherScreen` (`F3+F4`) with `selected_idx` (`0..4`) highlighted.
+pub fn render_game_mode_switcher_selected(
+    w: u32,
+    h: u32,
+    selected_idx: usize,
+    list: &mut UiDrawList,
+) -> Vec<(String, UiRect)> {
+    let wi = w as i32;
+    let hi = h as i32;
+    let start_x = wi / 2 - GMS_ALL_SLOTS_WIDTH / 2;
+    let y = hi / 2 - 31;
+    let names = [
+        ("gm_creative", "Creative"),
+        ("gm_survival", "Survival"),
+        ("gm_adventure", "Adventure"),
+        ("gm_spectator", "Spectator"),
+    ];
+    let sel = selected_idx.min(names.len() - 1);
+    let mut out = Vec::with_capacity(4);
+    for (i, (id, _)) in names.iter().enumerate() {
+        let r = UiRect::new(start_x + (i as i32) * GMS_SLOT_PITCH, y, GMS_SLOT_AREA, GMS_SLOT_AREA);
+        list.fill_rect(r, UiColor::rgba(0x20, 0x20, 0x20, 0xD0));
+        list.border_rect(
+            r,
+            if i == sel { UiColor::rgb(255, 255, 255) } else { palette::PANEL_BORDER },
+            1,
+        );
+        out.push(((*id).to_owned(), r));
+    }
+    let header = names[sel].1;
+    let hw = text_width(header, 1) as i32;
+    list.text_shadowed(wi / 2 - hw / 2, y - 14, 1, UiColor::rgb(255, 255, 255), header);
+    let tip = "[ F4 ] Next";
+    let tw = text_width(tip, 1) as i32;
+    list.text_shadowed(wi / 2 - tw / 2, hi / 2 + 5, 1, UiColor::rgb(255, 255, 255), tip);
+    out
+}
+
 /// Renders gameplay overlay/toast/options screens matching Vanilla 1.21.1 coordinates.
 pub fn render_gameplay_surface(
     key: &str,
@@ -34,23 +72,7 @@ pub fn render_gameplay_surface(
     let hi = h as i32;
 
     match key {
-        "game_mode_switcher" => {
-            // GameModeSwitcherScreen.java:65 — `width / 2 - ALL_SLOTS_WIDTH / 2 + i * 31`, `height / 2 - 31`
-            let start_x = wi / 2 - GMS_ALL_SLOTS_WIDTH / 2;
-            let y = hi / 2 - 31;
-            let mut out = Vec::with_capacity(4);
-            let names = ["gm_creative", "gm_survival", "gm_adventure", "gm_spectator"];
-            for (i, id) in names.iter().enumerate() {
-                let r = UiRect::new(start_x + (i as i32) * GMS_SLOT_PITCH, y, GMS_SLOT_AREA, GMS_SLOT_AREA);
-                list.fill_rect(r, UiColor::rgba(0x20, 0x20, 0x20, 0xD0));
-                list.border_rect(r, if i == 0 { UiColor::rgb(255, 255, 255) } else { palette::PANEL_BORDER }, 1);
-                out.push(((*id).to_owned(), r));
-            }
-            let tip = "[ F4 ] Next";
-            let tw = text_width(tip, 1) as i32;
-            list.text_shadowed(wi / 2 - tw / 2, hi / 2 + 5, 1, UiColor::rgb(255, 255, 255), tip);
-            Some(out)
-        }
+        "game_mode_switcher" => Some(render_game_mode_switcher_selected(w, h, 0, list)),
         "spectator_gui" => {
             // SpectatorGui.java:70-72 — hotbar `(w/2 - 91, h - 22, 182, 22)` + selection `(w/2 - 92, h - 23, 24, 23)`
             let bar = UiRect::new(wi / 2 - 91, hi - 22, 182, 22);
