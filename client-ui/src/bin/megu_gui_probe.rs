@@ -13,6 +13,7 @@ use std::io::{self, BufRead, Write};
 use megu_client_ui::container_screen::{
     ClickWindowAction, ContainerScreenState, MenuScreenKind, MenuScreenSchema, RecipeBookKind,
     RecipeBookUiState, SlotDef, SlotKind, UiItemStack, WorkstationAction, ALL_VANILLA_MENUS,
+    MOUNT_MENU_ID_BASE, mount_schema,
 };
 use megu_client_ui::draw::{
     clear_font_atlas, clear_text_metrics, encode_png_rgba, rasterize_draw_list, UiColor,
@@ -411,7 +412,11 @@ fn classify_op_role(
     match cmd {
         UiCommand::FillGradient { rect, layer, .. } => {
             if *layer == UiRenderLayer::GuiOverlay {
-                return "slot_highlight";
+                return if hovered_slot_inner.is_some() {
+                    "slot_highlight"
+                } else {
+                    "gui_overlay"
+                };
             }
             if *layer == UiRenderLayer::GuiTextHighlight {
                 return "edit_box_selection";
@@ -720,6 +725,21 @@ fn handle_request(req: &Json) -> Result<String, String> {
         .get("screen")
         .and_then(Json::as_str)
         .unwrap_or("inventory");
+    if screen_kind.starts_with("vanilla:") {
+        return handle_vanilla_surface_screen(
+            case_id,
+            fb_w,
+            fb_h,
+            gui_scale_opt,
+            scale,
+            gui_w,
+            gui_h,
+            locale,
+            vanilla_jar_loaded,
+            screen_kind,
+            req,
+        );
+    }
     if matches!(
         screen_kind,
         "title"
@@ -794,6 +814,8 @@ fn handle_request(req: &Json) -> Result<String, String> {
     let menu_key = init.get("menu").and_then(Json::as_str).unwrap_or("inventory");
     let schema: &'static MenuScreenSchema = if menu_key == "inventory" || menu_key == "minecraft:inventory" {
         &PLAYER_INVENTORY_SCHEMA
+    } else if menu_key == "horse" || menu_key == "minecraft:horse" {
+        mount_schema(MOUNT_MENU_ID_BASE).ok_or("missing Megu mount_schema(1000)")?
     } else {
         let norm = if menu_key.contains(':') {
             menu_key.to_string()
@@ -1829,6 +1851,97 @@ fn handle_non_container_screen(
         steps_out.push_str("],\"edit_text\":");
         j_escape(&ui.singleplayer.search_text, &mut steps_out);
         steps_out.push('}');
+    }
+    steps_out.push(']');
+    let mut out = String::with_capacity(steps_out.len() + 256);
+    out.push_str("{\"schema\":\"megu-gui-parity-trace/1\",\"engine\":\"megu\",\"case_id\":");
+    j_escape(case_id, &mut out);
+    out.push_str(&format!(
+        ",\"env\":{{\"width\":{fb_w},\"height\":{fb_h},\"gui_scale\":{gui_scale_opt},\"effective_scale\":{scale},\"gui_w\":{gui_w},\"gui_h\":{gui_h},\"locale\":"
+    ));
+    j_escape(locale, &mut out);
+    out.push_str(&format!(",\"vanilla_jar_loaded\":{vanilla_jar_loaded}}},\"steps\":"));
+    out.push_str(&steps_out);
+    out.push_str(",\"provenance\":{\"engine\":\"megu-client-ui\",\"screen_kind\":");
+    j_escape(screen_kind, &mut out);
+    out.push_str("},\"error\":null}");
+    Ok(out)
+}
+
+fn handle_vanilla_surface_screen(
+    case_id: &str,
+    fb_w: u32,
+    fb_h: u32,
+    gui_scale_opt: u8,
+    scale: u32,
+    gui_w: u32,
+    gui_h: u32,
+    locale: &str,
+    vanilla_jar_loaded: bool,
+    screen_kind: &str,
+    req: &Json,
+) -> Result<String, String> {
+    let sub_key = &screen_kind["vanilla:".len()..];
+    let steps = req.get("steps").and_then(Json::as_arr).ok_or("missing steps")?;
+    let mut steps_out = String::from("[");
+    for (s_idx, step) in steps.iter().enumerate() {
+        if s_idx > 0 {
+            steps_out.push(',');
+        }
+        let tick = step.get("tick").and_then(Json::as_i64).unwrap_or(0).max(0) as u64;
+        let mut logical_list = UiDrawList::new();
+        let widgets = megu_client_ui::vanilla_screens::render_vanilla_surface(
+            sub_key,
+            gui_w,
+            gui_h,
+            tick,
+            &mut logical_list,
+        )
+        .ok_or_else(|| format!("unknown vanilla surface key: {sub_key}"))?;
+
+        steps_out.push_str(&format!("{{\"step_index\":{s_idx},\"draw_ops\":"));
+        emit_draw_ops(
+            &logical_list,
+            None,
+            &[],
+            &[],
+            UiRect::new(0, 0, gui_w, gui_h),
+            false,
+            &mut steps_out,
+        );
+        steps_out.push_str(",\"hit_probes\":[");
+        if let Some(probes) = step.get("hit_probes").and_then(Json::as_arr) {
+            for (pi, hp) in probes.iter().enumerate() {
+                if pi > 0 {
+                    steps_out.push(',');
+                }
+                let lx = hp.get("x").and_then(Json::as_i64).unwrap_or(-1) as i32;
+                let ly = hp.get("y").and_then(Json::as_i64).unwrap_or(-1) as i32;
+                let matched = widgets.iter().find(|(_, r)| r.contains(lx, ly));
+                steps_out.push_str(&format!("{{\"x\":{lx},\"y\":{ly},\"target_kind\":"));
+                if let Some((wid, wr)) = matched {
+                    steps_out.push_str("\"widget\",\"target_id\":");
+                    j_escape(wid, &mut steps_out);
+                    steps_out.push_str(",\"hit_rect\":");
+                    j_rect(*wr, &mut steps_out);
+                } else {
+                    steps_out.push_str("\"none\",\"target_id\":\"\",\"hit_rect\":null");
+                }
+                steps_out.push('}');
+            }
+        }
+        steps_out.push_str("],\"focused_widget\":null,\"hovered_slot\":null,\"carried_item\":\"\",\"carried_count\":0,\"tooltip_lines\":[],\"quick_craft_slots\":[],\"slots_snapshot\":{},\"packets\":[],\"side_effects\":{\"sounds\":[],\"cursor_shape\":\"default\",\"clipboard\":null,\"narration\":[]},\"widgets\":[");
+        for (wi, (wid, wr)) in widgets.iter().enumerate() {
+            if wi > 0 {
+                steps_out.push(',');
+            }
+            steps_out.push_str("{\"id\":");
+            j_escape(wid, &mut steps_out);
+            steps_out.push_str(",\"rect\":");
+            j_rect(*wr, &mut steps_out);
+            steps_out.push('}');
+        }
+        steps_out.push_str("],\"edit_text\":\"\"}");
     }
     steps_out.push(']');
     let mut out = String::with_capacity(steps_out.len() + 256);

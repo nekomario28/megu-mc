@@ -589,7 +589,9 @@ public final class VanillaGuiOracle {
         Map<String, String> lang = "ja_jp".equals(locale) ? LANG_JA : LANG_EN;
         List<JsonObject> widgets = new ArrayList<>();
         int deathTicks = init.has("death_ticks") ? init.get("death_ticks").getAsInt() : 20;
-        if ("title".equals(screenKind)) {
+        if (screenKind.startsWith("vanilla:")) {
+            populateVanillaSurfaceWidgets(screenKind.substring("vanilla:".length()), guiW, guiH, widgets);
+        } else if ("title".equals(screenKind)) {
             int y = guiH / 4 + 48;
             int spacing = 24;
             widgets.add(makeWidgetJson("singleplayer", "button", lang.getOrDefault("menu.singleplayer", "Singleplayer"), guiW / 2 - 100, y, 200, 20));
@@ -834,7 +836,8 @@ public final class VanillaGuiOracle {
                     recorder.recordText("screen_title", guiW / 2 - dtitle.length() * 3, 30, 0f, dtitle, new int[]{255, 255, 255, 255}, true);
                 } else if (!"title".equals(screenKind) && !"none".equals(screenKind) && !"death".equals(screenKind)
                         && !"chat".equals(screenKind) && !"in_bed".equals(screenKind) && !"creative".equals(screenKind)
-                        && !"win_credits".equals(screenKind) && !screenKind.startsWith("hud_")) {
+                        && !"win_credits".equals(screenKind) && !screenKind.startsWith("hud_")
+                        && !isVanillaOverlaySurface(screenKind)) {
                     // Real Screen.renderTransparentBackground: fillGradient(0, 0, w, h, -1072689136, -804253680)
                     mGgFillGrad6.invoke(gg, 0, 0, guiW, guiH, -1072689136, -804253680);
                     recorder.drainBufferSource(bufferSource, "screen_backdrop");
@@ -951,7 +954,7 @@ public final class VanillaGuiOracle {
 
         JsonObject init = req.getAsJsonObject("initial_state");
         String screenKind = init.has("screen") ? init.get("screen").getAsString() : "inventory";
-        if ("title".equals(screenKind) || "pause".equals(screenKind) || "death".equals(screenKind) || "options".equals(screenKind) || "edit_box".equals(screenKind)
+        if (screenKind.startsWith("vanilla:") || "title".equals(screenKind) || "pause".equals(screenKind) || "death".equals(screenKind) || "options".equals(screenKind) || "edit_box".equals(screenKind)
                 || "select_world".equals(screenKind) || "create_world".equals(screenKind) || "multiplayer".equals(screenKind)
                 || "video_settings".equals(screenKind) || "sound_options".equals(screenKind) || "controls".equals(screenKind)
                 || "key_binds".equals(screenKind) || "language".equals(screenKind) || "skin_customization".equals(screenKind)
@@ -975,7 +978,8 @@ public final class VanillaGuiOracle {
         fPlayerInventory.set(player, inv);
         Object menu;
         String menuKey = init.has("menu") ? init.get("menu").getAsString() : "inventory";
-        if ("inventory".equals(menuKey) || "minecraft:inventory".equals(menuKey)) {
+        boolean isHorseMenu = "horse".equals(menuKey) || "minecraft:horse".equals(menuKey);
+        if ("inventory".equals(menuKey) || "minecraft:inventory".equals(menuKey) || isHorseMenu) {
             menu = ctorInventoryMenu.newInstance(inv, true, player);
         } else {
             String normMenu = menuKey.contains(":") ? menuKey : ("minecraft:" + menuKey);
@@ -985,7 +989,7 @@ public final class VanillaGuiOracle {
             menu = mMenuTypeCreate.invoke(mtype, 1, inv);
         }
         @SuppressWarnings("unchecked")
-        List<Object> slots = (List<Object>) fMenuSlots.get(menu);
+        List<Object> slots = isHorseMenu ? buildHorseSlots(inv) : (List<Object>) fMenuSlots.get(menu);
 
         if (init.has("slots") && init.get("slots").isJsonObject()) {
             for (var e : init.getAsJsonObject("slots").entrySet()) {
@@ -1356,6 +1360,272 @@ public final class VanillaGuiOracle {
         resp.add("provenance", prov);
         resp.add("error", JsonNull.INSTANCE);
         return resp;
+    }
+
+    static boolean isVanillaOverlaySurface(String screenKind) {
+        if (!screenKind.startsWith("vanilla:")) return false;
+        String k = screenKind.substring("vanilla:".length());
+        return "game_mode_switcher".equals(k) || "spectator_gui".equals(k)
+                || k.startsWith("toast_") || k.startsWith("chart_") || k.startsWith("widget_");
+    }
+
+    static List<Object> buildHorseSlots(Object inv) throws Exception {
+        // Real Vanilla 1.21.1 HorseInventoryMenu slot layout (176x166, 0 chest columns):
+        // slot 0 saddle (8,18), slot 1 armor (8,36), 27 player inv (8..152, 84..120), 9 hotbar (8..152, 142)
+        Constructor<?> ctorSlot = cSlot.getConstructors()[0];
+        List<Object> out = new ArrayList<>(38);
+        int idx = 0;
+        int[][] coords = new int[38][2];
+        coords[0] = new int[]{8, 18};
+        coords[1] = new int[]{8, 36};
+        int c = 2;
+        for (int row = 0; row < 3; row++) {
+            for (int col = 0; col < 9; col++) {
+                coords[c++] = new int[]{8 + col * 18, 84 + row * 18};
+            }
+        }
+        for (int col = 0; col < 9; col++) {
+            coords[c++] = new int[]{8 + col * 18, 142};
+        }
+        for (int i = 0; i < coords.length; i++) {
+            Object sl = ctorSlot.newInstance(inv, Math.min(i, 35), coords[i][0], coords[i][1]);
+            fSlotIndex.setInt(sl, idx++);
+            out.add(sl);
+        }
+        return out;
+    }
+
+    static int roundToward(int value, int step) {
+        return step <= 1 ? value : ((value + step - 1) / step) * step;
+    }
+
+    static void populateVanillaSurfaceWidgets(String key, int w, int h, List<JsonObject> out) {
+        int fy = h - 27;
+        switch (key) {
+            case "game_mode_switcher": {
+                int sx = w / 2 - (4 * 31 - 5) / 2;
+                String[] ids = {"gm_creative", "gm_survival", "gm_adventure", "gm_spectator"};
+                for (int i = 0; i < 4; i++) out.add(makeWidgetJson(ids[i], "button", "", sx + i * 31, h / 2 - 31, 26, 26));
+                break;
+            }
+            case "spectator_gui":
+                out.add(makeWidgetJson("spectator_hotbar", "panel", "", w / 2 - 91, h - 22, 182, 22));
+                out.add(makeWidgetJson("spectator_selection", "panel", "", w / 2 - 92, h - 23, 24, 23));
+                break;
+            case "share_to_lan":
+                out.add(makeWidgetJson("game_mode", "button", "", w / 2 - 155, 100, 150, 20));
+                out.add(makeWidgetJson("allow_commands", "button", "", w / 2 + 5, 100, 150, 20));
+                out.add(makeWidgetJson("port_edit", "panel", "", w / 2 - 75, 160, 150, 20));
+                out.add(makeWidgetJson("start_lan", "button", "", w / 2 - 155, h - 28, 150, 20));
+                out.add(makeWidgetJson("cancel", "button", "", w / 2 + 5, h - 28, 150, 20));
+                break;
+            case "minecart_command_block":
+                out.add(makeWidgetJson("command_edit", "panel", "", w / 2 - 150, 50, 300, 20));
+                out.add(makeWidgetJson("done", "button", "", w / 2 - 154, h / 4 + 132, 150, 20));
+                out.add(makeWidgetJson("cancel", "button", "", w / 2 + 4, h / 4 + 132, 150, 20));
+                break;
+            case "toast_advancement":
+            case "toast_recipe":
+                out.add(makeWidgetJson("toast_card", "panel", "", w - 160, 0, 160, 32));
+                break;
+            case "toast_tutorial":
+                out.add(makeWidgetJson("toast_card", "panel", "", w - 160, 0, 160, 32));
+                out.add(makeWidgetJson("tutorial_progress", "panel", "", w - 157, 28, 154, 1));
+                break;
+            case "mouse_settings":
+            case "font_options":
+                out.add(makeWidgetJson("done", "button", "", w / 2 - 100, fy, 200, 20));
+                break;
+            case "create_flat_world":
+                out.add(makeWidgetJson("remove_layer", "button", "", w / 2 - 155, h - 52, 150, 20));
+                out.add(makeWidgetJson("presets", "button", "", w / 2 + 5, h - 52, 150, 20));
+                out.add(makeWidgetJson("done", "button", "", w / 2 - 155, h - 28, 150, 20));
+                out.add(makeWidgetJson("cancel", "button", "", w / 2 + 5, h - 28, 150, 20));
+                break;
+            case "preset_flat_world":
+                out.add(makeWidgetJson("preset_edit", "panel", "", 50, 40, Math.max(0, w - 100), 20));
+                out.add(makeWidgetJson("select", "button", "", w / 2 - 155, h - 28, 150, 20));
+                out.add(makeWidgetJson("cancel", "button", "", w / 2 + 5, h - 28, 150, 20));
+                break;
+            case "create_buffet_world":
+            case "edit_game_rules":
+            case "experiments":
+                out.add(makeWidgetJson("done", "button", "", w / 2 - 154, fy, 150, 20));
+                out.add(makeWidgetJson("cancel", "button", "", w / 2 + 4, fy, 150, 20));
+                break;
+            case "connect":
+                out.add(makeWidgetJson("cancel", "button", "", w / 2 - 100, h / 4 + 132, 200, 20));
+                break;
+            case "receiving_level":
+                out.add(makeWidgetJson("status_text", "panel", "", w / 2 - 100, h / 2 - 50, 200, 9));
+                break;
+            case "level_loading":
+                out.add(makeWidgetJson("chunk_progress_map", "panel", "", w / 2 - 30, h / 2 - 30, 60, 60));
+                break;
+            case "progress":
+                out.add(makeWidgetJson("progress_header", "panel", "", w / 2 - 100, 70, 200, 9));
+                break;
+            case "generic_message":
+                out.add(makeWidgetJson("message_text", "panel", "", w / 2 - 100, h / 2 - 4, 200, 9));
+                break;
+            case "generic_waiting":
+                out.add(makeWidgetJson("cancel", "button", "", (w - 150) / 2, Math.min(140, h - 40), 150, 20));
+                break;
+            case "server_reconfig":
+                out.add(makeWidgetJson("disconnect", "button", "", (w - 150) / 2, h / 2 + 20, 150, 20));
+                break;
+            case "alert": {
+                int ay = Math.max(h / 6 + 96, Math.min(120, h - 24));
+                out.add(makeWidgetJson("ok", "button", "", (w - 150) / 2, ay, 150, 20));
+                break;
+            }
+            case "error":
+                out.add(makeWidgetJson("cancel", "button", "", w / 2 - 100, 140, 200, 20));
+                break;
+            case "out_of_memory":
+                out.add(makeWidgetJson("to_title", "button", "", w / 2 - 154, fy, 150, 20));
+                out.add(makeWidgetJson("quit", "button", "", w / 2 + 4, fy, 150, 20));
+                break;
+            case "backup_confirm":
+                out.add(makeWidgetJson("erase_cache", "button", "", w / 2 - 75, 96, 150, 20));
+                out.add(makeWidgetJson("backup_join", "button", "", w / 2 - 155, 124, 150, 20));
+                out.add(makeWidgetJson("skip_backup", "button", "", w / 2 + 5, 124, 150, 20));
+                out.add(makeWidgetJson("cancel", "button", "", w / 2 - 75, 148, 150, 20));
+                break;
+            case "confirm_experimental":
+                out.add(makeWidgetJson("proceed", "button", "", w / 2 - 154, fy, 150, 20));
+                out.add(makeWidgetJson("back", "button", "", w / 2 + 4, fy, 150, 20));
+                break;
+            case "datapack_load_failure":
+                out.add(makeWidgetJson("safe_mode", "button", "", w / 2 - 155, h / 6 + 96, 150, 20));
+                out.add(makeWidgetJson("back", "button", "", w / 2 + 5, h / 6 + 96, 150, 20));
+                break;
+            case "optimize_world":
+                out.add(makeWidgetJson("cancel", "button", "", w / 2 - 100, h / 4 + 150, 200, 20));
+                break;
+            case "recover_world_data":
+                out.add(makeWidgetJson("bugtracker", "button", "", w / 2 - 154, h / 2 + 20, 150, 20));
+                out.add(makeWidgetJson("restore", "button", "", w / 2 + 4, h / 2 + 20, 150, 20));
+                out.add(makeWidgetJson("back", "button", "", w / 2 - 60, h / 2 + 48, 120, 20));
+                break;
+            case "notice_with_link":
+                out.add(makeWidgetJson("open_browser", "button", "", w / 2 - 154, h / 2 + 20, 150, 20));
+                out.add(makeWidgetJson("copy_link", "button", "", w / 2 + 4, h / 2 + 20, 150, 20));
+                out.add(makeWidgetJson("back", "button", "", w / 2 - 60, h / 2 + 48, 120, 20));
+                break;
+            case "unsupported_graphics":
+                out.add(makeWidgetJson("continue", "button", "", w / 2 - 100, h / 2 + 30, 200, 20));
+                break;
+            case "popup":
+                out.add(makeWidgetJson("popup_card", "panel", "", w / 2 - 125, h / 2 - 60, 250, 120));
+                out.add(makeWidgetJson("ok", "button", "", w / 2 - 121, h / 2 + 32, 118, 20));
+                out.add(makeWidgetJson("cancel", "button", "", w / 2 + 3, h / 2 + 32, 118, 20));
+                break;
+            case "credits_and_attribution":
+                out.add(makeWidgetJson("credits", "button", "", w / 2 - 105, 60, 210, 20));
+                out.add(makeWidgetJson("attribution", "button", "", w / 2 - 105, 88, 210, 20));
+                out.add(makeWidgetJson("licenses", "button", "", w / 2 - 105, 116, 210, 20));
+                out.add(makeWidgetJson("done", "button", "", w / 2 - 100, fy, 200, 20));
+                break;
+            case "server_links":
+                out.add(makeWidgetJson("back", "button", "", w / 2 - 100, fy, 200, 20));
+                break;
+            case "accessibility_onboarding":
+                out.add(makeWidgetJson("continue", "button", "", w / 2 - 100, fy, 200, 20));
+                break;
+            case "social_interactions":
+                out.add(makeWidgetJson("search_box", "panel", "", (w - 238) / 2 + 28, 74, 200, 15));
+                out.add(makeWidgetJson("done", "button", "", w / 2 - 100, fy, 200, 20));
+                break;
+            case "chat_selection":
+                out.add(makeWidgetJson("back", "button", "", w / 2 - 155, h - 32, 150, 20));
+                out.add(makeWidgetJson("done", "button", "", w / 2 + 5, h - 32, 150, 20));
+                break;
+            case "report_player":
+                out.add(makeWidgetJson("report_chat", "button", "", w / 2 - 75, h / 2 - 36, 150, 20));
+                out.add(makeWidgetJson("report_skin", "button", "", w / 2 - 75, h / 2 - 10, 150, 20));
+                out.add(makeWidgetJson("report_name", "button", "", w / 2 - 75, h / 2 + 16, 150, 20));
+                out.add(makeWidgetJson("cancel", "button", "", w / 2 - 75, h / 2 + 48, 150, 20));
+                break;
+            case "report_reason_selection":
+                out.add(makeWidgetJson("back", "button", "", w / 2 - 154, fy, 150, 20));
+                out.add(makeWidgetJson("done", "button", "", w / 2 + 4, fy, 150, 20));
+                break;
+            case "safety":
+            case "discard_report_warning":
+                out.add(makeWidgetJson("stop_showing", "button", "", w / 2 - 75, h / 2 + 4, 150, 20));
+                out.add(makeWidgetJson("proceed", "button", "", w / 2 - 154, fy, 150, 20));
+                out.add(makeWidgetJson("back", "button", "", w / 2 + 4, fy, 150, 20));
+                break;
+            case "demo_intro":
+                out.add(makeWidgetJson("buy", "button", "", w / 2 - 116, h / 2 + 46, 114, 20));
+                out.add(makeWidgetJson("later", "button", "", w / 2 + 2, h / 2 + 46, 114, 20));
+                break;
+            case "chart_fps":
+            case "chart_ping": {
+                int cw = Math.min(240, w / 2);
+                out.add(makeWidgetJson("debug_chart", "panel", "", 0, h - 60, cw, 60));
+                break;
+            }
+            case "chart_tps":
+            case "chart_bandwidth": {
+                int cw = Math.min(240, w / 2);
+                out.add(makeWidgetJson("debug_chart", "panel", "", w - cw, h - 60, cw, 60));
+                break;
+            }
+            case "widget_tab_navigation": {
+                int n = 3;
+                int usable = Math.max(n * 2, Math.min(400, w) - 28);
+                int tabW = Math.max(2, roundToward(usable / n, 2));
+                int totalW = tabW * n;
+                int sx = roundToward(Math.max(0, (w - totalW) / 2), 2);
+                out.add(makeWidgetJson("tab_navigation_bar", "panel", "", sx, 0, totalW, 24));
+                String[] tids = {"tab_game", "tab_world", "tab_more"};
+                for (int i = 0; i < 3; i++) out.add(makeWidgetJson(tids[i], "button", "", sx + i * tabW, 0, tabW, 24));
+                break;
+            }
+            case "widget_string":
+                out.add(makeWidgetJson("string_widget", "panel", "", w / 2 - 80, h / 2 - 4, 160, 9));
+                break;
+            case "widget_multiline_text":
+                out.add(makeWidgetJson("multiline_text", "panel", "", w / 2 - 100, 40, 200, 9));
+                break;
+            case "widget_fitting_multiline":
+                out.add(makeWidgetJson("fitting_multiline", "panel", "", w / 2 - 100, 40, 200, 60));
+                break;
+            case "widget_focusable_text":
+                out.add(makeWidgetJson("focusable_text", "panel", "", w / 2 - 100, 40, 200, 17));
+                break;
+            case "widget_loading_dots":
+                out.add(makeWidgetJson("loading_dots", "panel", "", w / 2 - 15, h / 2 - 13, 30, 27));
+                break;
+            case "widget_multiline_field":
+                out.add(makeWidgetJson("multiline_field", "panel", "", w / 2 - 100, 40, 200, 60));
+                break;
+            case "widget_image_button":
+                out.add(makeWidgetJson("image_button", "button", "", w / 2 - 10, h / 2 - 10, 20, 20));
+                break;
+            case "widget_image":
+                out.add(makeWidgetJson("image_widget", "panel", "", w / 2 - 32, h / 2 - 32, 64, 64));
+                break;
+            case "widget_sprite_icon_button":
+                out.add(makeWidgetJson("sprite_icon_button", "button", "", w / 2 - 10, h / 2 - 10, 20, 20));
+                break;
+            case "widget_lock_icon_button":
+                out.add(makeWidgetJson("lock_icon_button", "button", "", w / 2 - 10, h / 2 - 10, 20, 20));
+                break;
+            case "widget_plain_text_button":
+                out.add(makeWidgetJson("plain_text_button", "button", "", w / 2 - 60, h / 2 - 5, 120, 10));
+                break;
+            case "widget_state_switching_button":
+                out.add(makeWidgetJson("state_switching_button", "button", "", w / 2 - 13, h / 2 - 8, 26, 16));
+                break;
+            case "widget_player_skin":
+                out.add(makeWidgetJson("player_skin_widget", "panel", "", w / 2 - 30, h / 2 - 42, 60, 84));
+                break;
+            default:
+                break;
+        }
     }
 
     public static void main(String[] args) throws Exception {

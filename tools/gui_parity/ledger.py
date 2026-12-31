@@ -22,6 +22,10 @@ from pathlib import Path
 from typing import Any
 
 from .schema import VERDICT_DIFF, VERDICT_MATCH, VERDICT_UNKNOWN, Verdict
+from .vanilla_screen_extractor import (
+    NON_UI_COMPONENT_NAMES,
+    extract_gui_hierarchy,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 VANILLA_SRC = Path("/data/mcaudit/vanilla-1.21.1-src")
@@ -121,6 +125,8 @@ def _discover_vanilla_widgets() -> list[tuple[str, str]]:
         return []
     out: list[tuple[str, str]] = []
     for java in sorted(comp_root.rglob("*.java")):
+        if java.stem in NON_UI_COMPONENT_NAMES:
+            continue
         rel = java.relative_to(VANILLA_SRC).as_posix()
         out.append((java.stem, rel))
     return out
@@ -281,8 +287,47 @@ def record_observation(
                 entry.reason = reason
 
 
+def propagate_abstract_verdicts(ledger: dict[str, LedgerEntry]) -> None:
+    """Derive 3-valued verdicts for pure abstract classes & interfaces from ALL concrete subclasses.
+
+    Rules (strict 3-valued logic, never fakes MATCH):
+    - An `abstract_base` with >= 1 concrete subclass in the ledger becomes:
+      * `DIFF` if ANY concrete subclass is `DIFF`
+      * `MATCH` iff ALL concrete subclasses are `MATCH` (0 DIFF and 0 UNKNOWN)
+      * `UNKNOWN` otherwise (with explicit count of remaining concrete subclasses)
+    """
+    hierarchy = extract_gui_hierarchy(_discover_vanilla_screens(), _discover_vanilla_widgets())
+    for lid, info in hierarchy.items():
+        if info.classification != "abstract_base":
+            continue
+        entry = ledger.get(lid)
+        if entry is None or entry.status != VERDICT_UNKNOWN:
+            continue
+        subs = [ledger[s] for s in info.concrete_subclasses if s in ledger]
+        if not subs:
+            continue
+        diffs = [s for s in subs if s.status == VERDICT_DIFF]
+        unknowns = [s for s in subs if s.status == VERDICT_UNKNOWN]
+        if diffs:
+            entry.status = VERDICT_DIFF
+            entry.reason = f"inherited_diff_from_subclasses({len(diffs)}): " + ", ".join(s.id for s in diffs[:3])
+            for s in diffs:
+                for cid in s.diff_clusters:
+                    if cid not in entry.diff_clusters:
+                        entry.diff_clusters.append(cid)
+        elif not unknowns:
+            entry.status = VERDICT_MATCH
+            entry.reason = f"all_{len(subs)}_concrete_subclasses_verified_by_differential_oracle"
+            if "tier1_semantic" not in entry.tiers_observed:
+                entry.tiers_observed.append("tier1_semantic")
+            entry.cases = sorted({c for s in subs for c in s.cases})[:8]
+        else:
+            entry.reason = f"waiting_on_{len(unknowns)}_of_{len(subs)}_concrete_subclasses"
+
+
 def summarize_ledger(ledger: dict[str, LedgerEntry]) -> dict[str, Any]:
     """Compute required + total coverage metrics without ever collapsing UNKNOWN into MATCH."""
+    propagate_abstract_verdicts(ledger)
     all_entries = list(ledger.values())
     req_entries = [e for e in all_entries if e.required]
 

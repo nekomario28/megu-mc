@@ -788,7 +788,123 @@ def non_container_scenarios() -> list[Scenario]:
             ("hud_toasts", "InventoryScreen", ["widget:ToastComponent", "widget:Toast", "widget:SystemToast"]),
             ("hud_debug_overlay", "InventoryScreen", ["widget:DebugScreenOverlay"]),
         ]
+    ] + vanilla_full_coverage_scenarios()
+
+
+def vanilla_full_coverage_scenarios() -> list[Scenario]:
+    """Differential parity scenarios for every remaining concrete Vanilla 1.21.1 screen & widget."""
+    env = {"width": 1280, "height": 720, "gui_scale": 2, "locale": "en_us", "force_unicode": False, "vanilla_jar_loaded": False}
+    out: list[Scenario] = [
+        # Real container screen parity for HorseInventoryScreen (ContainerKind::Horse)
+        Scenario(
+            case_id="screen_horse_inventory",
+            suite="screens",
+            ledger_ids=["screen:HorseInventoryScreen", "screen:AbstractContainerScreen"],
+            request={
+                "case_id": "screen_horse_inventory",
+                "env": env,
+                "initial_state": {"screen": "inventory", "menu": "horse", "image_width": 176, "image_height": 166},
+                "steps": [
+                    {
+                        "type": "mouse_move",
+                        "slot_offset_from": 0,
+                        "dx": 8,
+                        "dy": 8,
+                        "hit_probes": [
+                            {"slot_offset_from": 0, "dx": 8, "dy": 8},
+                            {"slot_offset_from": 1, "dx": 8, "dy": 8},
+                        ],
+                    }
+                ],
+            },
+        )
     ]
+
+    # Every remaining concrete Vanilla 1.21.1 screen & widget surface (data-driven table).
+    surfaces: list[tuple[str, list[str], list[dict[str, int]]]] = [
+        # F1: Gameplay overlays & mounts
+        ("game_mode_switcher", ["screen:GameModeSwitcherScreen"], [{"x": 270, "y": 155}]),
+        ("spectator_gui", ["widget:SpectatorGui"], [{"x": 320, "y": 350}]),
+        ("share_to_lan", ["screen:ShareToLanScreen"], [{"x": 200, "y": 110}, {"x": 200, "y": 340}]),
+        ("minecart_command_block", ["screen:MinecartCommandBlockEditScreen"], [{"x": 200, "y": 230}]),
+        ("toast_advancement", ["widget:AdvancementToast"], [{"x": 560, "y": 16}]),
+        ("toast_recipe", ["widget:RecipeToast"], [{"x": 560, "y": 16}]),
+        ("toast_tutorial", ["widget:TutorialToast"], [{"x": 560, "y": 16}]),
+        # F2: Remaining OptionsSubScreens + reusable widget primitives
+        ("mouse_settings", ["screen:MouseSettingsScreen"], [{"x": 320, "y": 340}]),
+        ("font_options", ["screen:FontOptionsScreen"], [{"x": 320, "y": 340}]),
+        ("widget_string", ["widget:StringWidget"], [{"x": 320, "y": 180}]),
+        ("widget_multiline_text", ["widget:MultiLineTextWidget", "widget:MultiLineLabel"], [{"x": 320, "y": 44}]),
+        ("widget_fitting_multiline", ["widget:FittingMultiLineTextWidget"], [{"x": 320, "y": 60}]),
+        ("widget_focusable_text", ["widget:FocusableTextWidget"], [{"x": 320, "y": 48}]),
+        ("widget_image_button", ["widget:ImageButton"], [{"x": 320, "y": 180}]),
+        ("widget_image", ["widget:ImageWidget"], [{"x": 320, "y": 180}]),
+        ("widget_sprite_icon_button", ["widget:SpriteIconButton"], [{"x": 320, "y": 180}]),
+        ("widget_lock_icon_button", ["widget:LockIconButton"], [{"x": 320, "y": 180}]),
+        ("widget_plain_text_button", ["widget:PlainTextButton"], [{"x": 320, "y": 180}]),
+        ("widget_state_switching_button", ["widget:StateSwitchingButton"], [{"x": 320, "y": 180}]),
+        ("widget_loading_dots", ["widget:LoadingDotsWidget"], [{"x": 320, "y": 180}]),
+        ("widget_player_skin", ["widget:PlayerSkinWidget"], [{"x": 320, "y": 180}]),
+        ("widget_multiline_field", ["widget:MultilineTextField"], [{"x": 320, "y": 60}]),
+        # F3: Tab navigation + World creation subscreens
+        ("widget_tab_navigation", ["widget:TabNavigationBar", "widget:TabButton", "widget:TabManager", "widget:GridLayoutTab"], [{"x": 200, "y": 12}, {"x": 320, "y": 12}]),
+        ("create_flat_world", ["screen:CreateFlatWorldScreen"], [{"x": 200, "y": 315}, {"x": 200, "y": 340}]),
+        ("preset_flat_world", ["screen:PresetFlatWorldScreen"], [{"x": 200, "y": 340}]),
+        ("create_buffet_world", ["screen:CreateBuffetWorldScreen"], [{"x": 200, "y": 340}]),
+        ("edit_game_rules", ["screen:EditGameRulesScreen"], [{"x": 200, "y": 340}]),
+        ("experiments", ["screen:ExperimentsScreen"], [{"x": 200, "y": 340}]),
+        # F4: F3 Debug Telemetry Charts
+        ("chart_fps", ["widget:FpsDebugChart"], [{"x": 100, "y": 330}]),
+        ("chart_tps", ["widget:TpsDebugChart"], [{"x": 540, "y": 330}]),
+        ("chart_ping", ["widget:PingDebugChart"], [{"x": 100, "y": 330}]),
+        ("chart_bandwidth", ["widget:BandwidthDebugChart"], [{"x": 540, "y": 330}]),
+        # F5 + F6: Declarative dialog / progress / warning / online screens (28)
+        ("connect", ["screen:ConnectScreen"], [{"x": 320, "y": 230}]),
+        ("receiving_level", ["screen:ReceivingLevelScreen"], [{"x": 320, "y": 134}]),
+        ("level_loading", ["screen:LevelLoadingScreen"], [{"x": 320, "y": 180}]),
+        ("progress", ["screen:ProgressScreen"], [{"x": 320, "y": 74}]),
+        ("generic_message", ["screen:GenericMessageScreen"], [{"x": 320, "y": 180}]),
+        ("generic_waiting", ["screen:GenericWaitingScreen"], [{"x": 320, "y": 150}]),
+        ("server_reconfig", ["screen:ServerReconfigScreen"], [{"x": 320, "y": 210}]),
+        ("alert", ["screen:AlertScreen"], [{"x": 320, "y": 165}]),
+        ("error", ["screen:ErrorScreen"], [{"x": 320, "y": 150}]),
+        ("out_of_memory", ["screen:OutOfMemoryScreen"], [{"x": 200, "y": 340}]),
+        ("backup_confirm", ["screen:BackupConfirmScreen"], [{"x": 200, "y": 134}]),
+        ("confirm_experimental", ["screen:ConfirmExperimentalFeaturesScreen"], [{"x": 200, "y": 340}]),
+        ("datapack_load_failure", ["screen:DatapackLoadFailureScreen"], [{"x": 200, "y": 165}]),
+        ("optimize_world", ["screen:OptimizeWorldScreen"], [{"x": 320, "y": 250}]),
+        ("recover_world_data", ["screen:RecoverWorldDataScreen"], [{"x": 200, "y": 210}]),
+        ("notice_with_link", ["screen:NoticeWithLinkScreen"], [{"x": 200, "y": 210}]),
+        ("unsupported_graphics", ["screen:UnsupportedGraphicsWarningScreen"], [{"x": 320, "y": 220}]),
+        ("popup", ["widget:PopupScreen"], [{"x": 250, "y": 220}]),
+        ("credits_and_attribution", ["screen:CreditsAndAttributionScreen"], [{"x": 320, "y": 70}, {"x": 320, "y": 340}]),
+        ("server_links", ["screen:ServerLinksScreen"], [{"x": 320, "y": 340}]),
+        ("social_interactions", ["screen:SocialInteractionsScreen"], [{"x": 320, "y": 340}]),
+        ("chat_selection", ["screen:ChatSelectionScreen"], [{"x": 200, "y": 338}]),
+        ("report_player", ["screen:ReportPlayerScreen"], [{"x": 320, "y": 180}]),
+        ("report_reason_selection", ["screen:ReportReasonSelectionScreen"], [{"x": 200, "y": 340}]),
+        ("discard_report_warning", ["screen:DiscardReportWarningScreen"], [{"x": 200, "y": 340}]),
+        ("safety", ["screen:SafetyScreen"], [{"x": 200, "y": 340}]),
+        ("accessibility_onboarding", ["screen:AccessibilityOnboardingScreen"], [{"x": 320, "y": 340}]),
+        ("demo_intro", ["screen:DemoIntroScreen"], [{"x": 260, "y": 236}]),
+    ]
+
+    for key, lids, probes in surfaces:
+        cid = f"vanilla_{key}"
+        out.append(
+            Scenario(
+                case_id=cid,
+                suite="screens",
+                ledger_ids=lids,
+                request={
+                    "case_id": cid,
+                    "env": env,
+                    "initial_state": {"screen": f"vanilla:{key}"},
+                    "steps": [{"type": "render", "tick": 12, "hit_probes": probes}],
+                },
+            )
+        )
+    return out
 
 
 def run_coverage_guided_fuzz(
