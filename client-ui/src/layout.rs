@@ -227,6 +227,61 @@ pub(crate) fn build_ctx<'a>(
         Screen::JigsawBlock => jigsaw_block(&mut ctx),
         Screen::Advancements => advancements(&mut ctx),
         Screen::Statistics => statistics(&mut ctx),
+        Screen::ShareToLan => {
+            use crate::state::WidgetId;
+            let mut logical = UiDrawList::new();
+            if let Some(ws) = crate::vanilla_screens::render_vanilla_surface(
+                "share_to_lan",
+                ctx.w as u32,
+                ctx.h as u32,
+                0,
+                &mut logical,
+            ) {
+                crate::vanilla_screens::append_scaled_logical_draw_list(
+                    &logical,
+                    ctx.s.max(1) as u32,
+                    &mut ctx.list,
+                );
+                for (id, r) in ws {
+                    let wid = match id.as_str() {
+                        "game_mode" => Some(WidgetId::ShareToLanGameMode),
+                        "allow_commands" => Some(WidgetId::ShareToLanCommands),
+                        "start_lan" => Some(WidgetId::ShareToLanStart),
+                        "cancel" => Some(WidgetId::ShareToLanCancel),
+                        _ => None,
+                    };
+                    if let Some(wid) = wid {
+                        ctx.regions.push(HitRegion { id: wid, rect: ctx.phys(r), modal: false });
+                    }
+                }
+            }
+        }
+        Screen::CreditsAndAttribution => {
+            use crate::state::WidgetId;
+            let mut logical = UiDrawList::new();
+            if let Some(ws) = crate::vanilla_screens::render_vanilla_surface(
+                "credits_and_attribution",
+                ctx.w as u32,
+                ctx.h as u32,
+                0,
+                &mut logical,
+            ) {
+                crate::vanilla_screens::append_scaled_logical_draw_list(
+                    &logical,
+                    ctx.s.max(1) as u32,
+                    &mut ctx.list,
+                );
+                for (id, r) in ws {
+                    if id == "done" {
+                        ctx.regions.push(HitRegion {
+                            id: WidgetId::CreditsDone,
+                            rect: ctx.phys(r),
+                            modal: false,
+                        });
+                    }
+                }
+            }
+        }
     }
     if state.modal.is_some() {
         ctx.regions.clear();

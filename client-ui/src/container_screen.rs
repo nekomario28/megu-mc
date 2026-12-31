@@ -3869,8 +3869,8 @@ impl ContainerScreenState {
         for (text, _) in &lines {
             w = w.max(text_width(text, 1) as i32);
         }
-        let h = lines.len() as i32 * 10 + 6;
-        (w + 8, h.max(10))
+        let h = if lines.len() <= 1 { 8 } else { lines.len() as i32 * 10 };
+        (w.max(1), h)
     }
 
     /// Tooltip rectangle at the pointer, positioned by vanilla
@@ -4643,27 +4643,25 @@ impl ContainerScreenState {
         let Some(item) = self.tooltip_item() else {
             return;
         };
-        // Vanilla `TooltipRenderUtil.renderTooltipBackground`:
-        // dark purple background `0xF0100010` + inner 1px vertical gradient frame `0x505000FF -> 0x5028007F`.
-        let bg = UiColor::rgba(16, 0, 16, 240);
-        let border_top = UiColor::rgba(80, 0, 255, 80);
-        let border_bot = UiColor::rgba(40, 0, 127, 80);
-        out.fill_rect(rect, bg);
-        if rect.w >= 2 && rect.h >= 2 {
-            out.fill_rect(UiRect::new(rect.x + 1, rect.y + 1, rect.w - 2, 1), border_top);
-            out.fill_rect(UiRect::new(rect.x + 1, rect.bottom() - 2, rect.w - 2, 1), border_bot);
-        }
-        if rect.w >= 2 && rect.h >= 4 {
-            out.fill_gradient(UiRect::new(rect.x + 1, rect.y + 2, 1, rect.h - 4), border_top, border_bot);
-            out.fill_gradient(UiRect::new(rect.right() - 2, rect.y + 2, 1, rect.h - 4), border_top, border_bot);
-        }
-        let mut y = rect.y + 3;
-        for (text, color) in self.tooltip_display_lines(&item, viewport_w, viewport_h) {
-            if y + 8 > rect.bottom() - 2 {
-                break;
-            }
-            let clipped = clip_text(&text, (rect.w as i32 - 6).max(1));
-            out.text_shadowed(rect.x + 3, y, 1, color, clipped);
+        let lines = self.tooltip_display_lines(&item, viewport_w, viewport_h);
+        let content_w = lines
+            .iter()
+            .map(|(text, _)| text_width(text, 1) as i32)
+            .max()
+            .unwrap_or(0)
+            .max(1);
+        let content_h = if lines.len() <= 1 {
+            8
+        } else {
+            lines.len() as i32 * 10
+        };
+        crate::vanilla_components::controls::draw_vanilla_tooltip_background(
+            rect.x, rect.y, content_w, content_h, out,
+        );
+        let mut y = rect.y;
+        for (text, color) in lines {
+            let clipped = clip_text(&text, content_w.max(1));
+            out.text_shadowed(rect.x, y, 1, color, clipped);
             y += 10;
         }
     }

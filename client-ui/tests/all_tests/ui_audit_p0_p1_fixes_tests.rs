@@ -446,7 +446,7 @@ fn container_tooltip_wraps_cjk_rows_and_clamps_inside_framebuffer() {
     assert!(lore_rows.len() >= 2, "long CJK lore wraps into multiple rows");
     assert!(lore_rows.len() <= 17, "viewport row budget is enforced");
     for (x, y, scale, text) in lore_rows {
-        assert!(x + text_width(text, scale) as i32 <= tooltip.right() - 2);
+        assert!(x + text_width(text, scale) as i32 <= tooltip.right());
         assert!(y + 8 * scale as i32 <= tooltip.bottom());
     }
 }

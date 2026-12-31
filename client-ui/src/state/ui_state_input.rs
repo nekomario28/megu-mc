@@ -87,11 +87,10 @@ impl UiState {
                 } else {
                     super::ui_state::UiCursorShape::Default
                 };
-                // A captured slider keeps the pointer for the whole drag
-                // (`Screen.mouseDragged`), even once it leaves the track's
-                // vertical bounds: the value follows `x` only.
+                // A captured slider or scrollbar keeps the pointer for the whole drag
+                // (`Screen.mouseDragged`), even once it leaves the widget's bounds.
                 if let Some(id) = self.pointer_capture {
-                    return self.drag_pointer(id, x);
+                    return self.drag_pointer(id, x, y);
                 }
                 Vec::new()
             }
@@ -138,7 +137,17 @@ impl UiState {
     /// every embedded sub-screen matches that enum exhaustively and none of
     /// them owns a draggable track.
     pub fn pointer_up(&mut self, _x: i32, _y: i32) -> Vec<UiAction> {
-        self.pointer_capture = None;
+        if let Some(captured) = self.pointer_capture.take() {
+            // Vanilla `AbstractSliderButton.onRelease`: sliders are silent on press
+            // and emit `ui.button.click` (1.0, 0.25) when the drag is released.
+            if Self::is_slider_track(captured) {
+                self.side_effects.sounds.push(super::ui_state::UiSoundEffect {
+                    event: "minecraft:ui.button.click",
+                    pitch: 1.0,
+                    volume: 0.25,
+                });
+            }
+        }
         Vec::new()
     }
 
@@ -443,9 +452,12 @@ impl UiState {
             super::ui_state::UiCursorShape::Default
         };
         self.side_effects.text_selection_all = false;
-        // Vanilla `AbstractWidget.playDownSound`: buttons/sliders emit `ui.button.click` (1.0, 0.25);
-        // `EditBox.playDownSound` is a no-op.
-        if !is_text {
+        let is_slider = Self::is_slider_track(region.id);
+        let is_scrollbar = region.id == WidgetId::SettingsScrollbar;
+        // Vanilla `AbstractWidget.playDownSound`: regular buttons emit `ui.button.click` on press,
+        // whereas `EditBox.playDownSound` and `AbstractSliderButton.playDownSound` are no-ops
+        // (sliders play `ui.button.click` on `onRelease` instead).
+        if !is_text && !is_slider && !is_scrollbar {
             self.side_effects.sounds.push(super::ui_state::UiSoundEffect {
                 event: "minecraft:ui.button.click",
                 pitch: 1.0,
@@ -463,10 +475,9 @@ impl UiState {
         if region.id != WidgetId::SingleplayerSearchField {
             self.singleplayer.search_focused = false;
         }
-        // Vanilla `AbstractSliderButton.onClick` captures the pointer: the
-        // press both sets the value and arms the drag, which is why a click and
-        // a drag on the same track position must produce the same value.
-        self.pointer_capture = Self::is_slider_track(region.id).then_some(region.id);
+        // Vanilla `AbstractSliderButton.onClick` & `AbstractSelectionList.updateScrollingState`
+        // capture the pointer so drag steps track continuously even outside the widget bounds.
+        self.pointer_capture = (is_slider || is_scrollbar).then_some(region.id);
         self.activate(region.id, x, y, region.rect)
     }
 

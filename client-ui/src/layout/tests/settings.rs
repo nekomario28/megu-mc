@@ -528,3 +528,133 @@ fn slider_click_and_drag_share_one_mapping_and_release_ends_the_drag() {
     assert!(moved.is_empty(), "a released track must not adjust");
     assert_eq!(ui.settings.fov_deg, released);
 }
+
+#[test]
+fn audio_sliders_drag_continuously_with_vanilla_release_sound_and_inset() {
+    let mut ui = menu_state(UiLang::En, Screen::Settings(SettingsTab::Audio));
+    ui.settings_layout = SettingsLayoutMode::VanillaSubScreen;
+    ui.ui_scale = 2;
+    let _ = ui.render(1280, 720);
+    let master = ui
+        .hit_regions
+        .iter()
+        .find(|r| r.id == WidgetId::AudioMaster)
+        .copied()
+        .expect("AudioMaster slider must be painted");
+    let mid_y = master.rect.y + master.rect.h as i32 / 2;
+
+    // Vanilla AbstractSliderButton: silent on press, handle inset = 4 * scale (8px at 2x)
+    ui.clear_step_side_effects();
+    let _ = ui.handle_input(UiInputEvent::Click {
+        x: master.rect.x + 8,
+        y: mid_y,
+    });
+    assert_eq!(ui.settings.audio.master, 0);
+    assert!(
+        ui.side_effects.sounds.is_empty(),
+        "Vanilla AbstractSliderButton.playDownSound is silent on press"
+    );
+    assert_eq!(ui.pointer_capture, Some(WidgetId::AudioMaster));
+
+    // Drag to right handle stop (x + w - 8) -> exact 100%, still silent during drag
+    let _ = ui.handle_input(UiInputEvent::MouseMove {
+        x: master.rect.right() - 8,
+        y: mid_y - 120,
+    });
+    assert_eq!(ui.settings.audio.master, 100);
+    assert!(ui.side_effects.sounds.is_empty());
+
+    // Release -> emits Vanilla ui.button.click confirmation sound
+    let _ = ui.pointer_up(master.rect.right() - 8, mid_y);
+    assert_eq!(ui.pointer_capture, None);
+    assert_eq!(ui.side_effects.sounds.len(), 1);
+    assert_eq!(ui.side_effects.sounds[0].event, "minecraft:ui.button.click");
+}
+
+#[test]
+fn options_scrollbar_clicks_and_drags_smoothly() {
+    let mut ui = menu_state(UiLang::En, Screen::Settings(SettingsTab::Video));
+    ui.settings_layout = SettingsLayoutMode::VanillaSubScreen;
+    ui.ui_scale = 2;
+    let _ = ui.render(1280, 720);
+    let bar = ui
+        .hit_regions
+        .iter()
+        .find(|r| r.id == WidgetId::SettingsScrollbar)
+        .copied()
+        .expect("VideoSettingsScreen must expose interactive SettingsScrollbar");
+
+    let _ = ui.handle_input(UiInputEvent::Click {
+        x: bar.rect.x + 2,
+        y: bar.rect.bottom() - 2,
+    });
+    assert_eq!(ui.pointer_capture, Some(WidgetId::SettingsScrollbar));
+    let at_bottom = ui.menu_scroll.settings_video;
+    assert!(at_bottom > 0, "clicking bottom of scrollbar must scroll down");
+
+    // Drag horizontally outside the bar back to the top -> scrolls to 0
+    let _ = ui.handle_input(UiInputEvent::MouseMove {
+        x: bar.rect.x - 100,
+        y: bar.rect.y,
+    });
+    assert_eq!(ui.menu_scroll.settings_video, 0);
+    let _ = ui.pointer_up(bar.rect.x - 100, bar.rect.y);
+    assert_eq!(ui.pointer_capture, None);
+}
+
+#[test]
+fn pause_open_to_lan_and_options_credits_navigate_live() {
+    let mut ui = menu_state(UiLang::En, Screen::Pause);
+    let _ = ui.render(1280, 720);
+    let lan = ui
+        .hit_regions
+        .iter()
+        .find(|r| r.id == WidgetId::PauseInvite)
+        .copied()
+        .expect("Pause Open to LAN button");
+    let _ = ui.handle_input(UiInputEvent::Click {
+        x: lan.rect.x + 4,
+        y: lan.rect.y + 4,
+    });
+    assert_eq!(ui.screen, Screen::ShareToLan);
+    let _ = ui.render(1280, 720);
+    let cancel = ui
+        .hit_regions
+        .iter()
+        .find(|r| r.id == WidgetId::ShareToLanCancel)
+        .copied()
+        .expect("ShareToLan Cancel button");
+    let _ = ui.handle_input(UiInputEvent::Click {
+        x: cancel.rect.x + 4,
+        y: cancel.rect.y + 4,
+    });
+    assert_eq!(ui.screen, Screen::Pause);
+
+    // Options -> Credits & Attribution -> Done
+    let mut opt = menu_state(UiLang::En, Screen::Settings(SettingsTab::Video));
+    opt.settings_layout = SettingsLayoutMode::VanillaOptionsGrid;
+    let _ = opt.render(1280, 720);
+    let cred = opt
+        .hit_regions
+        .iter()
+        .find(|r| r.id == WidgetId::OptionsCreditsAndAttribution)
+        .copied()
+        .expect("Options Credits & Attribution button");
+    let _ = opt.handle_input(UiInputEvent::Click {
+        x: cred.rect.x + 4,
+        y: cred.rect.y + 4,
+    });
+    assert_eq!(opt.screen, Screen::CreditsAndAttribution);
+    let _ = opt.render(1280, 720);
+    let done = opt
+        .hit_regions
+        .iter()
+        .find(|r| r.id == WidgetId::CreditsDone)
+        .copied()
+        .expect("Credits Done button");
+    let _ = opt.handle_input(UiInputEvent::Click {
+        x: done.rect.x + 4,
+        y: done.rect.y + 4,
+    });
+    assert_eq!(opt.screen, Screen::Settings(SettingsTab::Video));
+}

@@ -139,6 +139,17 @@ impl UiState {
             | WidgetId::VideoFovEffectScale
             | WidgetId::VideoGlintSpeed
             | WidgetId::VideoGlintStrength
+            | WidgetId::AudioMaster
+            | WidgetId::AudioMusic
+            | WidgetId::AudioRecord
+            | WidgetId::AudioWeather
+            | WidgetId::AudioBlocks
+            | WidgetId::AudioHostile
+            | WidgetId::AudioFriendly
+            | WidgetId::AudioPlayers
+            | WidgetId::AudioAmbient
+            | WidgetId::AudioVoice
+            | WidgetId::AudioMaxVolumeCap
             | WidgetId::ControlSensitivity
             | WidgetId::QolToolWarn
             | WidgetId::QolChatHistory
@@ -156,8 +167,40 @@ impl UiState {
     /// track) both land here, so the two agree by construction. `rect` is the
     /// painted hit region, i.e. the same track the knob is drawn on.
     pub(super) fn set_slider_track(&mut self, id: WidgetId, x: i32, rect: UiRect) -> Vec<UiAction> {
-        let frac = ((x - rect.x) as f32 / rect.w.max(1) as f32).clamp(0.0, 1.0);
+        let scale = if self.render_h > 0 {
+            self.effective_scale(self.render_h)
+        } else {
+            1
+        };
+        let frac = crate::vanilla_components::controls::slider_value_from_pointer(x, rect, scale);
         match id {
+            WidgetId::AudioMaster
+            | WidgetId::AudioMusic
+            | WidgetId::AudioRecord
+            | WidgetId::AudioWeather
+            | WidgetId::AudioBlocks
+            | WidgetId::AudioHostile
+            | WidgetId::AudioFriendly
+            | WidgetId::AudioPlayers
+            | WidgetId::AudioAmbient
+            | WidgetId::AudioVoice
+            | WidgetId::AudioMaxVolumeCap => {
+                let pct = (frac * 100.0).round().clamp(0.0, 100.0) as u8;
+                self.edit_settings(|s| match id {
+                    WidgetId::AudioMaster => s.audio.master = pct,
+                    WidgetId::AudioMusic => s.audio.music = pct,
+                    WidgetId::AudioRecord => s.audio.record = pct,
+                    WidgetId::AudioWeather => s.audio.weather = pct,
+                    WidgetId::AudioBlocks => s.audio.blocks = pct,
+                    WidgetId::AudioHostile => s.audio.hostile = pct,
+                    WidgetId::AudioFriendly => s.audio.friendly = pct,
+                    WidgetId::AudioPlayers => s.audio.players = pct,
+                    WidgetId::AudioAmbient => s.audio.ambient = pct,
+                    WidgetId::AudioVoice => s.audio.voice = pct,
+                    WidgetId::AudioMaxVolumeCap => s.audio.max_volume_cap = pct,
+                    _ => {}
+                })
+            }
             WidgetId::OptionsFov => {
                 // Vanilla `fov` slider: `Mth.lerp(frac, 30, 110)`.
                 let deg = (30.0 + frac * 80.0).round() as u16;
@@ -269,22 +312,54 @@ impl UiState {
         }
     }
 
-    /// Continue a captured drag: re-apply the slider mapping for `id` at `x`.
+    /// Continue a captured drag: re-apply the slider mapping (`x`) or scrollbar mapping (`y`).
     /// A capture whose track is no longer painted (the screen changed under
     /// the pointer) is dropped instead of dragging a widget that is gone.
-    pub(super) fn drag_pointer(&mut self, id: WidgetId, x: i32) -> Vec<UiAction> {
+    pub(super) fn drag_pointer(&mut self, id: WidgetId, x: i32, y: i32) -> Vec<UiAction> {
         let Some(rect) = self
             .hit_regions
             .iter()
             .find(|region| region.id == id)
             .map(|region| region.rect)
         else {
-            if Self::is_slider_track(id) {
+            if Self::is_slider_track(id) || id == WidgetId::SettingsScrollbar {
                 self.pointer_capture = None;
             }
             return Vec::new();
         };
+        if id == WidgetId::SettingsScrollbar {
+            self.set_scrollbar_from_pointer(y, rect);
+            return Vec::new();
+        }
         self.set_slider_track(id, x, rect)
+    }
+
+    pub(super) fn set_scrollbar_from_pointer(&mut self, y: i32, track_rect: UiRect) {
+        let scale = if self.render_h > 0 {
+            self.effective_scale(self.render_h)
+        } else {
+            1
+        };
+        let lw = if self.render_w > 0 {
+            (self.render_w / scale.max(1)) as i32
+        } else {
+            640
+        };
+        let lh = if self.render_h > 0 {
+            (self.render_h / scale.max(1)) as i32
+        } else {
+            360
+        };
+        let max_scroll = self.active_menu_scroll_limit(lw, lh) as i32;
+        let next = crate::vanilla_components::controls::scrollbar_scroll_from_pointer(
+            y,
+            track_rect,
+            max_scroll,
+            scale,
+        );
+        if let Some(slot) = self.active_menu_scroll_mut() {
+            *slot = next;
+        }
     }
 
     /// Navigate to `screen` and report the transition as an action —
@@ -391,7 +466,7 @@ impl UiState {
         &mut self,
         id: WidgetId,
         x: i32,
-        _y: i32,
+        y: i32,
         rect: UiRect,
     ) -> Vec<UiAction> {
         // The Resource Packs screen's rows, arrows and footer buttons are its
@@ -403,10 +478,14 @@ impl UiState {
                 None => Vec::new(),
             };
         }
-        // Slider tracks resolve through the one mapping the drag path also
-        // uses, so a press and a drag that land on the same `x` agree.
+        // Slider tracks and scrollbars resolve through the one mapping the drag
+        // path also uses, so press and drag agree by construction.
         if Self::is_slider_track(id) {
             return self.set_slider_track(id, x, rect);
+        }
+        if id == WidgetId::SettingsScrollbar {
+            self.set_scrollbar_from_pointer(y, rect);
+            return Vec::new();
         }
         if let Some(actions) = self.activate_title(id) {
             return actions;
@@ -1285,13 +1364,21 @@ impl UiState {
             }
             WidgetId::ModSyncPromptConfirm => vec![UiAction::ConfirmModSyncDownload],
             WidgetId::ModSyncPromptCancel => self.title_action(UiAction::CancelModSync),
-            WidgetId::PauseBackToGame | WidgetId::RecipeBrowserDone => self.back_action(),
+            WidgetId::PauseBackToGame
+            | WidgetId::RecipeBrowserDone
+            | WidgetId::CreditsDone
+            | WidgetId::ShareToLanCancel
+            | WidgetId::ShareToLanStart => self.back_action(),
+            WidgetId::OptionsCreditsAndAttribution => {
+                self.open_screen(Screen::CreditsAndAttribution)
+            }
+            WidgetId::ShareToLanGameMode | WidgetId::ShareToLanCommands => Vec::new(),
             WidgetId::PauseSettings => self.open_screen(Screen::Settings(SettingsTab::Video)),
             WidgetId::PauseAdvancements => vec![UiAction::ShowAdvancements],
             WidgetId::PauseStatistics => vec![UiAction::ShowStatistics],
             WidgetId::PauseRecipeBrowser => self.open_recipe_browser(),
             WidgetId::PauseSaveReplay => vec![UiAction::SaveInstantReplay],
-            WidgetId::PauseInvite => self.open_screen(Screen::Friends),
+            WidgetId::PauseInvite => self.open_screen(Screen::ShareToLan),
             WidgetId::PauseSaveQuit => {
                 // `LeaveWorld` tears the live session down before the
                 // title screen lands — like `DeathTitleScreen`, leaving

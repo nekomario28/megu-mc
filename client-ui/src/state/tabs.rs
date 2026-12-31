@@ -293,4 +293,8 @@ pub enum Screen {
     /// Vanilla 1.21.1 `StatsScreen` — `General` / `Items` / `Mobs` tabs over the
     /// server's `award_stats` counters, driven by [`UiState::statistics`].
     Statistics,
+    /// Vanilla 1.21.1 `ShareToLanScreen` — opened from Pause menu's `Open to LAN`.
+    ShareToLan,
+    /// Vanilla 1.21.1 `CreditsAndAttributionScreen` — opened from Options grid cell 9.
+    CreditsAndAttribution,
 }

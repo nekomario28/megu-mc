@@ -432,6 +432,17 @@ pub enum WidgetId {
     PauseInvite,
     PauseSaveQuit,
     PauseReportBug,
+    /// Interactive 6px Vanilla `AbstractSelectionList` scrollbar in Options screens.
+    SettingsScrollbar,
+    /// Vanilla `OptionsScreen` grid cell 9: `Credits & Attribution...`.
+    OptionsCreditsAndAttribution,
+    /// Vanilla `ShareToLanScreen` controls.
+    ShareToLanGameMode,
+    ShareToLanCommands,
+    ShareToLanStart,
+    ShareToLanCancel,
+    /// Vanilla `CreditsAndAttributionScreen` Done footer button.
+    CreditsDone,
     // Crash recovery (+ confirmation modal)
     CrashSendReport,
     CrashCopyReport,

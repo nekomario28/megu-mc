@@ -11,6 +11,7 @@
 //!   (`ImageButton`, `ImageWidget`, `SpriteIconButton`, `LockIconButton`, `PlainTextButton`,
 //!   `StateSwitchingButton`), `LoadingDotsWidget`, `PlayerSkinWidget`, and `MultilineTextField`.
 
+pub mod controls;
 pub mod debug_charts;
 pub mod tabs;
 

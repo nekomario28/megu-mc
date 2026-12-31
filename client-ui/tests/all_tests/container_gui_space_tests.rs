@@ -278,11 +278,12 @@ fn container_tooltip_anchors_to_the_cursor_at_every_gui_scale() {
         let tip = layout_tooltip(&screen, space).expect("hovered stack emits a tooltip");
         assert_eq!((tip.x, tip.y), (52, 48), "cursor anchor at guiScale {scale}");
 
-        // The painted frame is that same rectangle, projected once.
+        // Vanilla `TooltipRenderUtil.renderTooltipBackground` expands 3px outward around `(x, y, w, h)`.
+        let bg_frame = UiRect::new(tip.x - 3, tip.y - 3, tip.w + 6, tip.h + 6);
         let painted = painted_rects(&render(&screen, space));
         assert!(
-            painted.contains(&project(tip, scale)),
-            "tooltip frame {tip:?} is not painted at guiScale {scale}"
+            painted.contains(&project(bg_frame, scale)),
+            "tooltip frame {bg_frame:?} is not painted at guiScale {scale}"
         );
     }
 }
@@ -319,7 +320,7 @@ fn container_tooltip_flips_and_lifts_at_the_right_and_bottom_edges() {
         assert!(right.right() <= vw, "tooltip crosses the right edge");
         assert_eq!(right.w as i32, tw);
 
-        screen.set_pointer(vw / 2, vh - 2);
+        screen.set_pointer(vw / 2, vh + 2);
         let bottom = layout_tooltip(&screen, space).expect("tooltip");
         assert_eq!(
             bottom.y,
@@ -346,7 +347,7 @@ fn container_tooltip_paints_above_the_slot_grid() {
     screen.hover(Some(10));
     screen.set_pointer(200, 120);
     let tip = layout_tooltip(&screen, space).expect("tooltip");
-    let frame = project(tip, 4);
+    let frame = project(UiRect::new(tip.x - 3, tip.y - 3, tip.w + 6, tip.h + 6), 4);
     let list = render(&screen, space);
 
     let last_icon = list

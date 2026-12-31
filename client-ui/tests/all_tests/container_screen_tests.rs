@@ -475,9 +475,9 @@ fn tooltip_flips_and_lifts_inside_small_viewport() {
     );
     screen.set_cursor(Some(stack(14, 2).with_name("Cursor Stack Tooltip")));
     screen.hover(None);
-    // The cursor rest stack is the tooltip owner; the pointer sits in the
-    // bottom-right corner so both vanilla corrections apply.
-    screen.set_pointer(315, 235);
+    // The cursor rest stack is the tooltip owner; the pointer sits at the
+    // bottom-right edge so both vanilla right-flip and bottom-lift corrections apply.
+    screen.set_pointer(315, 242);
     let layout = screen.layout(320.0, 240.0);
     let tip = layout.tooltip.expect("tooltip rect");
     assert_eq!(

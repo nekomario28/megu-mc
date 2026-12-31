@@ -73,11 +73,8 @@ pub(crate) fn settings_scroller(ctx: &mut Ctx, list_top: i32, band_top: i32, scr
         } else {
             ctx.fill(track_x, list_top, OPT_SCROLL_W, track_h, UiColor::rgb(0, 0, 0));
         }
-        let thumb_max = (track_h - 4).max(8);
-        let thumb_h =
-            (track_h * track_h / (track_h + max_scroll)).clamp(32.min(thumb_max), thumb_max);
-        let travel = (track_h - thumb_h).max(1);
-        let thumb_y = list_top + scroll * travel / max_scroll.max(1);
+        let (thumb_y, thumb_h) =
+            crate::vanilla_components::controls::scrollbar_thumb(list_top, track_h, max_scroll, scroll);
         let thumb_r = lr(track_x, thumb_y, OPT_SCROLL_W, thumb_h);
         let sc_sprite = megu_core::ui_contract::SpriteId::Scroller;
         if ctx.gui_atlas.is_some_and(|a| a.has(sc_sprite)) {
@@ -95,6 +92,11 @@ pub(crate) fn settings_scroller(ctx: &mut Ctx, list_top: i32, band_top: i32, scr
                 UiColor::rgb(192, 192, 192),
             );
         }
+        ctx.regions.push(HitRegion {
+            id: WidgetId::SettingsScrollbar,
+            rect: ctx.phys(track_r),
+            modal: false,
+        });
     }
 }
 
@@ -543,7 +545,7 @@ pub(crate) fn settings_vanilla_options(ctx: &mut Ctx) {
     cell(ctx, 6, Some(WidgetId::SettingsResourcePacks), "options.resourcepack", "Resource Packs...", "リソースパック...");
     cell(ctx, 7, Some(WidgetId::OptionsGridTab(SettingsTab::AccessibilitySettings)), "options.accessibility", "Accessibility Settings...", "ユーザー補助...");
     cell(ctx, 8, Some(WidgetId::OptionsGridTab(SettingsTab::Telemetry)), "options.telemetry", "Telemetry Data...", "テレメトリーデータ...");
-    cell(ctx, 9, None, "options.credits_and_attribution", "Credits & Attribution...", "クレジットと帰属...");
+    cell(ctx, 9, Some(WidgetId::OptionsCreditsAndAttribution), "options.credits_and_attribution", "Credits & Attribution...", "クレジットと帰属...");
     ctx.band_top = i32::MAX;
 
     settings_grid_footer(ctx);
