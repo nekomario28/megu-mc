@@ -268,6 +268,20 @@ def _compare_text_and_glyphs(
                     f"Text '{text}' clip scissor mismatch: Vanilla={vt.get('clip')} vs Megu={mt.get('clip')}",
                 )
             )
+        # Text color parity on key verified roles (catches silent color/dimming drift)
+        if role in ("probe_label", "slot_count", "edit_box_text") and _color_rgb(vt.get("color")) != _color_rgb(mt.get("color")):
+            out.append(
+                DiffFinding(
+                    case_id,
+                    step_idx,
+                    "text_color_mismatch",
+                    f"text.{role}.color",
+                    f"text.{role}.color",
+                    _color_rgb(vt.get("color")),
+                    _color_rgb(mt.get("color")),
+                    f"Text '{text}' RGB color mismatch: Vanilla={_color_rgb(vt.get('color'))} vs Megu={_color_rgb(mt.get('color'))}",
+                )
+            )
         # Drop-shadow parity
         if vt.get("drop_shadow") != mt.get("drop_shadow"):
             out.append(
@@ -304,6 +318,48 @@ def _compare_text_and_glyphs(
                     "covered_by_vanilla_font",
                     f"missing:{uniq}",
                     f"Megu fell back to missing glyph box for '{uniq}' in '{text}' while Vanilla resolved real glyphs",
+                )
+            )
+
+
+def _compare_sprites(
+    case_id: str,
+    step_idx: int,
+    v_ops: list[dict[str, Any]],
+    m_ops: list[dict[str, Any]],
+    out: list[DiffFinding],
+) -> None:
+    """Compare explicit Sprite draw ops (sprite key + rect) when emitted by Vanilla."""
+    v_sp = [op for op in v_ops if op.get("kind") == "Sprite"]
+    if not v_sp:
+        return
+    m_sp = [op for op in m_ops if op.get("kind") == "Sprite"]
+    if len(v_sp) != len(m_sp):
+        out.append(
+            DiffFinding(
+                case_id,
+                step_idx,
+                "sprite_mismatch",
+                "sprite.count",
+                "sprites.len",
+                len(v_sp),
+                len(m_sp),
+                f"Sprite op count mismatch: Vanilla={len(v_sp)} vs Megu={len(m_sp)}",
+            )
+        )
+        return
+    for idx, (vs, ms) in enumerate(zip(v_sp, m_sp)):
+        if vs.get("sprite") != ms.get("sprite") or vs.get("rect") != ms.get("rect"):
+            out.append(
+                DiffFinding(
+                    case_id,
+                    step_idx,
+                    "sprite_mismatch",
+                    f"sprite.{vs.get('role', 'sprite')}",
+                    f"sprites[{idx}]",
+                    {"sprite": vs.get("sprite"), "rect": vs.get("rect")},
+                    {"sprite": ms.get("sprite"), "rect": ms.get("rect")},
+                    f"Sprite '{vs.get('sprite')}' geometry/key mismatch",
                 )
             )
 
@@ -427,6 +483,7 @@ def compare_traces(
         _compare_z_relation(case_id, s_idx, "slot_highlight", "slot_item", v_ops, m_ops, findings)
         _compare_z_relation(case_id, s_idx, "drag_ghost_fill", "slot_item", v_ops, m_ops, findings)
         _compare_tooltip_gradient(case_id, s_idx, v_ops, m_ops, findings)
+        _compare_sprites(case_id, s_idx, v_ops, m_ops, findings)
         _compare_text_and_glyphs(case_id, s_idx, v_ops, m_ops, findings)
 
         # 3. Hit-test boundary probes
@@ -461,15 +518,13 @@ def compare_traces(
                     )
                 )
 
-        # 3b. Widget layout geometry parity for non-container screens
+        # 3b. Widget layout geometry parity for non-container screens (ZERO skip list!)
         v_widgets = vs.get("widgets")
         m_widgets = ms.get("widgets")
         if isinstance(v_widgets, list) and isinstance(m_widgets, list):
             m_wmap = {w.get("id"): w.get("rect") for w in m_widgets}
             for vw in v_widgets:
                 wid = vw.get("id")
-                if wid in ("realms", "fov", "video", "sounds", "language", "resource_packs"):
-                    continue
                 vr = vw.get("rect")
                 mr = m_wmap.get(wid)
                 if mr is None:

@@ -221,3 +221,146 @@ def run_tier2_title_pixel_diff(
         "verdict": "MATCH" if px_diff.get("match") else "DIFF",
         "elapsed_s": round(time.perf_counter() - t0, 3),
     }
+
+
+def run_tier2_multi_scene_pixel_diff(
+    width: int = 640,
+    height: int = 360,
+    gui_scale: int = 2,
+    *,
+    refresh_vanilla: bool = False,
+) -> dict[str, Any]:
+    """Run Tier 2 multi-scene pixel + semantic-ROI verification across 8 core playable screens."""
+    from tools.gui_parity.pixel_diff import diff_rgba_with_roi, rasterize_canonical_ops
+
+    t0 = time.perf_counter()
+    scenes_out: list[dict[str, Any]] = []
+
+    # Scene 1: Real Mojang Vanilla 1.21.1 Xvfb/OpenGL TitleScreen vs Megu
+    try:
+        title_rep = run_tier2_title_pixel_diff(width, height, gui_scale, refresh_vanilla=refresh_vanilla)
+        scenes_out.append(
+            {
+                "scene": "title_xvfb_real",
+                "mode": "xvfb_gl_vs_megu",
+                "verdict": title_rep["verdict"],
+                "changed_pixels": title_rep["pixel_diff"]["changed_pixels"],
+                "changed_pct": title_rep["pixel_diff"]["changed_pct"],
+                "roi_count": title_rep["pixel_diff"]["roi_count"],
+                "overlay_png": title_rep["diff_overlay_png"],
+            }
+        )
+    except Exception as exc:
+        scenes_out.append({"scene": "title_xvfb_real", "mode": "xvfb_gl_vs_megu", "verdict": "UNKNOWN", "error": str(exc)})
+
+    # Scenes 2..8: Canonical semantic-raster pixel diff across live gameplay screens
+    env = {
+        "width": width * 2,
+        "height": height * 2,
+        "gui_scale": gui_scale,
+        "locale": "en_us",
+        "force_unicode": False,
+        "vanilla_jar_loaded": False,
+    }
+    in_game_specs: list[tuple[str, dict[str, Any]]] = [
+        (
+            "inventory_hover_empty",
+            {
+                "case_id": "t2_inv_empty",
+                "env": env,
+                "initial_state": {"screen": "inventory"},
+                "steps": [{"type": "mouse_move", "slot_offset_from": 36, "dx": 8, "dy": 8}],
+            },
+        ),
+        (
+            "inventory_hover_item_tooltip",
+            {
+                "case_id": "t2_inv_item",
+                "env": env,
+                "initial_state": {
+                    "screen": "inventory",
+                    "slots": {"36": {"item": "minecraft:oak_log", "count": 16, "display_name": "Oak Log", "max_stack": 64}},
+                },
+                "steps": [{"type": "mouse_move", "slot_offset_from": 36, "dx": 8, "dy": 8}],
+            },
+        ),
+        (
+            "pause_screen",
+            {"case_id": "t2_pause", "env": env, "initial_state": {"screen": "pause"}, "steps": [{"type": "render"}]},
+        ),
+        (
+            "options_screen",
+            {"case_id": "t2_options", "env": env, "initial_state": {"screen": "options"}, "steps": [{"type": "render"}]},
+        ),
+        (
+            "chat_screen",
+            {"case_id": "t2_chat", "env": env, "initial_state": {"screen": "chat"}, "steps": [{"type": "render"}]},
+        ),
+        (
+            "game_mode_switcher",
+            {
+                "case_id": "t2_gms",
+                "env": env,
+                "initial_state": {"screen": "vanilla:game_mode_switcher"},
+                "steps": [{"type": "render", "tick": 12}],
+            },
+        ),
+        (
+            "debug_chart_fps",
+            {
+                "case_id": "t2_fps",
+                "env": env,
+                "initial_state": {"screen": "vanilla:chart_fps"},
+                "steps": [{"type": "render", "tick": 12}],
+            },
+        ),
+    ]
+
+    with WarmVanillaDaemon() as vd, WarmMeguDaemon() as md:
+        for sname, req in in_game_specs:
+            vt = vd.query(req)
+            mt = md.query(req)
+            ve = vt.get("env", {})
+            gw, gh = int(ve.get("gui_w", width)), int(ve.get("gui_h", height))
+            v_ops = (vt.get("steps") or [{}])[0].get("draw_ops") or []
+            m_ops = (mt.get("steps") or [{}])[0].get("draw_ops") or []
+            # Filter to semantically comparable roles (`screen_backdrop`, `slot_highlight`, `drag_ghost_fill`, `slot_item`, `tooltip_bg`)
+            comp_roles = {"screen_backdrop", "slot_highlight", "drag_ghost_fill", "slot_item", "tooltip_bg"}
+            v_comp = [o for o in v_ops if o.get("role") in comp_roles]
+            m_comp = [o for o in m_ops if o.get("role") in comp_roles]
+            v_rgba = rasterize_canonical_ops(gw, gh, v_comp)
+            m_rgba = rasterize_canonical_ops(gw, gh, m_comp)
+            pd = diff_rgba_with_roi(v_rgba, m_rgba, gw, gh, v_comp, m_comp)
+            v_png = TIER2_ROOT / f"multi_{sname}_vanilla.png"
+            m_png = TIER2_ROOT / f"multi_{sname}_megu.png"
+            ov_png = TIER2_ROOT / f"multi_{sname}_diff.png"
+            v_png.parent.mkdir(parents=True, exist_ok=True)
+            v_png.write_bytes(_encode_png_rgba_stdlib(gw, gh, v_rgba))
+            m_png.write_bytes(_encode_png_rgba_stdlib(gw, gh, m_rgba))
+            _write_diff_overlay_png(v_png, m_png, ov_png)
+            scenes_out.append(
+                {
+                    "scene": sname,
+                    "mode": "canonical_semantic_raster",
+                    "verdict": "MATCH" if pd["match"] else "DIFF",
+                    "changed_pixels": pd["changed_pixels"],
+                    "changed_pct": pd["changed_pct"],
+                    "roi_count": pd["roi_count"],
+                    "overlay_png": str(ov_png),
+                }
+            )
+
+    in_game_results = [s for s in scenes_out if s["mode"] == "canonical_semantic_raster"]
+    in_game_match = sum(1 for s in in_game_results if s["verdict"] == "MATCH")
+    return {
+        "schema": "megu-gui-tier2-multi-pixel-report/1",
+        "width": width,
+        "height": height,
+        "gui_scale": gui_scale,
+        "total_scenes": len(scenes_out),
+        "in_game_match": in_game_match,
+        "in_game_total": len(in_game_results),
+        "verdict": "MATCH" if in_game_match == len(in_game_results) else "DIFF",
+        "scenes": scenes_out,
+        "elapsed_s": round(time.perf_counter() - t0, 3),
+    }

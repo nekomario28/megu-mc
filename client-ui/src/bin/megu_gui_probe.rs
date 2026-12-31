@@ -452,8 +452,8 @@ fn classify_op_role(
             if all_slot_rects.iter().any(|r| r == rect) {
                 return "slot_well";
             }
-            // Tooltip background dark purple/near-black rect
-            if rect.x > panel_rect.x && color.r <= 24 && color.g <= 24 && color.b <= 32 {
+            // Exact Vanilla TooltipRenderUtil.BACKGROUND_COLOR = 0xF0100010 (rgba(16, 0, 16, 240))
+            if color.r == 16 && color.g == 0 && color.b == 16 && color.a == 240 {
                 return "tooltip_bg";
             }
             "fill"
@@ -1173,6 +1173,7 @@ fn canonical_widget_id(id: WidgetId) -> String {
     match id {
         WidgetId::TitleSingleplayer => "singleplayer".into(),
         WidgetId::TitleMultiplayer => "multiplayer".into(),
+        WidgetId::TitleLanguage => "language_btn".into(),
         WidgetId::TitleSettings => "options".into(),
         WidgetId::TitleQuit => "quit".into(),
         WidgetId::PauseBackToGame => "back_to_game".into(),
@@ -1182,6 +1183,17 @@ fn canonical_widget_id(id: WidgetId) -> String {
         WidgetId::PauseSaveQuit => "disconnect".into(),
         WidgetId::DeathRespawn => "respawn".into(),
         WidgetId::DeathTitleScreen => "title_screen".into(),
+        WidgetId::OptionsFov => "fov".into(),
+        WidgetId::OptionsGridTab(SettingsTab::Online) => "online".into(),
+        WidgetId::OptionsGridTab(SettingsTab::SkinCustomization) => "skin_customization".into(),
+        WidgetId::OptionsGridTab(SettingsTab::Audio) => "sounds".into(),
+        WidgetId::OptionsGridTab(SettingsTab::Video) => "video".into(),
+        WidgetId::OptionsGridTab(SettingsTab::Controls) => "controls".into(),
+        WidgetId::OptionsGridTab(SettingsTab::Language) => "language".into(),
+        WidgetId::OptionsGridTab(SettingsTab::ChatSettings) => "chat".into(),
+        WidgetId::SettingsResourcePacks => "resource_packs".into(),
+        WidgetId::OptionsGridTab(SettingsTab::AccessibilitySettings) => "accessibility".into(),
+        WidgetId::OptionsGridTab(SettingsTab::Telemetry) => "telemetry".into(),
         WidgetId::SettingsDone => "done".into(),
         WidgetId::SingleplayerSearchField => "search_box".into(),
         WidgetId::MultiplayerAddressField => "ip_edit".into(),
@@ -1683,6 +1695,17 @@ fn handle_non_container_screen(
                     }
                 }
             }
+            "title" => {
+                // Export exact combined row-3 envelope spanning Megu's TitleMods + TitleFriends
+                let mods = hits.iter().find(|h| h.id == WidgetId::TitleMods).map(|h| scale_rect_to_logical(h.rect, scale));
+                let friends = hits.iter().find(|h| h.id == WidgetId::TitleFriends).map(|h| scale_rect_to_logical(h.rect, scale));
+                if let (Some(m), Some(f)) = (mods, friends) {
+                    extra_widgets.push((
+                        "realms_row".into(),
+                        UiRect::new(m.x, m.y, (f.right() - m.x).max(0) as u32, m.h),
+                    ));
+                }
+            }
             "hud_boss_bar" => {
                 for cmd in &draw_list.commands {
                     if let UiCommand::ProgressBar { rect, .. } = cmd {
@@ -1695,12 +1718,16 @@ fn handle_non_container_screen(
                 }
             }
             "hud_player_tab" => {
-                // Export presence of player tab overlay container rect (centered top panel)
+                // Export real centered top player-tab panel rect from draw_list
                 for cmd in &draw_list.commands {
                     if let UiCommand::FillRect { rect, .. } = cmd {
                         let lr = scale_rect_to_logical(*rect, scale);
                         if lr.y <= 32 && lr.w >= 60 && lr.h >= 16 && lr.x > 0 && lr.right() < gui_w as i32 {
-                            extra_widgets.push(("player_tab".into(), UiRect::new(0, 0, 1, 1)));
+                            // Export top-center anchor & height (`cx == gui_w/2`, `y <= 12`)
+                            extra_widgets.push((
+                                "player_tab".into(),
+                                UiRect::new(lr.x + (lr.w as i32) / 2, lr.y, 1, lr.h.min(36)),
+                            ));
                             break;
                         }
                     }
@@ -1711,19 +1738,43 @@ fn handle_non_container_screen(
                 subs.push("step.stone", "Footsteps", SubtitleArrow::Left, 3.0);
                 draw_list = UiDrawList::new();
                 if layout_subtitle_hud(&ui, &subs, fb_w, fb_h, &mut draw_list) {
-                    extra_widgets.push(("subtitle_box".into(), UiRect::new(0, 0, 1, 1)));
+                    for cmd in &draw_list.commands {
+                        if let UiCommand::FillRect { rect, .. } = cmd {
+                            let lr = scale_rect_to_logical(*rect, scale);
+                            if lr.x >= (gui_w as i32) / 2 && lr.y >= (gui_h as i32) / 2 {
+                                extra_widgets.push(("subtitle_box".into(), lr));
+                                break;
+                            }
+                        }
+                    }
                 }
             }
             "hud_toasts" => {
                 draw_list = UiDrawList::new();
                 if layout_toast_stack(&ui, fb_w, fb_h, &mut draw_list) {
-                    extra_widgets.push(("toast_card".into(), UiRect::new(0, 0, 1, 1)));
+                    for cmd in &draw_list.commands {
+                        if let UiCommand::FillRect { rect, .. } = cmd {
+                            let lr = scale_rect_to_logical(*rect, scale);
+                            if lr.w >= 100 && lr.h >= 24 {
+                                extra_widgets.push(("toast_card".into(), lr));
+                                break;
+                            }
+                        }
+                    }
                 }
             }
             "hud_debug_overlay" => {
                 draw_list = UiDrawList::new();
                 if layout_debug_overlay(&ui, fb_w, fb_h, &mut draw_list) {
-                    extra_widgets.push(("debug_lines".into(), UiRect::new(0, 0, 1, 1)));
+                    for cmd in &draw_list.commands {
+                        if let UiCommand::FillRect { rect, .. } = cmd {
+                            let lr = scale_rect_to_logical(*rect, scale);
+                            if lr.x == 1 && lr.y == 1 && lr.h == 9 {
+                                extra_widgets.push(("debug_lines".into(), UiRect::new(lr.x, lr.y, 1, lr.h)));
+                                break;
+                            }
+                        }
+                    }
                 }
             }
             _ => {}

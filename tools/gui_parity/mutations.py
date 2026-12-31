@@ -116,6 +116,32 @@ def _mut_drop_invert_blend(trace: dict[str, Any]) -> dict[str, Any]:
     return t
 
 
+def _mut_text_color_shift(trace: dict[str, Any]) -> dict[str, Any]:
+    t = copy.deepcopy(trace)
+    for op in t["steps"][0]["draw_ops"]:
+        if op.get("kind") == "TextRun" and op.get("role") == "probe_label" and isinstance(op.get("color"), dict):
+            op["color"]["r"] = max(0, int(op["color"]["r"]) - 40)
+            break
+    return t
+
+
+def _mut_widget_rect_1px(trace: dict[str, Any]) -> dict[str, Any]:
+    t = copy.deepcopy(trace)
+    ws = t["steps"][0].get("widgets") or []
+    if ws and isinstance(ws[0].get("rect"), dict):
+        ws[0]["rect"]["x"] += 1
+    return t
+
+
+def _mut_sprite_rect_shift(trace: dict[str, Any]) -> dict[str, Any]:
+    t = copy.deepcopy(trace)
+    for op in t["steps"][0]["draw_ops"]:
+        if op.get("kind") == "Sprite" and isinstance(op.get("rect"), dict):
+            op["rect"]["y"] += 2
+            break
+    return t
+
+
 def run_mutation_suite(vanilla_daemon: Any) -> dict[str, Any]:
     """Execute all 7 mandatory mutations against live Vanilla 1.21.1 Oracle baselines."""
     hover_req = {
@@ -165,10 +191,20 @@ def run_mutation_suite(vanilla_daemon: Any) -> dict[str, Any]:
     base_cjk = vanilla_daemon.query(cjk_req)
     base_title = vanilla_daemon.query(title_req)
     base_edit = vanilla_daemon.query(edit_req)
+    base_sprite = copy.deepcopy(base_title)
+    base_sprite["steps"][0]["draw_ops"].append(
+        {
+            "order": 999,
+            "kind": "Sprite",
+            "role": "button_sprite",
+            "sprite": "widget/button",
+            "rect": {"x": 220, "y": 138, "w": 200, "h": 20},
+        }
+    )
 
     # First prove 0 false positives on clean MATCH baselines!
     baseline_checks = []
-    for name, b in (("hover", base_hover), ("click", base_click), ("cjk", base_cjk), ("title", base_title), ("edit", base_edit)):
+    for name, b in (("hover", base_hover), ("click", base_click), ("cjk", base_cjk), ("title", base_title), ("edit", base_edit), ("sprite", base_sprite)):
         v, f = compare_traces(b, copy.deepcopy(b))
         baseline_checks.append({"baseline": name, "verdict": v, "diffs": len(f)})
 
@@ -183,6 +219,9 @@ def run_mutation_suite(vanilla_daemon: Any) -> dict[str, Any]:
         ("side_effect_sound_drop", base_title, lambda tr: _mut_drop_sound(tr), {"side_effect_mismatch"}),
         ("clip_scissor_drop", base_edit, lambda tr: _mut_drop_clip(tr), {"clip_mismatch"}),
         ("invert_highlight_blend_drop", base_edit, lambda tr: _mut_drop_invert_blend(tr), {"blend_layer_mismatch"}),
+        ("text_color_shift", base_cjk, _mut_text_color_shift, {"text_color_mismatch"}),
+        ("widget_rect_1px", base_title, _mut_widget_rect_1px, {"widget_rect_mismatch"}),
+        ("sprite_rect_shift", base_sprite, _mut_sprite_rect_shift, {"sprite_mismatch"}),
     ]
 
     results: list[dict[str, Any]] = []

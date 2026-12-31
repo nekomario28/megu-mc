@@ -234,6 +234,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_gp.add_argument("action", choices=["ledger", "diff", "mutate", "fuzz", "all", "triage", "compare", "pixel", "bug-bundle", "probe-pixel"])
     p_gp.add_argument("--suite", default="all", help="Scenario suite: required | pairwise | boundary | menus | screens | all")
     p_gp.add_argument("--refresh-vanilla", action="store_true")
+    p_gp.add_argument("--scene", choices=["title", "multi"], default="title")
     p_gp.add_argument("--megu-png", default=None)
     p_gp.add_argument("--target", default=None)
     p_gp.add_argument("--case", default=None)
@@ -441,6 +442,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             cmd.append("--strict")
         if getattr(args, "refresh_vanilla", False):
             cmd.append("--refresh-vanilla")
+        if getattr(args, "scene", "title") != "title":
+            cmd.extend(["--scene", args.scene])
         if getattr(args, "megu_png", None):
             cmd.extend(["--megu-png", args.megu_png])
         if getattr(args, "target", None):

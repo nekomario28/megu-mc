@@ -39,7 +39,7 @@ from tools.gui_parity.scenarios import (
     required_scenarios,
     run_coverage_guided_fuzz,
 )
-from tools.gui_parity.tier2_pixel import run_tier2_title_pixel_diff
+from tools.gui_parity.tier2_pixel import run_tier2_multi_scene_pixel_diff, run_tier2_title_pixel_diff
 from tools.gui_parity.triage import (
     build_bug_bundle,
     build_triage_plan,
@@ -58,6 +58,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("action", choices=["ledger", "diff", "mutate", "fuzz", "all", "triage", "compare", "pixel", "bug-bundle", "probe-pixel"])
     ap.add_argument("--suite", choices=["required", "pairwise", "boundary", "menus", "screens", "all"], default="all")
     ap.add_argument("--refresh-vanilla", action="store_true")
+    ap.add_argument("--scene", choices=["title", "multi"], default="title")
     ap.add_argument("--megu-png", default=None)
     ap.add_argument("--target", default=None, help="Cluster or case substring for bug-bundle")
     ap.add_argument("--case", default=None, help="Scenario case_id for probe-pixel")
@@ -110,6 +111,23 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  png={res['png']}")
         return 0
     if args.action == "pixel":
+        if args.scene == "multi":
+            mrep = run_tier2_multi_scene_pixel_diff(640, 360, 2, refresh_vanilla=args.refresh_vanilla)
+            if args.out:
+                Path(args.out).write_text(json.dumps(mrep, indent=2, ensure_ascii=False), encoding="utf-8")
+            if args.json:
+                print(json.dumps(mrep, indent=2, ensure_ascii=False))
+            else:
+                print(
+                    f"=== TIER 2 MULTI-SCENE PIXEL + SEMANTIC-ROI ({mrep['total_scenes']} scenes, in_game={mrep['in_game_match']}/{mrep['in_game_total']}) "
+                    f"| elapsed={mrep['elapsed_s']}s verdict={mrep['verdict']} ==="
+                )
+                for sc in mrep["scenes"]:
+                    print(
+                        f"  [{sc['verdict']:7s}] {sc['scene']:<28s} ({sc['mode']}) "
+                        f"changed_px={sc.get('changed_pixels', '?')} ({sc.get('changed_pct', '?')}%) rois={sc.get('roi_count', '?')}"
+                    )
+            return 1 if (args.strict and mrep["verdict"] != "MATCH") else 0
         px_rep = run_tier2_title_pixel_diff(
             640,
             360,

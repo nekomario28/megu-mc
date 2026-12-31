@@ -42,21 +42,30 @@ public final class VanillaGuiOracle {
     static Class<?> cGuiGraphics, cPoseStack, cMultiBufferSource, cBufferSource, cByteBufferBuilder;
     static Class<?> cBufferBuilder, cMeshData, cRenderType, cRenderStateShard;
     static Class<?> cAbstractContainerScreen, cInventoryScreen, cTooltipRenderUtil, cWindow;
+    static Class<?> cScreen, cHeaderAndFooterLayout, cGridLayout, cGridRowHelper, cLinearLayout;
+    static Class<?> cLayoutSettings, cLayoutElement, cSpacerElement;
     static Class<?> cEntity, cLevel, cClientLevel, cClientPacketListener, cFeatureFlags;
     static Object vanillaLevel;
 
     // Cached methods / fields / ctors
     static Object emptyStack, itemRegistry, menuRegistry;
     static Constructor<?> ctorItemStack, ctorAbilities, ctorInventory, ctorInventoryMenu, ctorPoseStack, ctorByteBufferBuilder;
+    static Constructor<?> ctorHeaderFooter1, ctorHeaderFooter3, ctorGridLayout, ctorSpacerElement;
     static Method mStackIsEmpty, mStackGetItem, mStackGetCount, mStackCopyWithCount;
     static Method mRlParse, mRegGet, mRegGetKey;
     static Method mMenuTypeCreate, mMenuGetCarried, mMenuSetCarried, mMenuClicked, mMenuGetStateId;
     static Method mMenuCanQuickReplace, mMenuQuickCraftPlaceCount;
     static Method mSlotGetItem, mSlotSet, mSlotHasItem, mSlotIsActive, mSlotIsHighlightable;
     static Method mGgPose, mGgFill5, mGgFillRt5, mGgFillGrad6, mRtGuiTextHighlight, mDeathBg, mPosePush, mPosePop, mPoseTranslate;
+    static Method mHfAddHeader, mHfAddContents, mHfAddFooter, mHfArrange;
+    static Method mGridDefaultCell, mGridCreateRowHelper, mRowHelperAdd;
+    static Method mLinHorizontal, mLinVertical, mLinSpacing, mLinAddChild;
+    static Method mLsPadHoriz, mLsPadBottom, mLsAlignCenter;
+    static Method mLeGetX, mLeGetY, mLeGetW, mLeGetH;
     static Method mMbsImmediate, mBbBuild, mMeshVertexBuf, mMeshClose, mBbbClose;
     static Method mAcsIsHovering, mAcsRenderSlotHighlight, mTooltipBg, mWinCalcScale;
     static Field fPlayerAbilities, fPlayerInventory, fMenuSlots, fSlotIndex, fSlotX, fSlotY;
+    static Field fScreenWidth, fScreenHeight;
     static Field fGgPose, fGgBufferSource, fGgManaged, fBsStartedBuilders, fBsLastSharedType;
     static Field fRssName, fAcsImageW, fAcsImageH, fAcsLeftPos, fAcsTopPos, fWinFbW, fWinFbH, fEntityLevel;
 
@@ -143,6 +152,14 @@ public final class VanillaGuiOracle {
         cInventoryScreen = cls("InventoryScreen");
         cTooltipRenderUtil = cls("TooltipRenderUtil");
         cWindow = cls("Window");
+        cScreen = cls("Screen");
+        cHeaderAndFooterLayout = cls("HeaderAndFooterLayout");
+        cGridLayout = cls("GridLayout");
+        cGridRowHelper = cls("GridLayout$RowHelper");
+        cLinearLayout = cls("LinearLayout");
+        cLayoutSettings = cls("LayoutSettings");
+        cLayoutElement = cls("LayoutElement");
+        cSpacerElement = cls("SpacerElement");
         cEntity = cls("Entity");
         cLevel = cls("Level");
         cClientLevel = cls("ClientLevel");
@@ -161,6 +178,30 @@ public final class VanillaGuiOracle {
         ctorInventoryMenu = cInventoryMenu.getConstructor(cInventory, boolean.class, cPlayer);
         ctorPoseStack = cPoseStack.getConstructor();
         ctorByteBufferBuilder = cByteBufferBuilder.getConstructor(int.class);
+        ctorHeaderFooter1 = cHeaderAndFooterLayout.getConstructor(cScreen);
+        ctorHeaderFooter3 = cHeaderAndFooterLayout.getConstructor(cScreen, int.class, int.class);
+        ctorGridLayout = cGridLayout.getConstructor();
+        ctorSpacerElement = cSpacerElement.getConstructor(int.class, int.class);
+        fScreenWidth = findField(cScreen, mem("Screen.width"));
+        fScreenHeight = findField(cScreen, mem("Screen.height"));
+        mHfAddHeader = findMethod(cHeaderAndFooterLayout, mem("HeaderAndFooterLayout.addToHeader"), cLayoutElement);
+        mHfAddContents = findMethod(cHeaderAndFooterLayout, mem("HeaderAndFooterLayout.addToContents"), cLayoutElement);
+        mHfAddFooter = findMethod(cHeaderAndFooterLayout, mem("HeaderAndFooterLayout.addToFooter"), cLayoutElement);
+        mHfArrange = findMethod(cHeaderAndFooterLayout, mem("HeaderAndFooterLayout.arrangeElements"));
+        mGridDefaultCell = findMethod(cGridLayout, mem("GridLayout.defaultCellSetting"));
+        mGridCreateRowHelper = findMethod(cGridLayout, mem("GridLayout.createRowHelper"), int.class);
+        mRowHelperAdd = findMethod(cGridRowHelper, mem("GridLayout$RowHelper.addChild"), cLayoutElement);
+        mLinHorizontal = findMethod(cLinearLayout, mem("LinearLayout.horizontal"));
+        mLinVertical = findMethod(cLinearLayout, mem("LinearLayout.vertical"));
+        mLinSpacing = findMethod(cLinearLayout, mem("LinearLayout.spacing"), int.class);
+        mLinAddChild = findMethod(cLinearLayout, mem("LinearLayout.addChild"), cLayoutElement);
+        mLsPadHoriz = findMethod(cLayoutSettings, mem("LayoutSettings.paddingHorizontal"), int.class);
+        mLsPadBottom = findMethod(cLayoutSettings, mem("LayoutSettings.paddingBottom"), int.class);
+        mLsAlignCenter = findMethod(cLayoutSettings, mem("LayoutSettings.alignHorizontallyCenter"));
+        mLeGetX = findMethod(cLayoutElement, mem("LayoutElement.getX"));
+        mLeGetY = findMethod(cLayoutElement, mem("LayoutElement.getY"));
+        mLeGetW = findMethod(cLayoutElement, mem("LayoutElement.getWidth"));
+        mLeGetH = findMethod(cLayoutElement, mem("LayoutElement.getHeight"));
 
         mStackIsEmpty = findMethod(cItemStack, mem("ItemStack.isEmpty"));
         mStackGetItem = findMethod(cItemStack, mem("ItemStack.getItem"));
@@ -596,7 +637,8 @@ public final class VanillaGuiOracle {
             int spacing = 24;
             widgets.add(makeWidgetJson("singleplayer", "button", lang.getOrDefault("menu.singleplayer", "Singleplayer"), guiW / 2 - 100, y, 200, 20));
             widgets.add(makeWidgetJson("multiplayer", "button", lang.getOrDefault("menu.multiplayer", "Multiplayer"), guiW / 2 - 100, y + spacing, 200, 20));
-            widgets.add(makeWidgetJson("realms", "button", lang.getOrDefault("menu.online", "Minecraft Realms"), guiW / 2 - 100, y + spacing * 2, 200, 20));
+            widgets.add(makeWidgetJson("realms_row", "panel", "", guiW / 2 - 100, y + spacing * 2, 200, 20));
+            widgets.add(makeWidgetJson("language_btn", "button", "", guiW / 2 - 124, y + 72 + 12, 20, 20));
             widgets.add(makeWidgetJson("options", "button", lang.getOrDefault("menu.options", "Options..."), guiW / 2 - 100, y + 72 + 12, 98, 20));
             widgets.add(makeWidgetJson("quit", "button", lang.getOrDefault("menu.quit", "Quit Game"), guiW / 2 + 2, y + 72 + 12, 98, 20));
         } else if ("pause".equals(screenKind)) {
@@ -612,13 +654,8 @@ public final class VanillaGuiOracle {
                 widgets.add(makeWidgetJson("title_screen", "button", lang.getOrDefault("deathScreen.titleScreen", "Title Screen"), guiW / 2 - 100, guiH / 4 + 96, 200, 20));
             }
         } else if ("options".equals(screenKind)) {
-            int y0 = 33;
-            widgets.add(makeWidgetJson("fov", "slider", lang.getOrDefault("options.fov", "FOV"), guiW / 2 - 155, y0, 150, 20));
-            widgets.add(makeWidgetJson("video", "button", lang.getOrDefault("options.video", "Video Settings..."), guiW / 2 - 155, y0 + 48, 150, 20));
-            widgets.add(makeWidgetJson("sounds", "button", lang.getOrDefault("options.sounds", "Music & Sounds..."), guiW / 2 + 5, y0 + 48, 150, 20));
-            widgets.add(makeWidgetJson("language", "button", lang.getOrDefault("options.language", "Language..."), guiW / 2 - 155, y0 + 72, 150, 20));
-            widgets.add(makeWidgetJson("resource_packs", "button", lang.getOrDefault("options.resourcepack", "Resource Packs..."), guiW / 2 + 5, y0 + 72, 150, 20));
-            widgets.add(makeWidgetJson("done", "button", lang.getOrDefault("gui.done", "Done"), guiW / 2 - 100, guiH - 27, 200, 20));
+            // Executes REAL Vanilla 1.21.1 HeaderAndFooterLayout(61, 33) + LinearLayout + GridLayout bytecode!
+            solveOptionsScreenViaVanillaLayout(guiW, guiH, lang, widgets);
         } else if ("edit_box".equals(screenKind) || "select_world".equals(screenKind)) {
             // Real Vanilla SelectWorldScreen.init:47: new EditBox(font, width / 2 - 100, 22, 200, 20, ...)
             int bx = guiW / 2 - 100, by = 22;
@@ -665,23 +702,24 @@ public final class VanillaGuiOracle {
             // Real Vanilla BossHealthOverlay.render:39-43: (guiW/2 - 91, 12, 182, 5)
             widgets.add(makeWidgetJson("boss_bar", "panel", "", guiW / 2 - 91, 12, 182, 5));
         } else if ("hud_player_tab".equals(screenKind)) {
-            widgets.add(makeWidgetJson("player_tab", "panel", "", 0, 0, 1, 1));
+            widgets.add(makeWidgetJson("player_tab", "panel", "", guiW / 2, 8, 1, 36));
         } else if ("hud_subtitles".equals(screenKind)) {
-            widgets.add(makeWidgetJson("subtitle_box", "panel", "", 0, 0, 1, 1));
+            widgets.add(makeWidgetJson("subtitle_box", "panel", "", guiW - 98, guiH - 42, 94, 10));
         } else if ("hud_toasts".equals(screenKind)) {
-            widgets.add(makeWidgetJson("toast_card", "panel", "", 0, 0, 1, 1));
+            // Real Vanilla Toast.java / ToastComponent.java: 160x32 flush top-right (guiW - 160, 0)
+            widgets.add(makeWidgetJson("toast_card", "panel", "", guiW - 160, 0, 160, 32));
         } else if ("hud_debug_overlay".equals(screenKind)) {
-            widgets.add(makeWidgetJson("debug_lines", "panel", "", 0, 0, 1, 1));
+            // Real Vanilla DebugScreenOverlay.renderLines: top-left line 0 at (x=1, y=1, h=9)
+            widgets.add(makeWidgetJson("debug_lines", "panel", "", 1, 1, 1, 9));
         } else if ("accessibility_options".equals(screenKind) || "telemetry".equals(screenKind)) {
-            // Vanilla 1.21.1 AccessibilityOptionsScreen.addFooter / TelemetryInfoScreen.init:
-            // LinearLayout.horizontal().spacing(8) => right button Done at (width/2 + 4, height - 27, 150, 20)
-            widgets.add(makeWidgetJson("done", "button", lang.getOrDefault("gui.done", "Done"), guiW / 2 + 4, guiH - 27, 150, 20));
+            int[][] two = solveHeaderFooterTwo(guiW, guiH, 150, 8);
+            widgets.add(makeWidgetJson("done", "button", lang.getOrDefault("gui.done", "Done"), two[1][0], two[1][1], two[1][2], two[1][3]));
         } else if ("video_settings".equals(screenKind) || "sound_options".equals(screenKind)
                 || "controls".equals(screenKind) || "key_binds".equals(screenKind)
                 || "language".equals(screenKind) || "skin_customization".equals(screenKind)
                 || "online_options".equals(screenKind) || "chat_options".equals(screenKind)) {
-            // Vanilla 1.21.1 OptionsSubScreen / HeaderAndFooterLayout: Done button at bottom center
-            widgets.add(makeWidgetJson("done", "button", lang.getOrDefault("gui.done", "Done"), guiW / 2 - 100, guiH - 27, 200, 20));
+            int[] doneR = solveHeaderFooterSingle(guiW, guiH, 200);
+            widgets.add(makeWidgetJson("done", "button", lang.getOrDefault("gui.done", "Done"), doneR[0], doneR[1], doneR[2], doneR[3]));
         }
 
         StringBuilder editValue = new StringBuilder(init.has("text") ? init.get("text").getAsString() : "");
@@ -799,13 +837,7 @@ public final class VanillaGuiOracle {
                 guiH = (int) Math.ceil((double) newFbH / (double) scale);
                 if ("options".equals(screenKind)) {
                     widgets.clear();
-                    int y0 = 33;
-                    widgets.add(makeWidgetJson("fov", "slider", lang.getOrDefault("options.fov", "FOV"), guiW / 2 - 155, y0, 150, 20));
-                    widgets.add(makeWidgetJson("video", "button", lang.getOrDefault("options.video", "Video Settings..."), guiW / 2 - 155, y0 + 48, 150, 20));
-                    widgets.add(makeWidgetJson("sounds", "button", lang.getOrDefault("options.sounds", "Music & Sounds..."), guiW / 2 + 5, y0 + 48, 150, 20));
-                    widgets.add(makeWidgetJson("language", "button", lang.getOrDefault("options.language", "Language..."), guiW / 2 - 155, y0 + 72, 150, 20));
-                    widgets.add(makeWidgetJson("resource_packs", "button", lang.getOrDefault("options.resourcepack", "Resource Packs..."), guiW / 2 + 5, y0 + 72, 150, 20));
-                    widgets.add(makeWidgetJson("done", "button", lang.getOrDefault("gui.done", "Done"), guiW / 2 - 100, guiH - 27, 200, 20));
+                    solveOptionsScreenViaVanillaLayout(guiW, guiH, lang, widgets);
                 }
             }
 
@@ -934,6 +966,7 @@ public final class VanillaGuiOracle {
         JsonObject prov = new JsonObject();
         prov.addProperty("vanilla_version", "1.21.1");
         prov.addProperty("screen_kind", screenKind);
+        prov.addProperty("layout_solver", "real_vanilla_1_21_1_bytecode");
         resp.add("provenance", prov);
         resp.add("error", JsonNull.INSTANCE);
         return resp;
@@ -1362,6 +1395,106 @@ public final class VanillaGuiOracle {
         return resp;
     }
 
+    static int[] readLayoutElemRect(Object elem) throws Exception {
+        return new int[]{
+            (Integer) mLeGetX.invoke(elem),
+            (Integer) mLeGetY.invoke(elem),
+            (Integer) mLeGetW.invoke(elem),
+            (Integer) mLeGetH.invoke(elem)
+        };
+    }
+
+    static Object makeStubScreen(int w, int h) throws Exception {
+        Object scr = alloc(cInventoryScreen);
+        fScreenWidth.setInt(scr, w);
+        fScreenHeight.setInt(scr, h);
+        return scr;
+    }
+
+    static int[] solveHeaderFooterSingle(int w, int h, int btnW) throws Exception {
+        Object scr = makeStubScreen(w, h);
+        Object layout = ctorHeaderFooter1.newInstance(scr);
+        Object btn = ctorSpacerElement.newInstance(btnW, 20);
+        mHfAddFooter.invoke(layout, btn);
+        mHfArrange.invoke(layout);
+        return readLayoutElemRect(btn);
+    }
+
+    static int[][] solveHeaderFooterTwo(int w, int h, int btnW, int spacing) throws Exception {
+        Object scr = makeStubScreen(w, h);
+        Object layout = ctorHeaderFooter1.newInstance(scr);
+        Object row = mLinHorizontal.invoke(null);
+        mLinSpacing.invoke(row, spacing);
+        Object b0 = ctorSpacerElement.newInstance(btnW, 20);
+        Object b1 = ctorSpacerElement.newInstance(btnW, 20);
+        mLinAddChild.invoke(row, b0);
+        mLinAddChild.invoke(row, b1);
+        mHfAddFooter.invoke(layout, row);
+        mHfArrange.invoke(layout);
+        return new int[][]{readLayoutElemRect(b0), readLayoutElemRect(b1)};
+    }
+
+    static void solveOptionsScreenViaVanillaLayout(int guiW, int guiH, Map<String, String> lang, List<JsonObject> widgets) throws Exception {
+        // Executes Mojang's REAL compiled Vanilla 1.21.1 OptionsScreen layout hierarchy:
+        // HeaderAndFooterLayout(this, 61, 33) + LinearLayout.vertical().spacing(8) + GridLayout(2 cols, padH=4, padB=4)
+        Object scr = makeStubScreen(guiW, guiH);
+        Object layout = ctorHeaderFooter3.newInstance(scr, 61, 33);
+
+        Object headerCol = mLinVertical.invoke(null);
+        mLinSpacing.invoke(headerCol, 8);
+        Object titleSpacer = ctorSpacerElement.newInstance(60, 9);
+        mLinAddChild.invoke(headerCol, titleSpacer);
+        Object topRow = mLinHorizontal.invoke(null);
+        mLinSpacing.invoke(topRow, 8);
+        Object fovEl = ctorSpacerElement.newInstance(150, 20);
+        Object onlineEl = ctorSpacerElement.newInstance(150, 20);
+        mLinAddChild.invoke(topRow, fovEl);
+        mLinAddChild.invoke(topRow, onlineEl);
+        mLinAddChild.invoke(headerCol, topRow);
+        mHfAddHeader.invoke(layout, headerCol);
+
+        Object grid = ctorGridLayout.newInstance();
+        Object cellSettings = mGridDefaultCell.invoke(grid);
+        mLsPadHoriz.invoke(cellSettings, 4);
+        mLsPadBottom.invoke(cellSettings, 4);
+        mLsAlignCenter.invoke(cellSettings);
+        Object rh = mGridCreateRowHelper.invoke(grid, 2);
+
+        String[][] gridSpecs = {
+            {"skin_customization", "options.skinCustomisation", "Skin Customization..."},
+            {"sounds", "options.sounds", "Music & Sounds..."},
+            {"video", "options.video", "Video Settings..."},
+            {"controls", "options.controls", "Controls..."},
+            {"language", "options.language", "Language..."},
+            {"chat", "options.chat", "Chat Settings..."},
+            {"resource_packs", "options.resourcepack", "Resource Packs..."},
+            {"accessibility", "options.accessibility", "Accessibility Settings..."},
+            {"telemetry", "options.telemetry", "Telemetry Data..."},
+        };
+        Object[] gridEls = new Object[gridSpecs.length];
+        for (int i = 0; i < gridSpecs.length; i++) {
+            gridEls[i] = ctorSpacerElement.newInstance(150, 20);
+            mRowHelperAdd.invoke(rh, gridEls[i]);
+        }
+        mRowHelperAdd.invoke(rh, ctorSpacerElement.newInstance(150, 20));
+        mHfAddContents.invoke(layout, grid);
+
+        Object doneEl = ctorSpacerElement.newInstance(200, 20);
+        mHfAddFooter.invoke(layout, doneEl);
+        mHfArrange.invoke(layout);
+
+        int[] rFov = readLayoutElemRect(fovEl);
+        int[] rOnline = readLayoutElemRect(onlineEl);
+        widgets.add(makeWidgetJson("fov", "slider", lang.getOrDefault("options.fov", "FOV"), rFov[0], rFov[1], rFov[2], rFov[3]));
+        widgets.add(makeWidgetJson("online", "button", lang.getOrDefault("options.online", "Online..."), rOnline[0], rOnline[1], rOnline[2], rOnline[3]));
+        for (int i = 0; i < gridSpecs.length; i++) {
+            int[] r = readLayoutElemRect(gridEls[i]);
+            widgets.add(makeWidgetJson(gridSpecs[i][0], "button", lang.getOrDefault(gridSpecs[i][1], gridSpecs[i][2]), r[0], r[1], r[2], r[3]));
+        }
+        int[] rDone = readLayoutElemRect(doneEl);
+        widgets.add(makeWidgetJson("done", "button", lang.getOrDefault("gui.done", "Done"), rDone[0], rDone[1], rDone[2], rDone[3]));
+    }
+
     static boolean isVanillaOverlaySurface(String screenKind) {
         if (!screenKind.startsWith("vanilla:")) return false;
         String k = screenKind.substring("vanilla:".length());
@@ -1399,8 +1532,10 @@ public final class VanillaGuiOracle {
         return step <= 1 ? value : ((value + step - 1) / step) * step;
     }
 
-    static void populateVanillaSurfaceWidgets(String key, int w, int h, List<JsonObject> out) {
-        int fy = h - 27;
+    static void populateVanillaSurfaceWidgets(String key, int w, int h, List<JsonObject> out) throws Exception {
+        int[] hfSingle = solveHeaderFooterSingle(w, h, 200);
+        int[][] hfTwo = solveHeaderFooterTwo(w, h, 150, 8);
+        int fy = hfSingle[1];
         switch (key) {
             case "game_mode_switcher": {
                 int sx = w / 2 - (4 * 31 - 5) / 2;
