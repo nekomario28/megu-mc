@@ -595,7 +595,6 @@ impl VanillaGuiSpriteId {
             }),
             // `widget/scroller*.png.mcmeta`: 1 px border over a 6×32 bar.
             Self::Scroller | Self::ScrollerBackground => Some(NineSliceBorder::uniform(1)),
-            Self::Hotbar => Some(NineSliceBorder::uniform(3)),
             _ => None,
         }
     }

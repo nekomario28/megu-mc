@@ -746,15 +746,18 @@ impl ResourcePackModelStack {
         })
     }
 
-    /// Resolves a `textures` entry or face `texture` value: `#alias` chains
-    /// walk the merged map under a visited set so `#a -> #b -> #a` fails
-    /// closed instead of looping forever.
+    /// Resolves a `textures` entry or face `texture` value: matches Vanilla
+    /// `BlockModel.getMaterial` (`BlockModel.java:225-232`), which strips a
+    /// leading `#` if present and still looks up bare keys in `textures` (e.g.
+    /// Mojang's `heavy_core.json` writes `"texture": "all"` without `#`).
     fn resolve_texture(
         textures: &BTreeMap<String, String>,
         reference: &str,
     ) -> Result<String, ModelError> {
-        let Some(rest) = reference.strip_prefix('#') else {
-            return Ok(reference.to_owned());
+        let rest = match reference.strip_prefix('#') {
+            Some(r) => r,
+            None if textures.contains_key(reference) => reference,
+            None => return Ok(reference.to_owned()),
         };
         let mut visited: HashSet<&str> = HashSet::new();
         let mut key = rest;
