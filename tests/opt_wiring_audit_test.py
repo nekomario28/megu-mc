@@ -693,14 +693,15 @@ def make_root(root):
     put(root, "worldgen/src/generation_math.rs", SIMD_FILE)
     put(root, "src/play_protocol.rs", PLAY_PROTOCOL)
     put(root, "src/main.rs", MAIN)
-    put(root, "src/connection_limits.rs", CONNECTION_LIMITS)
+    put(root, "sim/src/world_overlay.rs", MAIN)
+    put(root, "server-net/src/connection_limits.rs", CONNECTION_LIMITS)
     put(root, "src/live_mod_bridge.rs", LIVE_MOD_BRIDGE)
-    put(root, "src/paletted.rs", PALETTED)
-    put(root, "src/lighting.rs", LIGHTING)
-    put(root, "src/entity_spatial.rs", ENTITY_SPATIAL)
-    put(root, "src/server_reliability.rs", SERVER_RELIABILITY)
-    put(root, "src/menus_and_items.rs", MENUS_AND_ITEMS)
-    put(root, "src/combat_and_health.rs", COMBAT_AND_HEALTH)
+    put(root, "core/src/paletted.rs", PALETTED)
+    put(root, "core/src/lighting.rs", LIGHTING)
+    put(root, "src/entities/entity_spatial.rs", ENTITY_SPATIAL)
+    put(root, "server-net/src/server_reliability.rs", SERVER_RELIABILITY)
+    put(root, "src/gameplay/menus_and_items.rs", MENUS_AND_ITEMS)
+    put(root, "src/entities/combat_and_health.rs", COMBAT_AND_HEALTH)
     put(root, "proto/src/wire.rs", NBT_SKIP_CALLER)
     put(root, "state-store/src/world_interop.rs", NBT_SKIP_CALLER)
     put(root, "mod-offload/src/region_scheduler.rs", REGION_SCHEDULER)
@@ -890,6 +891,7 @@ mod tests {
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             make_root(root)
+            put(root, "sim/src/world_overlay.rs", "pub struct EmptyOverlay;")
             put(root, "src/main.rs", """\
 mod tick_workers {}
 struct HotSig {
@@ -914,7 +916,7 @@ fn tick() {
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             make_root(root)
-            put(root, "src/connection_limits.rs", """\
+            put(root, "server-net/src/connection_limits.rs", """\
 struct ZlibCompressScratch;
 struct ZlibDecompressScratch;
 fn encode() {}
@@ -996,14 +998,14 @@ fn wire_consumer(body: &[u8]) {
             self.assertFalse(ok)
 
     def test_furnace_due_queue_removed_fails(self):
-        """Deleting FURNACE_DUE_QUEUE must FAIL the Stage 2 furnace gate."""
+        """Deleting furnace_due_queue must FAIL the Stage 2 furnace gate."""
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             make_root(root)
             put(
                 root,
-                "src/menus_and_items.rs",
-                MENUS_AND_ITEMS.replace("FURNACE_DUE_QUEUE", "FURNACE_TIMER_HEAP"),
+                "src/gameplay/menus_and_items.rs",
+                MENUS_AND_ITEMS.replace("furnace_due_queue", "furnace_timer_heap"),
             )
             ok, result = check_status(root, "opt-stage2-furnace-due-queue")
             self.assertFalse(ok)

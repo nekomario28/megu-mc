@@ -87,9 +87,10 @@ WAIVERS_REL = "audit/wiring_connectivity_waivers.json"
 # ---------------------------------------------------------------------------
 
 SERVER_CRATE_DIRS = (
-    "src", "core/src", "command/src", "state-store/src", "server-files/src",
-    "mod-offload/src", "mod-adapter-core/src", "create-adapter/src",
-    "compat",
+    "src", "core/src", "command/src", "worldgen/src", "redstone/src",
+    "sim/src", "server-net/src", "state-store/src", "server-files/src",
+    "mod-bridge/src", "mod-offload/src", "mod-adapter-core/src",
+    "create-adapter/src", "compat",
 )
 CLIENT_CRATE_DIRS = (
     "client-kernel/src", "client-port/src", "client-ui/src",
@@ -637,6 +638,24 @@ def check_channels(corpus):
                     continue
                 info[entry["side"]].append(
                     f"{rel}:{line_of(entry['raw'], match.start())}")
+    # Namespace-generic kinetic channel dispatch (`is_kinetic_channel_id` in
+    # `proto/src/mod_wire.rs`): when production code on one side invokes
+    # `is_kinetic_channel_id(...)`, it handles any `<ns>:kinetic_sync_v1` or
+    # `<ns>:kinetic_update_v1` channel without repeating a mod namespace literal.
+    kinetic_predicate_re = re.compile(r"(?<![A-Za-z0-9_])is_kinetic_channel_id\s*\(")
+    kinetic_sites = {"server": [], "client": [], "shared": []}
+    for rel, entry in corpus.items():
+        code = entry["code"]
+        if "is_kinetic_channel_id" not in code:
+            continue
+        for match in kinetic_predicate_re.finditer(code):
+            kinetic_sites[entry["side"]].append(
+                f"{rel}:{line_of(entry['raw'], match.start())}")
+    for channel, sides in channels.items():
+        if channel.endswith((":kinetic_sync_v1", ":kinetic_update_v1")):
+            for side in ("server", "client"):
+                if kinetic_sites[side]:
+                    sides[side].extend(kinetic_sites[side])
     for channel, sides in sorted(channels.items()):
         server, client, shared = sides["server"], sides["client"], sides["shared"]
         if server and client:

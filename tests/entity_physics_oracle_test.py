@@ -176,9 +176,10 @@ class StripedTree:
 
     def __init__(self):
         self.path = Path(tempfile.mkdtemp(prefix="megu-entity-physics-test-"))
-        (self.path / "src").mkdir()
         for name in oracle.SOURCES:
-            shutil.copy(ROOT / name, self.path / name)
+            dest = self.path / name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy(ROOT / name, dest)
 
     def mutate(self, relative, old, new):
         path = self.path / relative
@@ -262,27 +263,27 @@ class PlantedRegressionsFail(unittest.TestCase):
         self.assertTrue(any("mob_jump_power" in failure for failure in failures), failures)
 
     def test_breaking_the_fence_malus_fails(self):
-        self.tree.mutate("src/mob_ai.rs",
+        self.tree.mutate("src/entities/mob_ai.rs",
                          "        Blocked | PowderSnow | Fence | Lava | DamageOther | DoorWoodClosed",
                          "        Blocked | PowderSnow | Lava | DamageOther | DoorWoodClosed")
         failures = self.failures()
         self.assertTrue(any("malus_fence_negative" in failure for failure in failures), failures)
 
     def test_dropping_the_fence_tag_rule_fails(self):
-        self.tree.mutate("src/mob_ai.rs", 'reg.in_tag(state, "minecraft:fences")',
+        self.tree.mutate("src/entities/mob_ai.rs", 'reg.in_tag(state, "minecraft:fences")',
                          'reg.in_tag(state, "minecraft:never_a_tag")')
         failures = self.failures()
         self.assertTrue(any("walknode_fence_path_type" in failure for failure in failures), failures)
 
     def test_dropping_the_closed_gate_predicate_fails(self):
-        self.tree.mutate("src/mob_ai.rs",
-                         '            && reg.get_prop(state, "open").as_deref() == Some("false"))',
+        self.tree.mutate("src/entities/mob_ai.rs",
+                         '            && reg.get_prop(state, "open") == Some("false"))',
                          "            )")
         failures = self.failures()
         self.assertTrue(any("walknode_fence_path_type" in failure for failure in failures), failures)
 
     def test_dropping_carpet_walkability_fails(self):
-        self.tree.mutate("src/mob_ai.rs",
+        self.tree.mutate("src/entities/mob_ai.rs",
                          "facts.walk_path_land(name)",
                          "None::<crate::WalkPathLand>")
         failures = self.failures()
@@ -293,7 +294,7 @@ class PlantedRegressionsFail(unittest.TestCase):
         # stale and must move into a covered contract instead of staying silent.
         # `set_pathfinding_malus` is implemented now, so the gate itself needs the
         # entry back to see the tail; plant both the gap and the symbol.
-        self.tree.mutate("src/mob_ai.rs",
+        self.tree.mutate("src/entities/mob_ai.rs",
                          "pub(crate) fn default_malus(path_type: BlockPathType) -> f32 {",
                          "fn set_pathfinding_malus(etype: i64) -> f32 {\n"
                          "    let _ = etype;\n"
@@ -305,7 +306,7 @@ class PlantedRegressionsFail(unittest.TestCase):
             oracle.LEDGER["a_closed_gap"] = {
                 "covers": ["nothing:*"],
                 "evidence": "planted",
-                "probes": [("src/mob_ai.rs", "set_pathfinding_malus")],
+                "probes": [("src/entities/mob_ai.rs", "set_pathfinding_malus")],
             }
             failures = self.failures()
         finally:
@@ -317,7 +318,7 @@ class PlantedRegressionsFail(unittest.TestCase):
         # The contract owns the resolver: the table is code, so the production
         # symbol must exist, carry PathType's default, and be wired into the
         # evaluator's passability test and node cost.
-        self.tree.mutate("src/mob_ai.rs",
+        self.tree.mutate("src/entities/mob_ai.rs",
                          "    let mut malus = default_malus(path_type);\n"
                          "    for entry in mob.entries() {\n"
                          "        if entry.path_type == path_type {\n"
@@ -331,34 +332,29 @@ class PlantedRegressionsFail(unittest.TestCase):
         self.assertTrue(any("malus_overrides" in failure for failure in failures), failures)
 
     def test_changing_a_pinned_malus_value_fails(self):
-        self.tree.mutate("src/mob_ai.rs",
-                         "class: \"Ravager\",\n"
-                         "        entries: &[PathMalus { path_type: BlockPathType::Leaves, malus: 0.0 }],",
-                         "class: \"Ravager\",\n"
-                         "        entries: &[PathMalus { path_type: BlockPathType::Leaves, malus: 2.0 }],")
+        self.tree.mutate("src/entities/mob_ai.rs",
+                         'MalusClass { class: "Ravager", entries: &[PathMalus { path_type: BlockPathType::Leaves, malus: 0.0 }] },',
+                         'MalusClass { class: "Ravager", entries: &[PathMalus { path_type: BlockPathType::Leaves, malus: 2.0 }] },')
         failures = self.failures()
         self.assertTrue(any("Ravager" in failure for failure in failures), failures)
 
     def test_dropping_a_malus_class_row_fails(self):
-        self.tree.mutate("src/mob_ai.rs",
-                         "    MalusClass {\n"
-                         "        class: \"WitherSkeleton\",\n"
-                         "        entries: &[PathMalus { path_type: BlockPathType::Lava, malus: 8.0 }],\n"
-                         "    },\n",
+        self.tree.mutate("src/entities/mob_ai.rs",
+                         '    MalusClass { class: "WitherSkeleton", entries: &[PathMalus { path_type: BlockPathType::Lava, malus: 8.0 }] },\n',
                          "")
         failures = self.failures()
         self.assertTrue(any("WitherSkeleton" in failure for failure in failures), failures)
 
     def test_rewiring_a_chain_to_the_wrong_class_fails(self):
         # `cod` extends WaterAnimal, which extends PathfinderMob — not Animal.
-        self.tree.mutate("src/mob_ai.rs",
-                         "entity: \"cod\",\n        classes: &[\"WaterAnimal\"],",
-                         "entity: \"cod\",\n        classes: &[\"Animal\"],")
+        self.tree.mutate("src/entities/mob_ai.rs",
+                         'MobMalusChain { entity: "cod", classes: &["WaterAnimal"] },',
+                         'MobMalusChain { entity: "cod", classes: &["Animal"] },')
         failures = self.failures()
         self.assertTrue(any("the chain for cod" in failure for failure in failures), failures)
 
     def test_unwiring_the_malus_from_the_pathfinder_fails(self):
-        self.tree.mutate("src/mob_ai.rs",
+        self.tree.mutate("src/entities/mob_ai.rs",
                          "malus: PathfindingMalus::for_etype(self.etype),",
                          "malus: PathfindingMalus::default(),")
         failures = self.failures()
@@ -502,7 +498,7 @@ class WalkNodeEvaluatorParserTests(unittest.TestCase):
         self.assertEqual(rules[0].guards, ["tag:FENCES", "tag:WALLS", "class:FenceGateBlock"])
 
 
-# One row of each Rust malus table, written in the shape `src/mob_ai.rs` uses.
+# One row of each Rust malus table, written in the shape `src/entities/mob_ai.rs` uses.
 RUST_MALUS_TABLE = """
 pub(crate) const MALUS_CLASSES: &[MalusClass] = &[
     MalusClass {

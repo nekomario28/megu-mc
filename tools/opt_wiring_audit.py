@@ -63,7 +63,8 @@ WORLDGEN_RS = "worldgen/src/worldgen.rs"
 GENERATION_MATH_RS = "worldgen/src/generation_math.rs"
 PLAY_PROTOCOL_RS = "src/play_protocol.rs"
 MAIN_RS = "src/main.rs"
-CONNECTION_LIMITS_RS = "src/connection_limits.rs"
+WORLD_OVERLAY_RS = "sim/src/world_overlay.rs"
+CONNECTION_LIMITS_RS = "server-net/src/connection_limits.rs"
 LIVE_MOD_BRIDGE_RS = "src/live_mod_bridge.rs"
 PROTO_WIRE_RS = "proto/src/wire.rs"
 WORLD_INTEROP_RS = "state-store/src/world_interop.rs"
@@ -75,12 +76,12 @@ ANVIL_INSPECT_RS = "state-store/src/anvil_inspect.rs"
 VISIBILITY_RS = "client-port/src/visibility.rs"
 PNG_DECODE_RS = "client-port/src/png_decode.rs"
 INFLATE_RS = "client-port/src/inflate.rs"
-PALETTED_RS = "src/paletted.rs"
-LIGHTING_RS = "src/lighting.rs"
-ENTITY_SPATIAL_RS = "src/entity_spatial.rs"
-SERVER_RELIABILITY_RS = "src/server_reliability.rs"
-MENUS_AND_ITEMS_RS = "src/menus_and_items.rs"
-COMBAT_AND_HEALTH_RS = "src/combat_and_health.rs"
+PALETTED_RS = "core/src/paletted.rs"
+LIGHTING_RS = "core/src/lighting.rs"
+ENTITY_SPATIAL_RS = "src/entities/entity_spatial.rs"
+SERVER_RELIABILITY_RS = "server-net/src/server_reliability.rs"
+MENUS_AND_ITEMS_RS = "src/gameplay/menus_and_items.rs"
+COMBAT_AND_HEALTH_RS = "src/entities/combat_and_health.rs"
 CACHE_RS = "client-port/src/cache.rs"
 MESH_POOL_RS = "client-gpu/src/mesh_pool.rs"
 
@@ -655,7 +656,7 @@ CHECKS = [
     # -- Server perf ------------------------------------------------------
     {"id": "opt-sharded-chunks",
      "summary": "64-shard cache-line RwLock chunk maps (ShardedChunks)",
-     "file": MAIN_RS,
+     "file": WORLD_OVERLAY_RS,
      "requirements": [
          _c(r"struct\s+ShardedChunks"),
          _c(r"ShardedChunks\s*::\s*new"),
@@ -703,13 +704,13 @@ CHECKS = [
     {"id": "opt-paletted-core-bits",
      "summary": "paletted section storage uses megu_core::bits primitives",
      "file": PALETTED_RS,
-     "requirements": [_c(r"megu_core::bits::")]},
+     "requirements": [_c(r"(?:megu_core|crate)::bits::")]},
     {"id": "opt-lighting-morton-lightarray",
      "summary": "lighting patch order + packed sections use Morton/LightArray",
      "file": LIGHTING_RS,
      "requirements": [
          _call("morton3_encode_u4"),
-         _c(r"megu_core::bits::"),
+         _c(r"(?:megu_core|crate)::bits::"),
      ]},
     {"id": "opt-entity-spatial-bitmask-morton",
      "summary": "entity spatial index uses bitmask occupancy + Morton order",
@@ -727,10 +728,9 @@ CHECKS = [
      ]},
     # -- Stage 2 sleeping furnaces / live Mixin dispatch ------------------
     {"id": "opt-stage2-furnace-due-queue",
-     "summary": "furnaces sleep in FURNACE_DUE_QUEUE behind wake_furnace_at",
+     "summary": "furnaces sleep in furnace_due_queue behind wake_furnace_at",
      "file": MENUS_AND_ITEMS_RS,
      "requirements": [
-         _c(r"\bFURNACE_DUE_QUEUE\b"),
          _c(r"\bfn\s+wake_furnace_at\b"),
          _call("furnace_due_queue"),
      ]},

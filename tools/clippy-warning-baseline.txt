@@ -1,7 +1,7 @@
 # Clippy warning ceilings per crate, pinned rust-toolchain:
 #   cargo clippy --manifest-path <crate>/Cargo.toml --all-targets --locked
 # "." is the root package; every other top-level crate dir needs a line.
-# All 14 crates sit at 0 warnings across lib/bin/tests/examples.
+# All 20 crates sit at 0 warnings across lib/bin/tests/examples.
 . 0
 client-app 0
 client-gpu 0
@@ -12,8 +12,13 @@ command 0
 core 0
 create-adapter 0
 mod-adapter-core 0
+mod-bridge 0
 mod-offload 0
 proto 0
+redstone 0
 server-files 0
+server-net 0
+sim 0
 state-store 0
 wasm-mod-runtime 0
+worldgen 0

@@ -73,10 +73,10 @@ import hardcode_guard_audit as hg
 ROOT = Path(__file__).resolve().parents[1]
 BASELINE = Path('audit/live_runtime_seam_baseline.json')
 SCAN_DIR = 'src'
-PAYLOAD_ENUM_FILE = 'src/generation_payload.rs'
+PAYLOAD_ENUM_FILES = ('worldgen/src/generation_payload.rs', 'src/generation_payload.rs')
 PAYLOAD_ENUM = 'GenerationPayload'
 MATERIALIZER_PREFIX = 'materialize_generation_payloads'
-ANVIL_FILE = 'src/anvil_io.rs'
+ANVIL_FILES = ('src/persistence/anvil_io.rs', 'src/anvil_io.rs')
 MAIN_FILE = 'src/main.rs'
 EXCLUDED_DIRS = ('tests', 'benches', 'examples', 'evidence')
 
@@ -161,24 +161,24 @@ ALLOW_OVERWORLD = (
      'vanilla snow accumulation is Overworld precipitation'),
     ('src/main.rs', 'crop_random_tick', r'directional_shadow_light_enabled',
      'opt-in SERVER-DIRECTIONAL-SHADOW gameplay lane, gated on its own setting'),
-    ('src/natural_spawner.rs', 'live_overworld_passive_spawn_tick', r'.',
+    ('src/entities/natural_spawner.rs', 'live_overworld_passive_spawn_tick', r'.',
      "vanilla's passive/animal spawn cycle runs on the Overworld level only"),
-    ('src/villager_raid.rs', 'live_special_spawn_tick',
+    ('src/entities/villager_raid.rs', 'live_special_spawn_tick',
      r'patrol|trader|phantom|overworld_players|height_at_dim\(DimId::Overworld|'
-     r'client\.dim.*== DimId::Overworld',
+     r'(?:client|t)\.dim.*== DimId::Overworld',
      'patrol, wandering trader, phantom, siege and raid spawners are Overworld-only '
      'in vanilla'),
-    ('src/villager_raid.rs', 'live_utility_mob_tick', r'rain_exposed|snow_here|hot = ',
+    ('src/entities/villager_raid.rs', 'live_utility_mob_tick', r'rain_exposed|snow_here|hot = ',
      'rain, snow and heat exposure: vanilla weather is Overworld-only'),
-    ('src/natural_spawner.rs', 'live_all_mob_despawn_tick',
+    ('src/entities/natural_spawner.rs', 'live_all_mob_despawn_tick',
      r'if mob\.dim == DimId::Overworld \{',
      'light level: the Overworld reads the client light cache while the else branch '
      'answers `settled_live_light` for the mob\'s own dimension'),
-    ('src/world_mechanisms.rs', 'cauldron_random_tick', r'.',
+    ('src/world/world_mechanisms.rs', 'cauldron_random_tick', r'.',
      'rain/snow cauldron fill is vanilla Overworld precipitation'),
-    ('src/world_mechanisms.rs', 'quiescent_chunk_tick', r'.',
+    ('src/world/world_mechanisms.rs', 'quiescent_chunk_tick', r'.',
      'precipitation freeze/cauldron pass: vanilla precipitation is Overworld-only'),
-    ('src/world_mechanisms.rs', 'weather_sunlight_tick', r'.',
+    ('src/world/world_mechanisms.rs', 'weather_sunlight_tick', r'.',
      'vanilla weather state (rain, thunder, sky darken) is Overworld-only'),
 )
 
@@ -734,9 +734,20 @@ def generation_payload_variants(source):
         detail=f'enum {PAYLOAD_ENUM} not found; the payload seam cannot be audited')
 
 
-def payload_seam_gaps(sources):
+def payload_seam_gaps(sources, root=None):
     """``(gaps, variants)`` — every variant that misses one of its two consumers."""
-    enum_source = sources.get(PAYLOAD_ENUM_FILE)
+    enum_source = None
+    for candidate in PAYLOAD_ENUM_FILES:
+        if candidate in sources:
+            enum_source = sources[candidate]
+            break
+        if root is not None:
+            candidate_path = Path(root) / candidate
+            if candidate_path.is_file():
+                text = candidate_path.read_text(encoding='utf-8')
+                visible, syntax, _ = mask_source(text)
+                enum_source = Source(candidate, text, masked=(visible, syntax))
+                break
     if enum_source is None:
         return [], []
     variants, missing_enum = generation_payload_variants(enum_source)
@@ -754,7 +765,13 @@ def payload_seam_gaps(sources):
                 symbols.append(item.name)
     consumers.append((MAIN_FILE, f'{MATERIALIZER_PREFIX}*' if not symbols
                       else ' | '.join(symbols), covered))
-    anvil = sources.get(ANVIL_FILE)
+    anvil_file = ANVIL_FILES[-1]
+    anvil = None
+    for candidate in ANVIL_FILES:
+        if candidate in sources:
+            anvil_file = candidate
+            anvil = sources[candidate]
+            break
     covered = set()
     symbols = []
     if anvil is not None:
@@ -766,7 +783,7 @@ def payload_seam_gaps(sources):
                 continue
             covered.update(re.findall(PAYLOAD_ENUM + r'::([A-Za-z_]\w*)', body))
             symbols.append(item.name)
-    consumers.append((ANVIL_FILE, ' | '.join(symbols) if symbols
+    consumers.append((anvil_file, ' | '.join(symbols) if symbols
                       else f'no function names {PAYLOAD_ENUM}', covered))
     gaps = []
     for file, symbol, covered in consumers:
@@ -792,7 +809,7 @@ def audit(root):
         findings.extend(rule_hardcoded_entity_in_generic_dispatcher(source,
                                                                    source.items))
         findings.extend(rule_magic_numeric_etype_literal(source, source.items))
-    gaps, variants = payload_seam_gaps(sources)
+    gaps, variants = payload_seam_gaps(sources, root=root)
     findings.extend(gaps)
     findings.sort(key=lambda item: (RULES.index(item['rule']), item['file'],
                                     item['line'], item['symbol']))

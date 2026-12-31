@@ -165,9 +165,9 @@ fn wide_run(
 // Allowlist self-consistency
 // -------------------------------------------------------------------
 
-/// Every multi-subsystem allowlist row's descriptor must parse to the
-/// row's own declared signature — a mismatched row would let a caller
-/// reach a host method the VM then type-checks against the wrong shape.
+// Every multi-subsystem allowlist row's descriptor must parse to the
+// row's own declared signature — a mismatched row would let a caller
+// reach a host method the VM then type-checks against the wrong shape.
 // -------------------------------------------------------------------
 // switches
 // -------------------------------------------------------------------

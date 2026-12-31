@@ -85,6 +85,12 @@ lto = false
 codegen-units = 16
 incremental = true
 
+# Optimized + symbols/line-tables for perf / heaptrack profiling
+[profile.profiling]
+inherits = "fast"
+debug = "line-tables-only"
+strip = false
+
 # Incremental dev profile for fast edit-check-test loops on modular crates
 [profile.dev-fast]
 inherits = "dev"

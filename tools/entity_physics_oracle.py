@@ -247,29 +247,29 @@ CONTRACTS: dict[str, dict[str, object]] = {
         "evidence": "24 Mob subclasses call setPathfindingMalus in <init>; the live "
         "WalkNodeEvaluator reads the mob's own malus for passability and node cost",
         "produces": [
-            ("src/mob_ai.rs", "set_pathfinding_malus"),
-            ("src/mob_ai.rs", "for_etype"),
-            ("src/mob_ai.rs", "of"),
+            ("src/entities/mob_ai.rs", "set_pathfinding_malus"),
+            ("src/entities/mob_ai.rs", "for_etype"),
+            ("src/entities/mob_ai.rs", "of"),
         ],
         "values": [
-            ("src/mob_ai.rs", "of", "set_pathfinding_malus(", "the resolver call"),
-            ("src/mob_ai.rs", "set_pathfinding_malus", "default_malus(",
+            ("src/entities/mob_ai.rs", "of", "set_pathfinding_malus(", "the resolver call"),
+            ("src/entities/mob_ai.rs", "set_pathfinding_malus", "default_malus(",
              "PathType's own default before the overrides"),
-            ("src/mob_ai.rs", "set_pathfinding_malus", "malus = entry.malus;",
+            ("src/entities/mob_ai.rs", "set_pathfinding_malus", "malus = entry.malus;",
              "the override write, which is the whole point of the class table"),
         ],
         "wired": [
-            ("src/mob_ai.rs", "clear_body", ".malus.of(", "the passability test"),
-            ("src/mob_ai.rs", "accepted_node", ".malus.of(", "the node's cost"),
-            ("src/mob_ai.rs", "follow_path", "PathfindingMalus::for_etype(",
+            ("src/entities/mob_ai.rs", "clear_body", ".malus.of(", "the passability test"),
+            ("src/entities/mob_ai.rs", "accepted_node", ".malus.of(", "the node's cost"),
+            ("src/entities/mob_ai.rs", "follow_path", "PathfindingMalus::for_etype(",
              "the live profile's own class chain"),
             ("src/main.rs", "live_mob_jump_launch", "mob_jump_from_ground(",
              "the jumpFromGround dispatch"),
         ],
         "tests": [
-            ("src/mob_ai.rs", "malus_overrides_resolve_through_the_vanilla_class_chain"),
-            ("src/mob_ai.rs", "walk_node_evaluator_reads_the_mobs_own_malus"),
-            ("src/mob_ai.rs", "malus_class_table_covers_every_overriding_mob_subclass"),
+            ("src/entities/mob_ai.rs", "malus_overrides_resolve_through_the_vanilla_class_chain"),
+            ("src/entities/mob_ai.rs", "walk_node_evaluator_reads_the_mobs_own_malus"),
+            ("src/entities/mob_ai.rs", "malus_class_table_covers_every_overriding_mob_subclass"),
         ],
     },
     "rabbit_jump_from_ground_hop": {
@@ -438,7 +438,7 @@ COVERED_BY: dict[str, str] = {
     "walk_node_evaluator:getFloorLevel": "floor_level_collision",
 }
 
-SOURCES = ("src/main.rs", "src/mob_ai.rs")
+SOURCES = ("src/main.rs", "src/entities/mob_ai.rs")
 
 # ---------------------------------------------------------------------------
 # JVMS §4 class-file reading (JVMS 4.1/4.4/4.6). Pure Python so the hierarchy
@@ -1261,13 +1261,13 @@ def _negative_arm(body: str, needle: str) -> bool:
 MALUS_TABLE_RE = re.compile(
     r"const\s+MALUS_CLASSES\s*:\s*&\[MalusClass\]\s*=\s*&\[(?P<body>.*?)\n\];", re.S)
 MALUS_ROW_RE = re.compile(
-    r"MalusClass\s*\{\s*class\s*:\s*\"(?P<class>\w+)\"\s*,\s*entries\s*:\s*&\[(?P<entries>.*?)\],\s*\}",
+    r"MalusClass\s*\{\s*class\s*:\s*\"(?P<class>\w+)\"\s*,\s*entries\s*:\s*&\[(?P<entries>.*?)\](?:\s*,)?\s*\}",
     re.S)
 MALUS_ENTRY_RE = re.compile(
-    r"PathMalus\s*\{\s*path_type\s*:\s*(?:BlockPathType::)?(?P<path_type>\w+)\s*,\s*malus\s*:\s*(?P<malus>-?\d+(?:\.\d+)?)\s*\}")
+    r"PathMalus\s*\{\s*path_type\s*:\s*(?:BlockPathType::)?(?P<path_type>\w+)\s*,\s*malus\s*:\s*(?P<malus>-?\d+(?:\.\d+)?)(?:\s*,)?\s*\}")
 MALUS_CHAIN_RE = re.compile(
     r"MobMalusChain\s*\{\s*entity\s*:\s*\"(?P<entity>[a-z0-9_]+)\"\s*,\s*"
-    r"classes\s*:\s*&\[(?P<classes>[^\]]*)\],\s*\}", re.S)
+    r"classes\s*:\s*&\[(?P<classes>[^\]]*)\](?:\s*,)?\s*\}", re.S)
 
 
 def pinned_path_types() -> set[str]:
@@ -1300,7 +1300,7 @@ def audit_malus_table(text: str) -> list[str]:
     failures: list[str] = []
     table = MALUS_TABLE_RE.search(text)
     if table is None:
-        return ["malus_overrides: src/mob_ai.rs has no `const MALUS_CLASSES: "
+        return ["malus_overrides: src/entities/mob_ai.rs has no `const MALUS_CLASSES: "
                 "&[MalusClass] = &[...]` table"]
     want: dict[str, dict[str, float]] = PINNED_FACTS["malus_overrides"]
     got: dict[str, dict[str, float]] = {}
@@ -1323,7 +1323,7 @@ def audit_malus_table(text: str) -> list[str]:
 
     chains = list(MALUS_CHAIN_RE.finditer(text))
     if not chains:
-        failures.append("malus_overrides: src/mob_ai.rs has no `const MOB_MALUS_CHAINS` "
+        failures.append("malus_overrides: src/entities/mob_ai.rs has no `const MOB_MALUS_CHAINS` "
                         "table, so no mob resolves its class chain")
     want_chains: dict[str, list[str]] = PINNED_FACTS["malus_chains"]
     got_chains: dict[str, list[str]] = {}
@@ -1355,7 +1355,7 @@ def audit(root: Path, oracle_json: Path | None = None) -> list[str]:
     failures: list[str] = []
     texts = {name: _read(root, name) for name in SOURCES}
     main = texts["src/main.rs"]
-    ai = texts["src/mob_ai.rs"]
+    ai = texts["src/entities/mob_ai.rs"]
     union = "\n".join(text for text in (main, ai) if text)
 
     if main is None:
@@ -1459,7 +1459,7 @@ def audit(root: Path, oracle_json: Path | None = None) -> list[str]:
     # 5. PathType's own malus for FENCE stays blocking.
     malus_fn = _fn_body(ai or "", "default_malus")
     if malus_fn is None:
-        failures.append("malus_fence_negative: src/mob_ai.rs has no `default_malus` owner")
+        failures.append("malus_fence_negative: src/entities/mob_ai.rs has no `default_malus` owner")
     elif not _negative_arm(malus_fn, "Fence"):
         failures.append(
             "malus_fence_negative: default_malus no longer yields -1.0 for Fence "
