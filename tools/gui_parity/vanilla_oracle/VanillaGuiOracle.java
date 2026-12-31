@@ -2,7 +2,9 @@
 package dev.megu.guiparity;
 
 import com.google.gson.*;
+import java.awt.image.BufferedImage;
 import java.io.*;
+import javax.imageio.ImageIO;
 import java.lang.reflect.*;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -521,6 +523,23 @@ public final class VanillaGuiOracle {
                     }
                 }
             }
+            // Load real Vanilla space advances (`assets/minecraft/font/include/space.json`)
+            ZipEntry spFont = zf.getEntry("assets/minecraft/font/include/space.json");
+            if (spFont != null) {
+                try (Reader r = new InputStreamReader(zf.getInputStream(spFont), StandardCharsets.UTF_8)) {
+                    JsonObject obj = JsonParser.parseReader(r).getAsJsonObject();
+                    for (JsonElement pe : obj.getAsJsonArray("providers")) {
+                        JsonObject p = pe.getAsJsonObject();
+                        if ("space".equals(p.get("type").getAsString()) && p.has("advances")) {
+                            for (var ae : p.getAsJsonObject("advances").entrySet()) {
+                                int cp = ae.getKey().codePointAt(0);
+                                GLYPH_SOURCE.put(cp, "space");
+                                GLYPH_ADVANCE.put(cp, ae.getValue().getAsFloat());
+                            }
+                        }
+                    }
+                }
+            }
             ZipEntry defFont = zf.getEntry("assets/minecraft/font/include/default.json");
             if (defFont != null) {
                 try (Reader r = new InputStreamReader(zf.getInputStream(defFont), StandardCharsets.UTF_8)) {
@@ -528,14 +547,51 @@ public final class VanillaGuiOracle {
                     for (JsonElement pe : obj.getAsJsonArray("providers")) {
                         JsonObject p = pe.getAsJsonObject();
                         if ("bitmap".equals(p.get("type").getAsString()) && p.has("chars")) {
-                            for (JsonElement rowEl : p.getAsJsonArray("chars")) {
-                                String row = rowEl.getAsString();
-                                for (int i = 0; i < row.length(); ) {
+                            JsonArray rowsArr = p.getAsJsonArray("chars");
+                            BufferedImage sheet = null;
+                            if (p.has("file")) {
+                                String f = p.get("file").getAsString().replace("minecraft:", "");
+                                ZipEntry te = zf.getEntry("assets/minecraft/textures/" + f);
+                                if (te != null) {
+                                    try (InputStream tis = zf.getInputStream(te)) {
+                                        sheet = ImageIO.read(tis);
+                                    }
+                                }
+                            }
+                            int rowCount = rowsArr.size();
+                            int cellH = (sheet != null && rowCount > 0) ? sheet.getHeight() / rowCount : 8;
+                            int targetH = p.has("height") ? p.get("height").getAsInt() : 8;
+                            float scaleF = cellH > 0 ? (float) targetH / (float) cellH : 1.0f;
+                            for (int ri = 0; ri < rowCount; ri++) {
+                                String row = rowsArr.get(ri).getAsString();
+                                int colCount = row.codePointCount(0, row.length());
+                                int cellW = (sheet != null && colCount > 0) ? sheet.getWidth() / colCount : 8;
+                                int col = 0;
+                                for (int i = 0; i < row.length(); col++) {
                                     int cp = row.codePointAt(i);
                                     i += Character.charCount(cp);
                                     if (cp != 0 && !GLYPH_SOURCE.containsKey(cp)) {
                                         GLYPH_SOURCE.put(cp, "bitmap");
-                                        GLYPH_ADVANCE.put(cp, cp < 128 ? 6.0f : 8.0f);
+                                        float adv = cp < 128 ? 6.0f : 8.0f;
+                                        if (sheet != null && cellW > 0 && cellH > 0) {
+                                            int actualW = 0;
+                                            for (int cx = cellW - 1; cx >= 0; cx--) {
+                                                boolean opaque = false;
+                                                for (int cy = 0; cy < cellH; cy++) {
+                                                    int argb = sheet.getRGB(col * cellW + cx, ri * cellH + cy);
+                                                    if (((argb >>> 24) & 0xFF) != 0) {
+                                                        opaque = true;
+                                                        break;
+                                                    }
+                                                }
+                                                if (opaque) {
+                                                    actualW = cx + 1;
+                                                    break;
+                                                }
+                                            }
+                                            adv = (float) Math.round(actualW * scaleF) + 1.0f;
+                                        }
+                                        GLYPH_ADVANCE.put(cp, adv);
                                     }
                                 }
                             }
@@ -1277,7 +1333,13 @@ public final class VanillaGuiOracle {
                         tooltipLines.add(label);
                         int tx = (int) mouseX + 12;
                         int ty = (int) mouseY - 12;
-                        int tw = Math.max(24, label.length() * 6);
+                        float advSum = 0.0f;
+                        for (int ci = 0; ci < label.length(); ) {
+                            int cp = label.codePointAt(ci);
+                            advSum += GLYPH_ADVANCE.getOrDefault(cp, 6.0f);
+                            ci += Character.charCount(cp);
+                        }
+                        int tw = Math.max(1, (int) Math.ceil(advSum));
                         int th = 8;
                         mTooltipBg.invoke(null, gg, tx, ty, tw, th, 400);
                         recorder.drainBufferSource(bufferSource, "tooltip_bg");
@@ -1470,13 +1532,13 @@ public final class VanillaGuiOracle {
             {"resource_packs", "options.resourcepack", "Resource Packs..."},
             {"accessibility", "options.accessibility", "Accessibility Settings..."},
             {"telemetry", "options.telemetry", "Telemetry Data..."},
+            {"credits_and_attribution", "options.credits_and_attribution", "Credits & Attribution..."},
         };
         Object[] gridEls = new Object[gridSpecs.length];
         for (int i = 0; i < gridSpecs.length; i++) {
             gridEls[i] = ctorSpacerElement.newInstance(150, 20);
             mRowHelperAdd.invoke(rh, gridEls[i]);
         }
-        mRowHelperAdd.invoke(rh, ctorSpacerElement.newInstance(150, 20));
         mHfAddContents.invoke(layout, grid);
 
         Object doneEl = ctorSpacerElement.newInstance(200, 20);

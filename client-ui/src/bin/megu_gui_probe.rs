@@ -452,8 +452,11 @@ fn classify_op_role(
             if all_slot_rects.iter().any(|r| r == rect) {
                 return "slot_well";
             }
-            // Exact Vanilla TooltipRenderUtil.BACKGROUND_COLOR = 0xF0100010 (rgba(16, 0, 16, 240))
-            if color.r == 16 && color.g == 0 && color.b == 16 && color.a == 240 {
+            // Exact Vanilla TooltipRenderUtil colors: background 0xF0100010, top border 0x505000FF, bottom border 0x5028007F
+            if (color.r == 16 && color.g == 0 && color.b == 16 && color.a == 240)
+                || (color.r == 80 && color.g == 0 && color.b == 255 && color.a == 80)
+                || (color.r == 40 && color.g == 0 && color.b == 127 && color.a == 80)
+            {
                 return "tooltip_bg";
             }
             "fill"
@@ -1194,6 +1197,7 @@ fn canonical_widget_id(id: WidgetId) -> String {
         WidgetId::SettingsResourcePacks => "resource_packs".into(),
         WidgetId::OptionsGridTab(SettingsTab::AccessibilitySettings) => "accessibility".into(),
         WidgetId::OptionsGridTab(SettingsTab::Telemetry) => "telemetry".into(),
+        WidgetId::OptionsCreditsAndAttribution => "credits_and_attribution".into(),
         WidgetId::SettingsDone => "done".into(),
         WidgetId::SingleplayerSearchField => "search_box".into(),
         WidgetId::MultiplayerAddressField => "ip_edit".into(),
