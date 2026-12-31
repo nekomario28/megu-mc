@@ -7,10 +7,14 @@ with zero hardcoded block/texture tables.
 from __future__ import annotations
 
 import json
+import re
 import struct
 import zipfile
 from pathlib import Path
 from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+VANILLA_SRC = Path("/data/mcaudit/vanilla-1.21.1-src")
 
 
 def find_vanilla_1211_jar_and_assets() -> tuple[Path, Path]:
@@ -59,6 +63,67 @@ def _resolve_model_has_elements(
     res = (has_elems, sorted(set(textures.values())))
     cache[norm] = res
     return res
+
+
+def _extract_blocks_field_to_id() -> dict[str, str]:
+    """Map Vanilla 1.21.1 `Blocks.<FIELD>` -> registered block id from `Blocks.java`."""
+    p = VANILLA_SRC / "net/minecraft/world/level/block/Blocks.java"
+    if not p.is_file():
+        return {}
+    txt = p.read_text(encoding="utf-8", errors="replace")
+    out: dict[str, str] = {}
+    for m in re.finditer(
+        r'public static final Block ([A-Z0-9_]+)\s*=\s*Blocks\.register\(\s*"([a-z0-9_]+)"',
+        txt,
+    ):
+        out[m.group(1)] = m.group(2)
+    return out
+
+
+def _extract_item_block_render_types() -> dict[str, str]:
+    """Parse Vanilla 1.21.1 `ItemBlockRenderTypes.java` for every non-solid block render layer."""
+    p = VANILLA_SRC / "net/minecraft/client/renderer/ItemBlockRenderTypes.java"
+    if not p.is_file():
+        return {}
+    txt = p.read_text(encoding="utf-8", errors="replace")
+    field_to_id = _extract_blocks_field_to_id()
+    out: dict[str, str] = {}
+    mapping = {"$$1": "tripwire", "$$2": "cutout_mipped", "$$3": "cutout", "$$4": "translucent"}
+    for m in re.finditer(r"\$\$0\.put\(Blocks\.([A-Z0-9_]+),\s*(\$\$[1234])\)", txt):
+        field = m.group(1)
+        bid = field_to_id.get(field, field.lower())
+        out[bid] = mapping[m.group(2)]
+    return out
+
+
+def _extract_solid_render_facts() -> dict[str, bool]:
+    """Load Mojang-extracted `isSolidRender` per block from `assets/block_behaviour_facts_1211.json`."""
+    p = REPO_ROOT / "assets/block_behaviour_facts_1211.json"
+    if not p.is_file():
+        return {}
+    data = json.loads(p.read_text(encoding="utf-8"))
+    return {
+        b["name"]: bool(b.get("isSolidRender", False))
+        for b in data.get("blocks", [])
+        if isinstance(b, dict) and isinstance(b.get("name"), str)
+    }
+
+
+def _collect_all_variant_states(block_name: str, bs_doc: dict[str, Any]) -> list[tuple[str, list[str]]]:
+    """Enumerate EVERY concrete `variants` key (or default multipart state) for exhaustive baking."""
+    variants = bs_doc.get("variants")
+    if isinstance(variants, dict) and variants:
+        out: list[tuple[str, list[str]]] = []
+        for key in sorted(variants.keys()):
+            entry = variants[key]
+            if isinstance(entry, list) and entry:
+                entry = entry[0]
+            models = [entry["model"]] if isinstance(entry, dict) and isinstance(entry.get("model"), str) else []
+            state = f"minecraft:{block_name}" if not key else f"minecraft:{block_name}[{key}]"
+            out.append((state, models))
+        return out
+    state, models = _pick_default_state_str(block_name, bs_doc)
+    return [(state, models)]
 
 
 def _pick_default_state_str(block_name: str, bs_doc: dict[str, Any]) -> tuple[str, list[str]]:
@@ -182,6 +247,7 @@ def extract_vanilla_render_truth(jar_path: Path) -> dict[str, Any]:
 
     model_cache: dict[str, tuple[bool, list[str]]] = {}
     blockstates: list[dict[str, Any]] = []
+    all_variant_states: list[dict[str, Any]] = []
     for bname, bs_doc in sorted(raw_blockstates.items()):
         state_str, models = _pick_default_state_str(bname, bs_doc)
         expects_quads = False
@@ -200,6 +266,29 @@ def extract_vanilla_render_truth(jar_path: Path) -> dict[str, Any]:
                 "textures": sorted(refs),
             }
         )
+        for v_state, v_models in _collect_all_variant_states(bname, bs_doc):
+            v_expects = False
+            for mid in v_models:
+                has_el, _ = _resolve_model_has_elements(mid, raw_models, model_cache)
+                if has_el:
+                    v_expects = True
+            all_variant_states.append(
+                {
+                    "block": bname,
+                    "state": v_state,
+                    "expects_quads": v_expects,
+                }
+            )
+
+    item_models: dict[str, list[str]] = {}
+    for mname in sorted(raw_models.keys()):
+        if not mname.startswith("item/"):
+            continue
+        _, texs = _resolve_model_has_elements(mname, raw_models, model_cache)
+        item_models[mname[len("item/") :]] = texs
+
+    render_types = _extract_item_block_render_types()
+    solid_render = _extract_solid_render_facts()
 
     return {
         "schema": "megu-vanilla-render-truth/1",
@@ -208,16 +297,24 @@ def extract_vanilla_render_truth(jar_path: Path) -> dict[str, Any]:
         "counts": {
             "block_textures": len(block_textures),
             "item_textures": len(item_textures),
+            "item_models": len(item_models),
             "gui_sprites": len(gui_sprites),
             "gui_nine_slice": sum(1 for v in gui_sprites.values() if "nine_slice" in v),
             "env_misc_textures": len(env_misc_textures),
             "blockstates_total": len(blockstates),
+            "blockstate_variants_total": len(all_variant_states),
             "blockstates_with_elements": sum(1 for b in blockstates if b["expects_quads"]),
+            "render_types_non_solid": len(render_types),
+            "solid_render_facts": len(solid_render),
         },
         "block_textures": block_textures,
         "item_textures": item_textures,
+        "item_models": item_models,
         "gui_sprites": gui_sprites,
         "env_misc_textures": env_misc_textures,
         "jar_entity_textures": jar_entity_textures,
         "blockstates": blockstates,
+        "all_variant_states": all_variant_states,
+        "render_types": render_types,
+        "solid_render": solid_render,
     }

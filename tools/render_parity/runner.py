@@ -34,7 +34,7 @@ DEFAULT_OUT = Path("/data/tmp/megu-render-parity-report.json")
 
 def _newest_src_mtime() -> float:
     newest = 0.0
-    for d in (REPO_ROOT / "client-gpu/src", REPO_ROOT / "client-port/src", REPO_ROOT / "client-kernel/src"):
+    for d in (REPO_ROOT / "client-gpu/src", REPO_ROOT / "client-port/src", REPO_ROOT / "client-kernel/src", REPO_ROOT / "client-app/src"):
         if d.is_dir():
             for p in d.rglob("*.rs"):
                 newest = max(newest, p.stat().st_mtime)
@@ -95,7 +95,7 @@ def main(argv: list[str] | None = None) -> int:
     t_jar = round(time.perf_counter() - t_jar0, 3)
 
     t_probe0 = time.perf_counter()
-    megu = run_megu_render_probe(jar_path, assets_dir, vanilla["blockstates"])
+    megu = run_megu_render_probe(jar_path, assets_dir, vanilla["all_variant_states"])
     t_probe = round(time.perf_counter() - t_probe0, 3)
 
     report = compare_render_traces(vanilla, megu)

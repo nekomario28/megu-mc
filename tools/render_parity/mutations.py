@@ -32,12 +32,39 @@ def _build_clean_baseline(vanilla: dict[str, Any]) -> dict[str, Any]:
         if isinstance(v.get("nine_slice"), dict)
     }
     models = {
-        bs["block"]: {
-            "quad_count": 6 if bs["expects_quads"] else 0,
+        vs["state"]: {
+            "quad_count": 6 if vs["expects_quads"] else 0,
             "bad_uv_quads": 0,
+            "bad_normal_quads": 0,
             "missing_textures": [],
         }
-        for bs in vanilla.get("blockstates", [])
+        for vs in (vanilla.get("all_variant_states") or vanilla.get("blockstates", []))
+    }
+    btable = {
+        "stone": {
+            "any_opaque": True,
+            "any_opaque_full": True,
+            "any_full_occlusion": True,
+            "default_opaque_full": True,
+            "default_full_occlusion": True,
+            "waterlogged_missing_fluid": 0,
+        },
+        "melon": {
+            "any_opaque": True,
+            "any_opaque_full": True,
+            "any_full_occlusion": True,
+            "default_opaque_full": True,
+            "default_full_occlusion": True,
+            "waterlogged_missing_fluid": 0,
+        },
+        "mangrove_roots": {
+            "any_opaque": False,
+            "any_opaque_full": False,
+            "any_full_occlusion": False,
+            "default_opaque_full": False,
+            "default_full_occlusion": False,
+            "waterlogged_missing_fluid": 0,
+        },
     }
     return {
         "blocks_atlas": blocks_atlas,
@@ -50,6 +77,8 @@ def _build_clean_baseline(vanilla: dict[str, Any]) -> dict[str, Any]:
         },
         "gui_nine_slices": gui_nine_slices,
         "blockstate_models": models,
+        "block_table": btable,
+        "asset_checks": [{"id": "colormaps_256x256", "ok": True}],
         "culling_3d": [
             {"id": "stone_vs_glass_keeps_face", "ok": True, "failure_category": "black_hole_face_cull"},
             {"id": "vis_wall_with_window_open", "ok": True, "failure_category": "black_hole_vis_occlusion"},
@@ -119,6 +148,30 @@ def _m_light_blackout(m: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def _m_bad_normal(m: dict[str, Any]) -> dict[str, Any]:
+    out = copy.deepcopy(m)
+    for v in out["blockstate_models"].values():
+        if v["quad_count"] > 0:
+            v["bad_normal_quads"] = 1
+            break
+    return out
+
+
+def _m_btable_black_hole(m: dict[str, Any]) -> dict[str, Any]:
+    out = copy.deepcopy(m)
+    out["block_table"]["mangrove_roots"]["any_opaque_full"] = True
+    out["block_table"]["mangrove_roots"]["any_full_occlusion"] = True
+    return out
+
+
+def _m_btable_solid_wrongly_cutout(m: dict[str, Any]) -> dict[str, Any]:
+    out = copy.deepcopy(m)
+    out["block_table"]["melon"]["any_opaque"] = False
+    out["block_table"]["melon"]["any_opaque_full"] = False
+    out["block_table"]["melon"]["default_opaque_full"] = False
+    return out
+
+
 def run_render_mutation_suite(vanilla: dict[str, Any]) -> dict[str, Any]:
     base = _build_clean_baseline(vanilla)
     base_res = compare_render_traces(vanilla, base)
@@ -130,6 +183,9 @@ def run_render_mutation_suite(vanilla: dict[str, Any]) -> dict[str, Any]:
         ("nine_slice_border_shift", _m_nine_slice, "nine_slice_mismatch"),
         ("block_model_zero_quad_hole", _m_zero_quad, "zero_quad_black_hole"),
         ("block_model_bad_uv", _m_bad_uv, "bad_uv_quad"),
+        ("block_model_bad_normal", _m_bad_normal, "bad_normal_quad"),
+        ("btable_false_opaque_hole", _m_btable_black_hole, "false_opaque_occlusion"),
+        ("btable_solid_wrongly_cutout", _m_btable_solid_wrongly_cutout, "solid_wrongly_cutout"),
         ("false_opaque_face_cull", _m_face_cull, "black_hole_face_cull"),
         ("false_vis_graph_seal", _m_vis_seal, "black_hole_vis_occlusion"),
         ("chunk_seam_light_blackout", _m_light_blackout, "light_blackout"),

@@ -149,46 +149,169 @@ def compare_render_traces(
             record(lid, "sprite_9slice", VERDICT_MATCH)
 
     # ------------------------------------------------------------------
-    # 3. Exhaustive BlockState BakedModel Parity (Zero-Quad Black Holes & Missing Textures)
+    # 3. Exhaustive BlockState Variants BakedModel Parity (ALL ~9,000+ variants!)
     # ------------------------------------------------------------------
     m_models: dict[str, dict[str, Any]] = megu.get("blockstate_models", {})
-    for bs in vanilla.get("blockstates", []):
-        bname = bs["block"]
+    variant_list = vanilla.get("all_variant_states") or vanilla.get("blockstates", [])
+    by_block_variants: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for vs in variant_list:
+        by_block_variants[vs["block"]].append(vs)
+
+    for bname, vlist in sorted(by_block_variants.items()):
         lid = f"model:{bname}"
-        expects = bool(bs["expects_quads"])
-        mres = m_models.get(bname)
-        if mres is None:
+        zero_states: list[str] = []
+        bad_uv_total = 0
+        bad_norm_total = 0
+        missing_texs: set[str] = set()
+        probed_any = False
+        for vs in vlist:
+            mres = m_models.get(vs["state"]) or m_models.get(bname)
+            if mres is None:
+                continue
+            probed_any = True
+            qcount = int(mres.get("quad_count", 0))
+            bad_uv_total += int(mres.get("bad_uv_quads", 0))
+            bad_norm_total += int(mres.get("bad_normal_quads", 0))
+            for mt in mres.get("missing_textures") or []:
+                missing_texs.add(mt)
+            if bool(vs["expects_quads"]) and qcount == 0:
+                zero_states.append(vs["state"])
+        if not probed_any:
             record(lid, "block_model", VERDICT_UNKNOWN, "not_probed")
-            continue
-        qcount = int(mres.get("quad_count", 0))
-        bad_uvs = int(mres.get("bad_uv_quads", 0))
-        missing_texs = list(mres.get("missing_textures") or [])
-        if expects and qcount == 0:
-            record(lid, "block_model", VERDICT_DIFF, "zero_quad_black_hole")
+        elif zero_states:
+            record(lid, "block_model", VERDICT_DIFF, f"zero_quad_variants={len(zero_states)}")
             findings.append(
                 RenderFinding(
                     "block_model", lid, "zero_quad_black_hole", "model.zero_quad_black_hole",
-                    ">=1 quads", 0, f"Block '{bs['state']}' has Vanilla elements but Megu baked 0 quads (invisible/black hole!)",
+                    ">=1 quads", 0, f"Block '{bname}' has {len(zero_states)} variant(s) baking to 0 quads: {zero_states[:2]}",
                 )
             )
-        elif bad_uvs > 0:
-            record(lid, "block_model", VERDICT_DIFF, f"bad_uv_quads={bad_uvs}")
+        elif bad_uv_total > 0:
+            record(lid, "block_model", VERDICT_DIFF, f"bad_uv_quads={bad_uv_total}")
             findings.append(
                 RenderFinding(
                     "block_model", lid, "bad_uv_quad", "model.bad_uv",
-                    0, bad_uvs, f"Block '{bs['state']}' emitted {bad_uvs} quad(s) with NaN or out-of-range UVs",
+                    0, bad_uv_total, f"Block '{bname}' emitted {bad_uv_total} quad(s) with NaN or OOB UVs",
+                )
+            )
+        elif bad_norm_total > 0:
+            record(lid, "block_model", VERDICT_DIFF, f"bad_normal_quads={bad_norm_total}")
+            findings.append(
+                RenderFinding(
+                    "block_model", lid, "bad_normal_quad", "model.bad_normal",
+                    0, bad_norm_total, f"Block '{bname}' emitted {bad_norm_total} quad(s) with degenerate/NaN normals",
                 )
             )
         elif missing_texs:
-            record(lid, "block_model", VERDICT_DIFF, f"missing_textures={missing_texs[:3]}")
+            mt_list = sorted(missing_texs)
+            record(lid, "block_model", VERDICT_DIFF, f"missing_textures={mt_list[:3]}")
             findings.append(
                 RenderFinding(
                     "block_model", lid, "missing_model_texture", "model.missing_texture_ref",
-                    "all_in_blocks_atlas", missing_texs, f"Block '{bs['state']}' references texture(s) absent from blocks atlas: {missing_texs[:3]}",
+                    "all_in_blocks_atlas", mt_list, f"Block '{bname}' references texture(s) absent from blocks atlas: {mt_list[:3]}",
                 )
             )
         else:
             record(lid, "block_model", VERDICT_MATCH)
+
+    # ------------------------------------------------------------------
+    # 3b. Production BlockTable Audit across ALL ~26,684 Vanilla States
+    #     (Detects false OPAQUE / ALL_FACES occlusion -> 3D BLACK HOLES,
+    #      plus solid blocks wrongly demoted to cutout like melon/pumpkin!)
+    # ------------------------------------------------------------------
+    m_btable: dict[str, dict[str, Any]] = megu.get("block_table", {})
+    v_rt: dict[str, str] = vanilla.get("render_types", {})
+    v_solid: dict[str, bool] = vanilla.get("solid_render", {})
+    for bname, bt in sorted(m_btable.items()):
+        lid = f"btable:{bname}"
+        v_layer = v_rt.get(bname, "solid")
+        is_solid_render = v_solid.get(bname)
+        any_opaque = bool(bt.get("any_opaque", False))
+        any_opaque_full = bool(bt.get("any_opaque_full", False))
+        any_full_occ = bool(bt.get("any_full_occlusion", any_opaque_full))
+        default_opaque_full = bool(bt.get("default_opaque_full", False))
+        default_full_occ = bool(bt.get("default_full_occlusion", default_opaque_full))
+        wl_missing = int(bt.get("waterlogged_missing_fluid", 0))
+        if v_layer in ("cutout", "translucent", "tripwire") and (any_opaque or any_full_occ):
+            record(lid, "block_table_3d", VERDICT_DIFF, f"vanilla={v_layer} megu=OPAQUE/ALL_FACES")
+            findings.append(
+                RenderFinding(
+                    "block_table_3d", lid, "false_opaque_occlusion", "btable.non_solid_layer_marked_opaque",
+                    v_layer, "OPAQUE|ALL_FACES", f"Block '{bname}' is Vanilla '{v_layer}' but Megu BlockTable marks it OPAQUE or ALL_FACES (black transparent holes!)",
+                )
+            )
+        elif v_layer == "cutout_mipped" and is_solid_render is False and (any_opaque_full or any_full_occ):
+            record(lid, "block_table_3d", VERDICT_DIFF, "cutout_mipped_non_solid_marked_opaque_full")
+            findings.append(
+                RenderFinding(
+                    "block_table_3d", lid, "false_opaque_occlusion", "btable.cutout_mipped_non_solid_black_hole",
+                    "non_occluding_cutout", "OPAQUE|ALL_FACES",
+                    f"Block '{bname}' is cutout_mipped with isSolidRender=false but Megu BlockTable marks it OPAQUE or ALL_FACES (3D black hole!)",
+                )
+            )
+        elif is_solid_render is False and (default_opaque_full or default_full_occ) and v_layer != "cutout_mipped":
+            record(lid, "block_table_3d", VERDICT_DIFF, "isSolidRender_false_marked_opaque_full")
+            findings.append(
+                RenderFinding(
+                    "block_table_3d", lid, "false_opaque_occlusion", "btable.non_solid_marked_opaque_full",
+                    "non_occluding", "OPAQUE|ALL_FACES",
+                    f"Block '{bname}' has Vanilla isSolidRender=false but Megu default state is OPAQUE or ALL_FACES (culls neighbors -> 3D black hole!)",
+                )
+            )
+        elif v_layer == "solid" and is_solid_render is True and not any_opaque_full:
+            record(lid, "block_table_3d", VERDICT_DIFF, "solid_block_wrongly_non_opaque")
+            findings.append(
+                RenderFinding(
+                    "block_table_3d", lid, "solid_wrongly_cutout", "btable.solid_wrongly_cutout",
+                    "OPAQUE|ALL_FACES", "non_opaque",
+                    f"Block '{bname}' is Vanilla solid+isSolidRender=true but Megu has no OPAQUE|ALL_FACES state",
+                )
+            )
+        elif wl_missing > 0:
+            record(lid, "block_table_3d", VERDICT_DIFF, f"waterlogged_missing_fluid={wl_missing}")
+            findings.append(
+                RenderFinding(
+                    "block_table_3d", lid, "waterlogged_missing_fluid", "btable.waterlogged_missing_fluid",
+                    0, wl_missing, f"Block '{bname}' has {wl_missing} waterlogged=true state(s) missing WATERLOGGED flag",
+                )
+            )
+        else:
+            record(lid, "block_table_3d", VERDICT_MATCH)
+
+    # 3c. All Vanilla 1.21.1 Item Model texture references vs Megu blocks atlas
+    for im_name, tex_refs in sorted(vanilla.get("item_models", {}).items()):
+        lid = f"item_model:{im_name}"
+        missing = [
+            t
+            for t in tex_refs
+            if (t.startswith(("block/", "item/")) and t not in m_blocks_atlas and f"minecraft:{t}" not in m_blocks_atlas)
+        ]
+        if missing:
+            record(lid, "item_model", VERDICT_DIFF, f"missing_textures={missing[:3]}")
+            findings.append(
+                RenderFinding(
+                    "item_model", lid, "missing_model_texture", "item_model.missing_texture_ref",
+                    "all_in_blocks_atlas", missing,
+                    f"Item model '{im_name}' references texture(s) absent from blocks atlas: {missing[:3]}",
+                )
+            )
+        else:
+            record(lid, "item_model", VERDICT_MATCH)
+
+    # Extra 2D asset integrity checks (colormaps, animated .mcmeta, BER UVs)
+    for chk in megu.get("asset_checks", []):
+        cid = f"asset2d:{chk['id']}"
+        if not chk.get("ok"):
+            cat = str(chk.get("failure_category") or "texture_missing")
+            record(cid, "texture_2d", VERDICT_DIFF, str(chk.get("detail", "")))
+            findings.append(
+                RenderFinding(
+                    "texture_2d", cid, cat, f"asset2d.{chk['id']}",
+                    chk.get("expected"), chk.get("actual"), str(chk.get("detail", "")),
+                )
+            )
+        else:
+            record(cid, "texture_2d", VERDICT_MATCH)
 
     # ------------------------------------------------------------------
     # 4. 3D Black-Hole Culling, Visibility Graph & Chunk Seam Probes

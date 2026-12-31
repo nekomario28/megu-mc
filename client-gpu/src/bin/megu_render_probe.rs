@@ -13,14 +13,16 @@ use std::env;
 use std::fs;
 use std::path::Path;
 
+use megu_client::world::{block_state_base_name, BlockTable};
 use megu_client_gpu::lightmap::{lightmap_rgba, LightTextureParams};
 use megu_client_gpu::vanilla_assets_bridge::load_runtime_assets;
 use megu_client_gpu::vanilla_gui_sprites::{load_gui_stack, ALL_GUI_SPRITES};
 use megu_client_gpu::vanilla_jar::resolve_vanilla_atlas_from_paths;
+use megu_client_gpu::vanilla_world_assets::VanillaColormap;
 use megu_client_mesh::{
     mesh_section, Block, BlockShape, Direction, FaceVisibility, GraphCuller, Light, Sample,
-    Section, SectionCoord, SectionGraph, CUTOUT, FACE_CELLS, OPAQUE, SECTION_CELLS, THROUGH_ALL,
-    TRANSLUCENT,
+    Section, SectionCoord, SectionGraph, ALL_FACES, CUTOUT, FACE_CELLS, OPAQUE, SECTION_CELLS,
+    THROUGH_ALL, TRANSLUCENT, WATERLOGGED,
 };
 use megu_kernel::{LightEdit, LightEngine, LightFact, LightKind};
 
@@ -93,7 +95,18 @@ fn has_east_face_at(quads: &[megu_client_mesh::Quad], x: u8, y: u8, z: u8) -> bo
     })
 }
 
-fn run_culling_3d_probes(out: &mut String) {
+fn find_btable_block(block_table: &BlockTable, exact_or_prefix: &str) -> Option<Block> {
+    for sid in 0..block_table.state_count() as u32 {
+        if let Some(sname) = block_table.state_name(sid) {
+            if sname == exact_or_prefix || sname.starts_with(exact_or_prefix) {
+                return Some(block_table.mesh_block(sid));
+            }
+        }
+    }
+    None
+}
+
+fn run_culling_3d_probes(block_table: &BlockTable, out: &mut String) {
     out.push('[');
     let mut first = true;
     let lit = Light::new(0, 15);
@@ -268,6 +281,50 @@ fn run_culling_3d_probes(out: &mut String) {
         &format!("{}_sections_visible", vis_set.len()),
         &format!("L-shaped cave sections visible: found={}/4", vis_set.len()),
     );
+
+    // 5. Real production BlockTable -> mesh_section black-hole regression matrix
+    let real_stone = find_btable_block(block_table, "minecraft:stone").unwrap_or(stone);
+    let real_cases: [(&str, &str, bool); 9] = [
+        ("prod_stone_vs_mangrove_roots_keeps_face", "minecraft:mangrove_roots[", true),
+        ("prod_stone_vs_barrier_keeps_face", "minecraft:barrier[", true),
+        ("prod_stone_vs_shulker_box_keeps_face", "minecraft:shulker_box[", true),
+        ("prod_stone_vs_glass_keeps_face", "minecraft:glass", true),
+        ("prod_stone_vs_oak_leaves_keeps_face", "minecraft:oak_leaves[", true),
+        ("prod_stone_vs_oak_slab_bottom_keeps_face", "minecraft:oak_slab[type=bottom,", true),
+        ("prod_stone_vs_oak_slab_double_culls_face", "minecraft:oak_slab[type=double,", false),
+        ("prod_stone_vs_melon_culls_face", "minecraft:melon", false),
+        ("prod_stone_vs_pumpkin_culls_face", "minecraft:pumpkin", false),
+    ];
+    for (name, state_pat, expect_face) in real_cases {
+        let Some(neighbor) = find_btable_block(block_table, state_pat) else {
+            check_entry(
+                out,
+                &mut first,
+                name,
+                false,
+                "black_hole_face_cull",
+                "state_found",
+                "missing",
+                &format!("Production BlockTable missing state matching {state_pat}"),
+            );
+            continue;
+        };
+        let mut sec = Section::filled(Block::AIR, lit);
+        sec.set(8, 8, 8, real_stone, lit);
+        sec.set(9, 8, 8, neighbor, lit);
+        let quads = mesh_section(&sec.view());
+        let got = has_east_face_at(&quads, 8, 8, 8);
+        check_entry(
+            out,
+            &mut first,
+            name,
+            got == expect_face,
+            "black_hole_face_cull",
+            if expect_face { "face_present" } else { "face_culled" },
+            if got { "face_present" } else { "face_culled" },
+            &format!("Production BlockTable stone +X vs {state_pat}: expected={expect_face}, got={got}"),
+        );
+    }
     out.push(']');
 }
 
@@ -380,6 +437,10 @@ fn main() {
     let states_tsv = Path::new(&args[3]);
     let out_json = Path::new(&args[4]);
 
+    // Install repo-local assets/vanilla_graphics_facts_1211.json first so OnceLock
+    // does not pick up a stale ~/.minecraft/assets copy during load_runtime_assets.
+    let block_table =
+        BlockTable::load_for_game_dir(Path::new("."), Some(Path::new("assets/blocks_1211.json")));
     let (blocks_decoded, _report) = resolve_vanilla_atlas_from_paths("blocks", Some(jar_path), &[]);
     let runtime = load_runtime_assets(Some(jar_path), Some(assets_dir), Some("17"), &[], "en_us");
     let gui_stack = load_gui_stack(Some(jar_path), &[]);
@@ -449,7 +510,7 @@ fn main() {
     let tsv = fs::read_to_string(states_tsv).expect("read states tsv");
     let mut bm_first = true;
     for line in tsv.lines() {
-        let Some((bname, state_str)) = line.split_once('\t') else {
+        let Some((_bname, state_str)) = line.split_once('\t') else {
             continue;
         };
         if !bm_first {
@@ -461,6 +522,7 @@ fn main() {
             .bake_state_quads_at(state_str, [0, 64, 0])
             .unwrap_or_default();
         let mut bad_uv = 0usize;
+        let mut bad_normal = 0usize;
         let mut missing_tex: BTreeSet<String> = BTreeSet::new();
         for q in &quads {
             let uv_ok = q.uv.iter().all(|p| {
@@ -474,13 +536,22 @@ fn main() {
             if !uv_ok {
                 bad_uv += 1;
             }
+            let nlen2 = q.normal[0] * q.normal[0] + q.normal[1] * q.normal[1] + q.normal[2] * q.normal[2];
+            if !nlen2.is_finite() || nlen2 < 0.25 {
+                bad_normal += 1;
+            }
             let t = q.texture.strip_prefix("minecraft:").unwrap_or(&q.texture);
             if !t.is_empty() && !atlas_keys.contains(t) {
                 missing_tex.insert(t.to_owned());
             }
         }
-        j_esc(bname, &mut out);
-        out.push_str(&format!(":{{\"quad_count\":{},\"bad_uv_quads\":{},\"missing_textures\":[", quads.len(), bad_uv));
+        j_esc(state_str, &mut out);
+        out.push_str(&format!(
+            ":{{\"quad_count\":{},\"bad_uv_quads\":{},\"bad_normal_quads\":{},\"missing_textures\":[",
+            quads.len(),
+            bad_uv,
+            bad_normal
+        ));
         for (mi, mt) in missing_tex.iter().enumerate() {
             if mi > 0 {
                 out.push(',');
@@ -489,8 +560,90 @@ fn main() {
         }
         out.push_str("]}");
     }
-    out.push_str("},\"culling_3d\":");
-    run_culling_3d_probes(&mut out);
+
+    // Production BlockTable audit across ALL ~26,684 Vanilla 1.21.1 block states
+    out.push_str("},\"block_table\":{");
+    #[derive(Default)]
+    struct BtAgg {
+        any_opaque: bool,
+        any_opaque_full: bool,
+        any_full_occlusion: bool,
+        default_opaque_full: bool,
+        default_full_occlusion: bool,
+        seen: bool,
+        wl_missing: usize,
+    }
+    let mut agg: BTreeMap<String, BtAgg> = BTreeMap::new();
+    for sid in 0..block_table.state_count() as u32 {
+        let Some(sname) = block_table.state_name(sid) else {
+            continue;
+        };
+        let base = block_state_base_name(sname);
+        let short = base.strip_prefix("minecraft:").unwrap_or(base).to_owned();
+        let blk = block_table.mesh_block(sid);
+        let is_opaque = blk.flags & OPAQUE != 0;
+        let is_full_occ = (blk.occlusion & ALL_FACES) == ALL_FACES;
+        let is_opaque_full = is_opaque && is_full_occ;
+        let entry = agg.entry(short).or_default();
+        if !entry.seen {
+            entry.seen = true;
+            entry.default_opaque_full = is_opaque_full;
+            entry.default_full_occlusion = is_full_occ;
+        }
+        entry.any_opaque |= is_opaque;
+        entry.any_opaque_full |= is_opaque_full;
+        entry.any_full_occlusion |= is_full_occ;
+        if sname.contains("waterlogged=true") && (blk.flags & WATERLOGGED) == 0 {
+            entry.wl_missing += 1;
+        }
+    }
+    for (bi, (bname, a)) in agg.iter().enumerate() {
+        if bi > 0 {
+            out.push(',');
+        }
+        j_esc(bname, &mut out);
+        out.push_str(&format!(
+            ":{{\"any_opaque\":{},\"any_opaque_full\":{},\"any_full_occlusion\":{},\"default_opaque_full\":{},\"default_full_occlusion\":{},\"waterlogged_missing_fluid\":{}}}",
+            a.any_opaque, a.any_opaque_full, a.any_full_occlusion, a.default_opaque_full, a.default_full_occlusion, a.wl_missing
+        ));
+    }
+
+    // 2D Colormap & BER entity texture checks
+    out.push_str("},\"asset_checks\":[");
+    let mut ac_first = true;
+    let grass_cm = runtime.world_assets.colormap(VanillaColormap::Grass);
+    let foliage_cm = runtime.world_assets.colormap(VanillaColormap::Foliage);
+    let plains_rgb = runtime.world_assets.sample_biome_tint(0.8, 0.4);
+    check_entry(
+        &mut out,
+        &mut ac_first,
+        "colormaps_256x256_and_plains_tint",
+        grass_cm.width == 256 && grass_cm.height == 256 && foliage_cm.width == 256 && foliage_cm.height == 256 && plains_rgb[1] > plains_rgb[0],
+        "texture_dim_mismatch",
+        "256x256 & green>red",
+        &format!("grass={}x{} foliage={}x{} plains={plains_rgb:?}", grass_cm.width, grass_cm.height, foliage_cm.width, foliage_cm.height),
+        "Vanilla grass/foliage 256x256 colormaps and Plains biome tint",
+    );
+    let ber_names = [
+        "chest", "ender_chest", "bell", "conduit", "enchanting_table", "shulker", "bed", "sign", "banner",
+    ];
+    let missing_bers: Vec<&str> = ber_names
+        .iter()
+        .copied()
+        .filter(|n| runtime.entity_atlas.ber_uv(n).is_none())
+        .collect();
+    check_entry(
+        &mut out,
+        &mut ac_first,
+        "ber_entity_textures_in_atlas",
+        missing_bers.is_empty(),
+        "texture_missing",
+        "0_missing_bers",
+        &format!("{missing_bers:?}"),
+        "Vanilla BlockEntityRenderer textures resolved in VanillaEntityTextureAtlas",
+    );
+    out.push_str("],\"culling_3d\":");
+    run_culling_3d_probes(&block_table, &mut out);
     out.push_str(",\"lighting_3d\":");
     run_lighting_3d_probes(&mut out);
     out.push('}');
