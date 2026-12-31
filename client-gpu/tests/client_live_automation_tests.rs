@@ -14,8 +14,8 @@
 //!    `ScreenEffectsState`, and `vanilla_fx_facts()`.
 //! 3. `live_client_movement_zero_rubberband_against_real_server` — spawns a
 //!    live `megu` server (from `MEGU_SERVER_BIN` / `CARGO_TARGET_DIR/dev-fast`
-//!    / `target/dev-fast`), connects via `ProtocolClient`, runs 20 ticks walk
-//!    + 15 ticks jump + 15 ticks sprint via `megu_kernel::player_physics`,
+//!    / `target/dev-fast`), connects via `ProtocolClient`, runs 20 ticks walk,
+//!    15 ticks jump, and 15 ticks sprint via `megu_kernel::player_physics`,
 //!    and asserts horizontal displacement >= 2.0 blocks with zero rubberband
 //!    `Teleport` corrections and no disconnect/wire errors.
 //! 4. `live_client_crafting_pixel_click_roundtrip_against_real_server` —
@@ -291,7 +291,7 @@ fn client_fx_live_event_seam_entity_and_level_events() {
     let level_cases = [
         (1500, [0, 64, 0], 1),
         (1505, [1, 64, 0], 5),
-        (2002, [2, 65, 0], 0x385D_C6),
+        (2002, [2, 65, 0], 0x38_5D_C6),
         (3007, [3, 64, 0], 0),
         (3008, [4, 64, 0], 1),
     ];

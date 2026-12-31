@@ -446,7 +446,7 @@ impl LiveSession {
                 .and_then(|meta| meta.flags)
                 .is_some_and(|flags| flags & 0x02 != 0);
             let limit = if discrete { 32.0_f64 } else { 64.0_f64 };
-            if !(distance_sq < limit * limit) {
+            if distance_sq >= limit * limit || distance_sq.is_nan() {
                 continue;
             }
             let invisible = meta

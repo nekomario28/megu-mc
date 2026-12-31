@@ -362,6 +362,7 @@ fn default_fog_kind(
 /// The `VanillaFogKind` `FogRenderer.setupFog` resolves for this
 /// dimension/override pair — shared by terrain and `FOG_SKY` so the two
 /// modes can never disagree about the medium.
+#[allow(clippy::too_many_arguments)]
 fn vanilla_fog_kind(
     dimension: VanillaDimension,
     fog_override: VanillaFogOverride,

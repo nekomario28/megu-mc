@@ -14,6 +14,7 @@ mod handler;
 mod hud;
 mod input;
 mod lifecycle;
+mod lod_requests;
 mod modsync;
 mod multiplayer;
 mod persistence;
@@ -837,13 +838,19 @@ pub struct GpuApp {
     /// re-meshes the columns whose summary revision or tier moved, so a chunk
     /// crossing never decodes and re-emits the whole ring in one frame.
     lod_column_meshes: BTreeMap<(i32, i32), CachedLodColumn>,
-    /// Columns already requested from the server via `megu:lod_v1` `REQ1`.
-    lod_requested_columns: std::collections::HashSet<(i32, i32)>,
+    /// Columns awaiting a `megu:lod_v1` `LOD1` answer, with retry TTL and
+    /// outgoing `REQ1` token bucket ([`lod_requests::LodRequestTracker`]).
+    lod_requested_columns: lod_requests::LodRequestTracker,
     /// Reusable unified world-item batches (drops, item frames, 3rd-person held items).
     world_item_buffers: staging::world_items::WorldItemStageBuffers,
     /// `true` while columns still await a (re)mesh after the per-frame budget
     /// ran out — the next frame continues the batch.
     lod_mesh_pending: bool,
+    /// `true` when `lod_column_meshes` changed since the last GPU upload.
+    lod_stage_dirty: bool,
+    /// Timestamp of the last `stage_lod_mesh` upload so incoming LoD column
+    /// waves coalesce instead of re-uploading the full ring every frame.
+    lod_last_stage: Option<Instant>,
     /// Per-frame live-particle staging scratch (tactile + ambience + VFX1
     /// billboards) — cleared and refilled only while particles exist.
     particle_scratch: Vec<VanillaParticleQuad>,
@@ -902,6 +909,9 @@ pub struct GpuApp {
     /// completed frame — the sample the mid-frame controller feeds use,
     /// since this frame's own work is only known after submit.
     last_frame_work: Duration,
+    /// Per-phase microsecond timings for the current frame
+    /// `[advance, sync_scene, stage_assets, ui, draw]` (telemetry only).
+    frame_phase_us: [u32; 5],
     fatal: Option<String>,
     /// Multi-dimension seamless-gate registry + bounded destination
     /// chunk cache (`megu:portal_seamless_v1` tags 0x05-0x07), fed by

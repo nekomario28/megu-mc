@@ -799,6 +799,7 @@ impl GpuRenderer {
             hiz_resplat_skips: 0,
             hiz_revision: 0,
             cull_world_revision: 0,
+            cull_graph_revision: 0,
             cull_graphs_stamp: 0,
             cull_result: CullVerdicts::default(),
             cull_soa: CullSectionSoa::default(),

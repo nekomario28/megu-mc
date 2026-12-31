@@ -68,9 +68,10 @@ pub(in crate::live_session) const PREFETCH_BOOST_BLOCKS_PER_RANK: f32 = 4.0;
 /// Per-coord `external_sections` changes pending renderer delivery —
 /// the delta queue that lets `window.rs` mirror the map without
 /// cloning it every frame. Apply order is `cleared` first (a wholesale
-/// reset, e.g. dimension change), then `removals`, then `upserts`
-/// re-read from the live map so the mirror always lands the freshest
-/// payload regardless of how many times a coord churned between drains.
+/// reset, e.g. dimension change), then `removals`, then `shaped_released`,
+/// then `upserts` re-read from the live map so the mirror always lands the
+/// freshest payload regardless of how many times a coord churned between
+/// drains.
 #[derive(Default)]
 pub struct ExternalSectionsDelta {
     /// The map was cleared since the last drain — wipe the mirror first.
@@ -79,23 +80,71 @@ pub struct ExternalSectionsDelta {
     pub upserts: BTreeSet<SectionCoord>,
     /// Coords removed since the last drain.
     pub removals: BTreeSet<SectionCoord>,
+    /// Coords whose worker-shaped CPU sidecars were released after their GPU
+    /// upload — the renderer drops only its `external_baked_sections` /
+    /// `external_unpacked_sections` entries, keeping the resident
+    /// `external_sections` entry whose `cpu_released` flag marks the VRAM copy
+    /// authoritative.
+    pub shaped_released: BTreeSet<SectionCoord>,
 }
 
 impl ExternalSectionsDelta {
     /// `true` when the drain carries no change — the renderer skips it.
     pub fn is_empty(&self) -> bool {
-        !self.cleared && self.upserts.is_empty() && self.removals.is_empty()
+        !self.cleared
+            && self.upserts.is_empty()
+            && self.removals.is_empty()
+            && self.shaped_released.is_empty()
     }
 }
 
-/// Bound on decoded `megu:lod_v1` columns retained for the LOD ingest seam.
-pub const MAX_LOD_SERVER_COLUMNS: usize = 512;
+/// Bound on decoded `megu:lod_v1` columns retained for the LOD ingest seam:
+/// the full square inside the server's shared Chebyshev request radius, so a
+/// fully streamed horizon never gets silently truncated at a small cap.
+pub const MAX_LOD_SERVER_COLUMNS: usize =
+    (2 * megu_proto::lod_v1::LOD_V1_MAX_RANGE_CHUNKS as usize + 1).pow(2);
 
 /// Block-edit-touched LOD columns one [`LiveSession::sync_lod_columns`] pass
 /// re-summarizes; the rest stay queued in the session's dirty set so a burst
 /// of edits (or a whole-column rewrite) spreads across frames instead of
 /// stalling one.
 pub const MAX_LOD_DIRTY_COLUMNS_PER_SYNC: usize = 256;
+
+/// Chebyshev chunk distance from `anchor` to `coord`.
+pub(crate) fn lod_chebyshev(coord: (i32, i32), anchor: (i32, i32)) -> i64 {
+    (i64::from(coord.0) - i64::from(anchor.0))
+        .abs()
+        .max((i64::from(coord.1) - i64::from(anchor.1)).abs())
+}
+
+/// Insert one decoded `LOD1` frame, evicting the resident column farthest
+/// from `anchor` when the ingest cap is full instead of dropping a closer
+/// incoming column. Returns `false` only when the incoming column is no
+/// closer than every retained column (outside the retained horizon).
+pub(crate) fn insert_lod_server_column(
+    columns: &mut HashMap<(i32, i32), megu_client::lod::LodFrame>,
+    anchor: (i32, i32),
+    cap: usize,
+    key: (i32, i32),
+    frame: megu_client::lod::LodFrame,
+) -> bool {
+    if columns.len() >= cap && !columns.contains_key(&key) {
+        let incoming_dist = lod_chebyshev(key, anchor);
+        let Some(farthest) = columns
+            .keys()
+            .copied()
+            .max_by_key(|&coord| (lod_chebyshev(coord, anchor), coord))
+        else {
+            return false;
+        };
+        if lod_chebyshev(farthest, anchor) <= incoming_dist {
+            return false;
+        }
+        columns.remove(&farthest);
+    }
+    columns.insert(key, frame);
+    true
+}
 
 /// Fixed stack encoder for replay event bodies. Large collections are reduced
 /// to bounded counts or prefixes before their data enters the 4 MiB ring.
@@ -762,6 +811,8 @@ impl LiveSession {
             if self.baked_sections.remove(&coord).is_some()
                 | self.unpacked_sections.remove(&coord).is_some()
             {
+                self.shaped_terrain_revision = self.shaped_terrain_revision.wrapping_add(1);
+                self.mark_shaped_cpu_released(coord);
                 released_shaped = true;
             }
         }
@@ -803,6 +854,11 @@ impl LiveSession {
             .collect();
         for coord in released_external {
             self.external_sections.remove(&coord);
+            if self.baked_sections.remove(&coord).is_some()
+                | self.unpacked_sections.remove(&coord).is_some()
+            {
+                self.shaped_terrain_revision = self.shaped_terrain_revision.wrapping_add(1);
+            }
             self.mark_external_removed(coord);
             if self.world.mesh_cache.mark_dirty(coord) {
                 self.mark_offthread_coord(coord);
@@ -868,6 +924,7 @@ impl LiveSession {
     pub(in crate::live_session) fn mark_external_upsert(&mut self, coord: SectionCoord) {
         self.external_sections_rev = self.external_sections_rev.wrapping_add(1);
         self.external_section_delta.removals.remove(&coord);
+        self.external_section_delta.shaped_released.remove(&coord);
         self.external_section_delta.upserts.insert(coord);
         // A lane-built section is full-detail geometry the world cache never
         // sees, so an LOD summary over its column must be retired.
@@ -879,8 +936,19 @@ impl LiveSession {
     pub(in crate::live_session) fn mark_external_removed(&mut self, coord: SectionCoord) {
         self.external_sections_rev = self.external_sections_rev.wrapping_add(1);
         self.external_section_delta.upserts.remove(&coord);
+        self.external_section_delta.shaped_released.remove(&coord);
         self.external_section_delta.removals.insert(coord);
         self.bump_lod_full_detail_epoch();
+    }
+
+    /// Record that a section's worker-shaped CPU sidecars were released after
+    /// their GPU upload. Bumps the revision the renderer sync gates on and
+    /// queues a shaped-only delta: the renderer drops its `Arc` clones of the
+    /// baked/unpacked sidecars while keeping the resident `external_sections`
+    /// entry (whose `cpu_released` flag says the VRAM geometry is authoritative).
+    pub(in crate::live_session) fn mark_shaped_cpu_released(&mut self, coord: SectionCoord) {
+        self.external_sections_rev = self.external_sections_rev.wrapping_add(1);
+        self.external_section_delta.shaped_released.insert(coord);
     }
 
     /// Record a wholesale `external_sections` clear — supersedes every
@@ -889,6 +957,7 @@ impl LiveSession {
         self.external_sections_rev = self.external_sections_rev.wrapping_add(1);
         self.external_section_delta.upserts.clear();
         self.external_section_delta.removals.clear();
+        self.external_section_delta.shaped_released.clear();
         self.external_section_delta.cleared = true;
         self.bump_lod_full_detail_epoch();
     }
@@ -1580,6 +1649,20 @@ impl LiveSession {
     /// [`megu_client::lod::LodManager::insert_frame`].
     pub fn lod_server_columns(&self) -> &HashMap<(i32, i32), megu_client::lod::LodFrame> {
         &self.lod_server_columns
+    }
+
+    /// Chunk anchor for LoD ingest eviction: the local player's pose when
+    /// known, else the server's `set_center_chunk` view anchor.
+    pub(in crate::live_session) fn lod_anchor_chunk(&self) -> (i32, i32) {
+        self.pose
+            .map(|pose| {
+                (
+                    (pose.feet[0].floor() as i32).div_euclid(16),
+                    (pose.feet[2].floor() as i32).div_euclid(16),
+                )
+            })
+            .or(self.view_center_chunk)
+            .unwrap_or((0, 0))
     }
 
     /// Send a 13-byte `REQ1` distant-horizon summary request on `megu:lod_v1`

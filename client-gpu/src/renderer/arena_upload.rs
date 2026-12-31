@@ -569,6 +569,10 @@ pub struct UploadStagingRing {
     /// Map failures and same-batch slot wraps served by the direct
     /// `write_buffer` fallback, cumulative.
     pub staging_ring_fallbacks: u64,
+    /// Number of `device.poll(PollType::Wait)` calls executed by `stage_copy`.
+    pub staging_ring_poll_waits: u64,
+    /// Cumulative microseconds spent inside `stage_copy` map/poll waits.
+    pub staging_ring_poll_wait_us: u64,
 }
 
 impl UploadStagingRing {
@@ -583,6 +587,8 @@ impl UploadStagingRing {
             staging_ring_uploads: 0,
             staging_ring_dma_defers: 0,
             staging_ring_fallbacks: 0,
+            staging_ring_poll_waits: 0,
+            staging_ring_poll_wait_us: 0,
         };
         ring.rebuild_slots(
             device,
@@ -681,6 +687,7 @@ impl UploadStagingRing {
         // thread, once per staged section write. Bound the wait and let the
         // designed `write_buffer` fallback serve instead of stalling on
         // `wait_indefinitely`.
+        let poll_start = std::time::Instant::now();
         let mapped = device
             .poll(wgpu::PollType::Wait {
                 submission_index: None,
@@ -689,6 +696,8 @@ impl UploadStagingRing {
             .ok()
             .and_then(|_| rx.recv_timeout(STAGE_COPY_MAP_WAIT).ok())
             .and_then(|result| result.ok());
+        self.staging_ring_poll_waits += 1;
+        self.staging_ring_poll_wait_us += poll_start.elapsed().as_micros() as u64;
         if mapped.is_none() {
             // A staging slot that will not map inside its budget must never
             // stall uploads: fall back to the queue's own staging path and

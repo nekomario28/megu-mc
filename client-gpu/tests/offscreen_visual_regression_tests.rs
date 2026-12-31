@@ -744,7 +744,7 @@ fn offscreen_ui_inventory_recipe_book() {
     let (rgba, meta, verts) =
         upload_and_capture_ui(&mut renderer, UI_FRAME_W, UI_FRAME_H, &list, &icons, &sprites);
     let icon_quads = verts
-        .chunks_exact(4)
+        .as_chunks::<4>().0.iter()
         .filter(|q| q.iter().all(|v| v.uv[0] < -1.0 && v.uv[0] >= -3.0))
         .count();
     assert!(icon_quads >= 7, "expected >=7 GPU item-icon quads, got {icon_quads}");
@@ -772,21 +772,23 @@ fn offscreen_ui_resource_packs_inworld_legibility() {
     let sprites = synthetic_gui_atlas();
     let icons = synthetic_item_icon_atlas();
 
-    let mut state = ResourcePacksState::default();
-    state.in_world = true;
-    state.available = vec![
-        ResourcePackEntry::new(
-            "high_contrast",
-            "High Contrast",
-            "Enhances the contrast of UI elements",
-        ),
-        ResourcePackEntry::new(
-            "programmer_art",
-            "Programmer Art",
-            "The classic look of Minecraft",
-        ),
-    ];
-    state.selected = vec![ResourcePackEntry::vanilla_builtin()];
+    let state = ResourcePacksState {
+        in_world: true,
+        available: vec![
+            ResourcePackEntry::new(
+                "high_contrast",
+                "High Contrast",
+                "Enhances the contrast of UI elements",
+            ),
+            ResourcePackEntry::new(
+                "programmer_art",
+                "Programmer Art",
+                "The classic look of Minecraft",
+            ),
+        ],
+        selected: vec![ResourcePackEntry::vanilla_builtin()],
+        ..ResourcePacksState::default()
+    };
 
     let mut list = UiDrawList::new();
     state.render_with_atlas(
@@ -944,7 +946,7 @@ fn offscreen_ui_gameplay_screens_polished() {
     let (rgba, meta, verts) =
         upload_and_capture_ui(&mut renderer, UI_FRAME_W, UI_FRAME_H, &book_list, &icons, &sprites);
     let sprite_quads = verts
-        .chunks_exact(4)
+        .as_chunks::<4>().0.iter()
         .filter(|q| q.iter().all(|v| v.uv[0] < -3.0))
         .count();
     assert!(
@@ -1131,13 +1133,13 @@ fn offscreen_lod_horizon_voxy_quality() {
             let edge_strip = |ncx: i32, ncz: i32, take_x: Option<usize>, take_z: Option<usize>| {
                 grids.get(&(ncx, ncz)).map(|g| {
                     let mut s = [-1i16; LOD_FINE];
-                    for i in 0..LOD_FINE {
+                    for (i, slot) in s.iter_mut().enumerate() {
                         let (gx, gz) = match (take_x, take_z) {
                             (Some(x), None) => (x, i),
                             (None, Some(z)) => (i, z),
                             _ => unreachable!(),
                         };
-                        s[i] = g[gz * LOD_FINE + gx].surface.top_y;
+                        *slot = g[gz * LOD_FINE + gx].surface.top_y;
                     }
                     s
                 })
@@ -1180,7 +1182,7 @@ fn offscreen_lod_horizon_voxy_quality() {
     let mut green_px = 0usize;
     let mut earth_px = 0usize;
     let mut unique_luma = std::collections::BTreeSet::new();
-    for px in lod_px.chunks_exact(4) {
+    for px in lod_px.as_chunks::<4>().0 {
         let (r, g, b) = (px[0], px[1], px[2]);
         if b > r.saturating_add(25) && b > g.saturating_add(5) && g < 185 {
             water_px += 1;
@@ -1382,7 +1384,7 @@ fn offscreen_world_items_and_multiface_hand() {
     let mut green_px = 0usize;
     let mut gold_brown_px = 0usize;
     let mut cyan_sword_px = 0usize;
-    for p in px.chunks_exact(4) {
+    for p in px.as_chunks::<4>().0 {
         let (r, g, b) = (p[0], p[1], p[2]);
         if g > r.saturating_add(40) && g > b.saturating_add(40) {
             green_px += 1;
@@ -1643,7 +1645,7 @@ fn offscreen_first_person_multiface_hand_and_shield() {
 
     let mut top_green_px = 0usize;
     let mut side_px = 0usize;
-    for p in vm_px.chunks_exact(4) {
+    for p in vm_px.as_chunks::<4>().0 {
         if p[3] < 128 {
             continue;
         }
@@ -1674,7 +1676,7 @@ fn offscreen_first_person_multiface_hand_and_shield() {
         ..held.clone()
     };
     let shield_px = render_viewmodel_offscreen(&ctx, &mut pass, &shield_vm, FRAME_W, FRAME_H);
-    let shield_block_px = shield_px.chunks_exact(4).filter(|p| p[3] >= 128).count();
+    let shield_block_px = shield_px.as_chunks::<4>().0.iter().filter(|p| p[3] >= 128).count();
     let trident_vm = FirstPersonViewmodel {
         using_kind: FirstPersonUseKind::TridentThrow,
         use_ticks: 5.0,
@@ -1682,7 +1684,7 @@ fn offscreen_first_person_multiface_hand_and_shield() {
         ..held.clone()
     };
     let trident_px = render_viewmodel_offscreen(&ctx, &mut pass, &trident_vm, FRAME_W, FRAME_H);
-    let trident_throw_px = trident_px.chunks_exact(4).filter(|p| p[3] >= 128).count();
+    let trident_throw_px = trident_px.as_chunks::<4>().0.iter().filter(|p| p[3] >= 128).count();
     assert!(
         shield_block_px >= 100 && trident_throw_px >= 100,
         "ShieldBlock ({shield_block_px}) and TridentThrow ({trident_throw_px}) viewmodel frames must stay visible"
@@ -1780,7 +1782,7 @@ fn offscreen_underwater_and_night_fog_atmosphere() {
     let total = (FRAME_W * FRAME_H) as f64;
     let mut red_sum = 0u64;
     let mut blue_sum = 0u64;
-    for p in water_px.chunks_exact(4) {
+    for p in water_px.as_chunks::<4>().0 {
         red_sum += u64::from(p[0]);
         blue_sum += u64::from(p[2]);
     }
@@ -1818,7 +1820,7 @@ fn offscreen_underwater_and_night_fog_atmosphere() {
 
     let mean_luma = |rgba: &[u8]| -> f64 {
         let sum: u64 = rgba
-            .chunks_exact(4)
+            .as_chunks::<4>().0.iter()
             .map(|p| u64::from(luma([p[0], p[1], p[2], p[3]])))
             .sum();
         sum as f64 / total
@@ -2003,7 +2005,7 @@ fn offscreen_double_chest_bed_and_banner_bers() {
     let mut wood_px = 0usize;
     let mut red_bed_px = 0usize;
     let mut blue_banner_px = 0usize;
-    for p in px.chunks_exact(4) {
+    for p in px.as_chunks::<4>().0 {
         let (r, g, b) = (p[0], p[1], p[2]);
         if r > 140 && r > g.saturating_add(60) && r > b.saturating_add(60) {
             red_bed_px += 1;

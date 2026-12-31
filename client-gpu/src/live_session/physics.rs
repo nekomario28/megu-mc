@@ -853,11 +853,11 @@ impl LiveSession {
             facts.cloak_seeded = true;
             return;
         }
-        for axis in 0..3 {
-            let delta = feet[axis] - facts.cloak_pos[axis];
+        for (axis, &foot) in feet.iter().enumerate() {
+            let delta = foot - facts.cloak_pos[axis];
             if delta.abs() > 10.0 {
-                facts.cloak_pos[axis] = feet[axis];
-                facts.prev_cloak_pos[axis] = feet[axis];
+                facts.cloak_pos[axis] = foot;
+                facts.prev_cloak_pos[axis] = foot;
             } else {
                 facts.prev_cloak_pos[axis] = facts.cloak_pos[axis];
                 facts.cloak_pos[axis] += delta * 0.25;

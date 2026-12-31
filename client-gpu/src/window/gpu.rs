@@ -64,6 +64,14 @@ pub(in crate::window) fn frame_dump_path() -> Option<&'static str> {
         .as_deref()
 }
 
+/// `MEGU_PERF_CSV` latched once — opt-in per-frame telemetry CSV path.
+/// `None` in steady state (zero overhead when unset).
+pub(in crate::window) fn perf_csv_path() -> Option<&'static str> {
+    static PATH: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    PATH.get_or_init(|| std::env::var("MEGU_PERF_CSV").ok())
+        .as_deref()
+}
+
 /// `view_distance` at or above which `MeguNatural`'s `Custom` video preset is
 /// treated as a far-view configuration and takes the top shadow tier, because
 /// far shadows are the case the extra cascades exist for.
@@ -654,7 +662,11 @@ impl GpuApp {
                     .texture
                     .create_view(&wgpu::TextureViewDescriptor::default());
 
+                let draw_start = perf_csv_path().is_some().then(Instant::now);
                 self.draw_surface_frame(viewport, &view, camera, &sky, rain_wetness);
+                if let Some(draw_start) = draw_start {
+                    self.frame_phase_us[4] = draw_start.elapsed().as_micros() as u32;
+                }
                 self.present_surface_frame(viewport, frame);
             }
             wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {}
@@ -888,6 +900,103 @@ impl GpuApp {
                 );
                 *g = (std::time::Instant::now(), 0);
             }
+        }
+        if let Some(csv_path) = perf_csv_path() {
+            let stats = active.renderer.f3_section_stats();
+            self.record_perf_csv_frame(csv_path, stats);
+        }
+    }
+
+    fn record_perf_csv_frame(&self, csv_path: &str, stats: crate::renderer::F3SectionStats) {
+        use std::io::Write as _;
+        struct CsvSink {
+            writer: std::io::BufWriter<std::fs::File>,
+            start: std::time::Instant,
+            frame: u64,
+        }
+        static CSV: std::sync::OnceLock<std::sync::Mutex<Option<CsvSink>>> =
+            std::sync::OnceLock::new();
+        let slot = CSV.get_or_init(|| {
+            let opened = std::fs::File::create(csv_path).ok().and_then(|file| {
+                let mut writer = std::io::BufWriter::with_capacity(64 * 1024, file);
+                writeln!(
+                    writer,
+                    "frame,elapsed_ms,work_ms,acquire_ms,adv_us,sync_us,stage_us,ui_us,draw_us,rss_mib,loaded_chunks,rendered_sec,total_sec,culled_sec,hiz_culled,subpixel_culled,pending_uploads,deferred_uploads,staging_up,staging_fb,staging_defer,staging_poll_waits,staging_poll_us,light_cols,light_kib,lod_req,lod_srv,lod_stored,lod_fine,lod_coarse,lod_skip_full"
+                )
+                .ok()?;
+                let _ = writer.flush();
+                Some(CsvSink {
+                    writer,
+                    start: std::time::Instant::now(),
+                    frame: 0,
+                })
+            });
+            std::sync::Mutex::new(opened)
+        });
+        let Ok(mut guard) = slot.lock() else {
+            return;
+        };
+        let Some(sink) = guard.as_mut() else {
+            return;
+        };
+        sink.frame += 1;
+        let rss_mib = host_metrics_snapshot()
+            .and_then(|h| h.process_rss_mib)
+            .unwrap_or(0);
+        let (loaded_chunks, light_cols, light_kib, lod_srv) = self
+            .live
+            .as_ref()
+            .map(|live| {
+                (
+                    live.world.loaded_chunks(),
+                    live.world.light_engine_loaded_chunk_count(),
+                    live.world.light_engine_heap_bytes() / 1024,
+                    live.lod_server_columns().len(),
+                )
+            })
+            .unwrap_or((0, 0, 0, 0));
+        let lod_s = self
+            .lod_manager
+            .as_ref()
+            .map(|lod| lod.stats())
+            .unwrap_or_default();
+        let _ = writeln!(
+            sink.writer,
+            "{},{:.3},{:.3},{:.3},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+            sink.frame,
+            sink.start.elapsed().as_secs_f64() * 1_000.0,
+            self.last_frame_work.as_secs_f64() * 1_000.0,
+            self.swapchain_acquire_wait.as_secs_f64() * 1_000.0,
+            self.frame_phase_us[0],
+            self.frame_phase_us[1],
+            self.frame_phase_us[2],
+            self.frame_phase_us[3],
+            self.frame_phase_us[4],
+            rss_mib,
+            loaded_chunks,
+            stats.rendered,
+            stats.total,
+            stats.culled,
+            stats.hiz_culled,
+            stats.subpixel_culled,
+            stats.pending_uploads,
+            stats.deferred_uploads,
+            stats.staging_ring_uploads,
+            stats.staging_ring_fallbacks,
+            stats.staging_ring_dma_defers,
+            stats.staging_ring_poll_waits,
+            stats.staging_ring_poll_wait_us,
+            light_cols,
+            light_kib,
+            self.lod_requested_columns.len(),
+            lod_srv,
+            lod_s.stored_columns,
+            lod_s.fine_drawn,
+            lod_s.coarse_drawn,
+            lod_s.skipped_full_detail,
+        );
+        if sink.frame.is_multiple_of(60) {
+            let _ = sink.writer.flush();
         }
     }
 
@@ -1138,7 +1247,8 @@ impl GpuApp {
         // Quality throttling is never silent: one line per stage transition
         // (never per frame), so a sustained `TrimLod`/`MinBudget` hold is
         // visible in the log instead of only being felt as stutter.
-        if self.governor_stage != Some(stage) {
+        let stage_changed = self.governor_stage != Some(stage);
+        if stage_changed {
             eprintln!(
                 "megu: frame budget governor stage {} (0 full, 1 trim rebuilds, 2 trim lod, 3 min budget, frame work {} ms)",
                 stage.stage(),
@@ -1148,8 +1258,10 @@ impl GpuApp {
         }
         if stage == ThrottleStage::Full {
             if let Some(active) = &mut self.active {
-                if let Some(budget) = self.baseline_upload_budget.clone() {
-                    active.renderer.set_upload_budget(budget);
+                if stage_changed {
+                    if let Some(budget) = self.baseline_upload_budget.clone() {
+                        active.renderer.set_upload_budget(budget);
+                    }
                 }
                 active.renderer.set_shadow_quality(self.user_shadow_quality);
                 active.renderer.set_render_scale(self.user_render_scale);
@@ -1176,7 +1288,9 @@ impl GpuApp {
                 10,
             )
         };
-        active.renderer.set_upload_budget(throttled_budget);
+        if stage_changed {
+            active.renderer.set_upload_budget(throttled_budget);
+        }
         if let Some(live) = &mut self.live {
             live.governor_rebuild_cap = rebuild_cap;
         }

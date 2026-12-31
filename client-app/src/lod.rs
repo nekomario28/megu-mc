@@ -101,17 +101,9 @@ pub struct LodFrame {
 }
 
 /// Why a `lod_v1` frame failed to decode or encode.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LodError {
-    BadResolution,
-    BadCellCount,
-    Truncated,
-    BadMagic,
-    BadVersion,
-    TrailingBytes,
-}
+pub use megu_proto::lod_v1::LodV1Error as LodError;
 
-use megu_proto::lod_v1::{LOD_V1_CELL_BYTES, LOD_V1_HEADER, LOD_V1_MAGIC, LOD_V1_VERSION};
+use megu_proto::lod_v1::{LOD_V1_CELL_BYTES, LodCellV1};
 const LOD_RICH_CELL_BYTES: usize = 33;
 
 /// Cached neighbor border surface height strips for O(1) cross-chunk LOD
@@ -556,10 +548,12 @@ impl LodManager {
 
     /// Far-horizon ring a column beyond `coarse_lod_radius` falls into,
     /// measured from the last camera position. The summarized-column
-    /// store stops at the coarse radius; every `LodTier::Culled` column
-    /// past it is drawn by the direct-sampled [`crate::far_direct_lod`]
-    /// rings, classified by the same Chebyshev chunk distance. Columns
-    /// still inside the summarized radii return `None`.
+    /// store stops at the coarse radius; columns past it classify into
+    /// the direct-sampled [`crate::far_direct_lod`] rings by the same
+    /// Chebyshev chunk distance. Note the rings are not driven by the
+    /// production renderer yet (2026-12-30 audit): classification exists,
+    /// but nothing past the coarse radius is drawn. Columns still inside
+    /// the summarized radii return `None`.
     pub fn far_ring_for(
         &self,
         cx: i32,
@@ -1027,68 +1021,32 @@ pub fn encode_lod_v1(
     if !matches!(resolution, LOD_COARSE | LOD_FINE) {
         return Err(LodError::BadResolution);
     }
-    if cells.len() != resolution * resolution {
-        return Err(LodError::BadCellCount);
-    }
-    let mut frame = Vec::with_capacity(LOD_V1_HEADER + cells.len() * LOD_V1_CELL_BYTES);
-    frame.extend_from_slice(LOD_V1_MAGIC);
-    frame.push(LOD_V1_VERSION);
-    frame.push(resolution as u8);
-    frame.extend_from_slice(&(cells.len() as u16).to_le_bytes());
-    frame.extend_from_slice(&cx.to_le_bytes());
-    frame.extend_from_slice(&cz.to_le_bytes());
-    for cell in cells {
-        frame.extend_from_slice(&cell.state_id.to_le_bytes());
-        frame.extend_from_slice(&cell.tint.to_le_bytes());
-        frame.extend_from_slice(&cell.top_y.to_le_bytes());
-        frame.push(cell.light);
-    }
-    Ok(frame)
+    let wire_cells: Vec<LodCellV1> = cells
+        .iter()
+        .map(|cell| LodCellV1 {
+            state_id: cell.state_id,
+            tint: cell.tint,
+            top_y: cell.top_y,
+            light: cell.light,
+        })
+        .collect();
+    megu_proto::lod_v1::encode_lod_v1(cx, cz, resolution as u8, &wire_cells)
 }
 
-/// Decode an `megu:lod_v1` frame. Rejects truncated, oversized,
-/// wrong-magic, wrong-version, bad-resolution and count-mismatched input.
+/// Decode an `megu:lod_v1` frame via the shared `megu_proto::lod_v1` codec.
+/// Rejects truncated, oversized, wrong-magic, wrong-version, bad-resolution
+/// and count-mismatched input.
 pub fn decode_lod_v1(frame: &[u8]) -> Result<LodFrame, LodError> {
-    if frame.len() < LOD_V1_HEADER {
-        return Err(LodError::Truncated);
-    }
-    if !frame.starts_with(LOD_V1_MAGIC) {
-        return Err(LodError::BadMagic);
-    }
-    if frame[4] != LOD_V1_VERSION {
-        return Err(LodError::BadVersion);
-    }
-    let resolution = match frame[5] {
-        x if x as usize == LOD_COARSE => LOD_COARSE,
-        x if x as usize == LOD_FINE => LOD_FINE,
-        _ => return Err(LodError::BadResolution),
-    };
-    let count = u16::from_le_bytes([frame[6], frame[7]]) as usize;
-    if count != resolution * resolution {
-        return Err(LodError::BadCellCount);
-    }
-    let expected = LOD_V1_HEADER + count * LOD_V1_CELL_BYTES;
-    if frame.len() < expected {
-        return Err(LodError::Truncated);
-    }
-    if frame.len() > expected {
-        return Err(LodError::TrailingBytes);
-    }
-    let cx = i32::from_le_bytes([frame[8], frame[9], frame[10], frame[11]]);
-    let cz = i32::from_le_bytes([frame[12], frame[13], frame[14], frame[15]]);
-    let mut cells = Vec::with_capacity(count);
-    for chunk in frame[LOD_V1_HEADER..].as_chunks::<LOD_V1_CELL_BYTES>().0 {
-        let mut cell = LodCell::EMPTY;
-        cell.state_id = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-        cell.tint = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
-        cell.top_y = i16::from_le_bytes([chunk[8], chunk[9]]);
-        cell.light = chunk[10];
-        cells.push(cell);
-    }
+    let decoded = megu_proto::lod_v1::decode_lod_v1(frame)?;
+    let cells = decoded
+        .cells
+        .into_iter()
+        .map(|c| LodCell::new(c.state_id, c.tint, c.top_y, c.light))
+        .collect();
     Ok(LodFrame {
-        cx,
-        cz,
-        resolution,
+        cx: decoded.cx,
+        cz: decoded.cz,
+        resolution: usize::from(decoded.resolution),
         cells,
     })
 }

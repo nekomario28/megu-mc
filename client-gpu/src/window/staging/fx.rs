@@ -1441,8 +1441,8 @@ mod tests {
         let expected = crate::renderer::vanilla_light_brightness(block_light, sky_light, daylight);
 
         tint_terrain_particle_quads_with_world_light(&live, &world, &mut quads, 0);
-        for channel in 0..3 {
-            let want = (untinted[channel] * expected).clamp(0.0, 4.0);
+        for (channel, &base) in untinted.iter().enumerate().take(3) {
+            let want = (base * expected).clamp(0.0, 4.0);
             assert!(
                 (quads[0].color[channel] - want).abs() < 1e-6,
                 "channel {channel}: {} != {want}",

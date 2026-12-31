@@ -605,7 +605,9 @@ impl GpuApp {
         let dt = frame_begin.duration_since(self.last_frame).as_secs_f32();
         self.last_frame = frame_begin;
 
+        let trace_phases = super::gpu::perf_csv_path().is_some();
         let (rain_level, rain_wetness) = self.advance_frame(dt);
+        let t_adv = trace_phases.then(Instant::now);
         let Some(viewport) = self.render_viewport() else {
             return;
         };
@@ -620,6 +622,7 @@ impl GpuApp {
 
         self.update_scene_settings(elapsed_secs);
         self.sync_live_scene(rain_level, elapsed_secs);
+        let t_sync = trace_phases.then(Instant::now);
         // The session's adaptive budgets consume the last completed frame's
         // WORK time — this frame's own work is only known after submit.
         let live_hud_metadata = self.sync_live_hud(dt, self.last_frame_work.as_secs_f32());
@@ -630,6 +633,7 @@ impl GpuApp {
         // not last frame's.
         let (render_camera, render_eye_f64) = self.prepare_frame_camera();
         self.stage_live_scene_assets(frame_begin, dt, &render_camera, viewport);
+        let t_stage = trace_phases.then(Instant::now);
 
         self.sync_frame_hud();
         self.sync_entity_nametags(viewport, &render_camera);
@@ -648,6 +652,16 @@ impl GpuApp {
         // frame's viewport and pointer: the doll therefore frames the same well
         // the panel is about to paint, never last frame's.
         self.sync_inventory_paper_doll(viewport);
+        if let (Some(t_adv), Some(t_sync), Some(t_stage)) = (t_adv, t_sync, t_stage) {
+            let t_ui = Instant::now();
+            self.frame_phase_us = [
+                t_adv.duration_since(frame_begin).as_micros() as u32,
+                t_sync.duration_since(t_adv).as_micros() as u32,
+                t_stage.duration_since(t_sync).as_micros() as u32,
+                t_ui.duration_since(t_stage).as_micros() as u32,
+                0,
+            ];
+        }
 
         self.submit_surface_frame(viewport, &render_camera, render_eye_f64, rain_wetness);
         // A post stage that failed on this frame (HDR, glowing outline, menu
@@ -1657,7 +1671,7 @@ impl GpuApp {
                     // A world/dimension reset invalidates every cached
                     // column: the section index behind them is gone.
                     self.lod_column_meshes.clear();
-                    self.lod_requested_columns.clear();
+                    self.lod_requested_columns.clear(Instant::now());
                 }
                 let loaded_full = live.active_full_detail_columns();
                 // Strict horizon boundary: LOD never draws inside the player's
@@ -1776,39 +1790,51 @@ impl GpuApp {
                     );
                 }
                 self.lod_mesh_pending = !stale.is_empty();
-                // Only restage when the ring's geometry actually moved: a
+                // Only mark dirty when the ring's geometry actually moved: a
                 // column summary that no drawn column uses costs nothing.
-                let geometry_changed = mesh_batch > 0 || dropped > 0 || lod_force_rebuild;
-                if geometry_changed {
-                    self.lod_vertices_scratch.clear();
-                    self.lod_indices_scratch.clear();
-                    for col in &draw_cols {
-                        let Some(entry) = self.lod_column_meshes.get(&(col.cx, col.cz)) else {
-                            continue;
-                        };
-                        let base = self.lod_vertices_scratch.len() as u32;
-                        self.lod_vertices_scratch.extend_from_slice(&entry.vertices);
-                        self.lod_indices_scratch
-                            .extend(entry.indices.iter().map(|index| index + base));
-                    }
-                    active
-                        .renderer
-                        .stage_lod_mesh(&self.lod_vertices_scratch, &self.lod_indices_scratch);
+                if mesh_batch > 0 || dropped > 0 || lod_force_rebuild {
+                    self.lod_stage_dirty = true;
                 }
                 self.lod_last_camera_chunk = Some(cam_chunk);
                 self.lod_full_detail_epoch_seen = combined_epoch;
             }
+            const LOD_STAGE_MIN_INTERVAL: Duration = Duration::from_millis(150);
+            if self.lod_stage_dirty
+                && (lod_force_rebuild
+                    || self.lod_last_stage.is_none()
+                    || self
+                        .lod_last_stage
+                        .is_some_and(|t| t.elapsed() >= LOD_STAGE_MIN_INTERVAL))
+            {
+                self.lod_vertices_scratch.clear();
+                self.lod_indices_scratch.clear();
+                for entry in self.lod_column_meshes.values() {
+                    let base = self.lod_vertices_scratch.len() as u32;
+                    self.lod_vertices_scratch.extend_from_slice(&entry.vertices);
+                    self.lod_indices_scratch
+                        .extend(entry.indices.iter().map(|index| index + base));
+                }
+                active
+                    .renderer
+                    .stage_lod_mesh(&self.lod_vertices_scratch, &self.lod_indices_scratch);
+                self.lod_stage_dirty = false;
+                self.lod_last_stage = Some(Instant::now());
+            }
             // Forward `megu:lod_v1` `REQ1` streamer: proactively request missing
             // horizon columns beyond `effective_full_radius` (nearest-first,
-            // bounded to 6/frame) so Distant Horizon populates ahead on new worlds.
+            // paced by a token bucket aligned with the server budget, with a
+            // retry TTL for silently dropped requests) so Distant Horizon
+            // populates ahead on new worlds.
             let effective_full_r = i32::from(self.ui.settings.video.view_distance).min(
                 live.world
                     .server_chunk_cache_radius
                     .map_or(i32::MAX, i32::from),
             );
             let cfg = lod.config();
-            let max_req_r = cfg.coarse_lod_radius.min(effective_full_r + 24);
-            let mut sent = 0usize;
+            let max_req_r = lod_requests::max_req_radius(cfg.coarse_lod_radius, effective_full_r);
+            let now = Instant::now();
+            self.lod_requested_columns
+                .sweep(now, cam_chunk, max_req_r, |(cx, cz)| lod.contains(cx, cz));
             'lod_req: for ring in (effective_full_r + 1)..=max_req_r {
                 let res = if ring <= cfg.fine_lod_radius {
                     megu_client_mesh::LOD_FINE as u8
@@ -1816,21 +1842,21 @@ impl GpuApp {
                     megu_client_mesh::LOD_COARSE as u8
                 };
                 for d in -ring..=ring {
+                    if !self.lod_requested_columns.has_token(now) {
+                        break 'lod_req;
+                    }
                     for (cx, cz) in [
                         (cam_chunk.0 + d, cam_chunk.1 - ring),
                         (cam_chunk.0 + d, cam_chunk.1 + ring),
                         (cam_chunk.0 - ring, cam_chunk.1 + d),
                         (cam_chunk.0 + ring, cam_chunk.1 + d),
                     ] {
-                        if lod.contains(cx, cz) || self.lod_requested_columns.contains(&(cx, cz)) {
+                        if lod.contains(cx, cz)
+                            || !self.lod_requested_columns.try_send((cx, cz), now)
+                        {
                             continue;
                         }
                         if !live.request_lod_column(cx, cz, res) {
-                            break 'lod_req;
-                        }
-                        self.lod_requested_columns.insert((cx, cz));
-                        sent += 1;
-                        if sent >= 6 {
                             break 'lod_req;
                         }
                     }
@@ -1841,7 +1867,7 @@ impl GpuApp {
             self.lod_last_camera_chunk = None;
             self.lod_full_detail_epoch_seen = 0;
             self.lod_column_meshes.clear();
-            self.lod_requested_columns.clear();
+            self.lod_requested_columns.clear(Instant::now());
             self.lod_mesh_pending = false;
         }
     }

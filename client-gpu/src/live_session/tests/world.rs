@@ -1081,6 +1081,67 @@ fn decoded_play_chunk_meshes_and_renders_live_gpu_frame() {
     }
 }
 
+/// Task 1B: releasing a section after its VRAM upload must drop not only the
+/// session's shaped sidecars but also the renderer-side delta mirrors
+/// (`external_baked_sections` / `external_unpacked_sections`), without retiring
+/// the resident `external_sections` entry or the uploaded GPU geometry.
+#[test]
+fn release_uploaded_cpu_copies_drops_shaped_sidecar_deltas() {
+    use std::sync::Arc;
+
+    let (mut live, _tx) = session();
+    let chunk_body = decoded_frame(0x27, &stone_chunk());
+    live.apply_event(ClientPlayEvent::Play(PlayEvent::ChunkData(Box::new(
+        decode_chunk_packet(&chunk_body, 24, 64).unwrap(),
+    ))))
+    .unwrap();
+    live.poll([8.0, 8.0, 24.0], &[]);
+    let Some(mut renderer) = assert_live_gpu_frame(&live.world) else {
+        return;
+    };
+    let coord = SectionCoord(0, 0, 0);
+    assert!(
+        renderer.uploaded_section_coords_for_test().contains(&coord),
+        "the section's upload was committed before CPU release"
+    );
+
+    // Worker-shaped sidecars mirrored through the normal upsert delta path.
+    let shaped_rev = live.shaped_terrain_revision;
+    let had_external = live.external_sections.contains_key(&coord);
+    live.baked_sections.insert(coord, Arc::from([]));
+    live.unpacked_sections.insert(coord, Arc::from([]));
+    live.mark_external_upsert(coord);
+    renderer.sync_external_sections_from(&mut live);
+    assert_eq!(renderer.shaped_sidecar_counts_for_test(), (1, 1));
+
+    live.release_uploaded_cpu_copies(&mut renderer);
+
+    assert!(live.baked_sections.is_empty());
+    assert!(live.unpacked_sections.is_empty());
+    assert_eq!(
+        live.shaped_terrain_revision,
+        shaped_rev.wrapping_add(1),
+        "release bumps the shaped-terrain revision"
+    );
+    // The renderer consumes the shaped-only delta on its next sync.
+    renderer.sync_external_sections_from(&mut live);
+    assert_eq!(
+        renderer.shaped_sidecar_counts_for_test(),
+        (0, 0),
+        "external baked/unpacked delta mirrors must release their Arc clones"
+    );
+    assert_eq!(
+        renderer.external_sections.contains_key(&coord),
+        had_external,
+        "shaped-only release must not retire a resident external_sections entry"
+    );
+    assert_eq!(
+        renderer.live_section_count(),
+        1,
+        "VRAM geometry remains drawn"
+    );
+}
+
 #[test]
 fn toggle_flight_needs_may_fly_and_echoes_flags() {
     let (mut live, _tx, rx) = session_with_commands();

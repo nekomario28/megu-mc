@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 //! Direct-sampled procedural far terrain, independent of chunk generation.
 //!
+//! Status (2026-12-30 audit): not wired into the production renderer yet.
+//! `LodManager::far_ring_for` classifies columns into these rings, but no
+//! production path generates or draws ring tiles, so the horizon still
+//! ends at the coarse summarized radius.
+//!
 //! The five rings use strides of 2, 4, 8, 16 and 32 blocks per sample. The
 //! full-detail square ends at 32 chunks; half-open distance bands then end at
 //! 64, 128, 256, 512 and 1,024 chunks. Tile generation is queued and bounded

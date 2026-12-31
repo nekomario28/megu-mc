@@ -153,23 +153,48 @@ impl FaceVisibility {
     /// the [`SectionVisBits`] is set iff entering through `FaceDir` `a`
     /// can exit through `b`. `SectionVisBits::set` marks both directions,
     /// matching this matrix's symmetry.
+    #[inline]
     #[must_use]
     pub fn to_vis_bits(self) -> SectionVisBits {
-        if self.0 == 0 {
+        const ROW_TO_VIS_BITS: [[u64; 64]; FACES] = {
+            let mut table = [[0u64; 64]; FACES];
+            let mut enter = 0usize;
+            while enter < FACES {
+                let fd_enter = DIR_TO_FACEDIR[enter] as u64;
+                let mut row = 0usize;
+                while row < 64 {
+                    let mut mask = 0u64;
+                    let mut exit = 0usize;
+                    while exit < FACES {
+                        if (row >> exit) & 1 != 0 {
+                            let fd_exit = DIR_TO_FACEDIR[exit] as u64;
+                            mask |= 1u64 << (fd_enter * 6 + fd_exit);
+                            mask |= 1u64 << (fd_exit * 6 + fd_enter);
+                        }
+                        exit += 1;
+                    }
+                    table[enter][row] = mask;
+                    row += 1;
+                }
+                enter += 1;
+            }
+            table
+        };
+
+        let bits = self.0;
+        if bits == 0 {
             return SectionVisBits::EMPTY;
         }
-        if self.0 == MATRIX_BITS {
+        if bits == MATRIX_BITS {
             return SectionVisBits::ALL;
         }
-        let mut out = SectionVisBits::EMPTY;
-        for (enter, &fd_enter) in DIR_TO_FACEDIR.iter().enumerate() {
-            for (exit, &fd_exit) in DIR_TO_FACEDIR.iter().enumerate() {
-                if self.0 >> (enter * FACES + exit) & 1 != 0 {
-                    out.set(fd_enter, fd_exit);
-                }
-            }
-        }
-        out
+        let out = ROW_TO_VIS_BITS[0][(bits & 0x3F) as usize]
+            | ROW_TO_VIS_BITS[1][((bits >> 6) & 0x3F) as usize]
+            | ROW_TO_VIS_BITS[2][((bits >> 12) & 0x3F) as usize]
+            | ROW_TO_VIS_BITS[3][((bits >> 18) & 0x3F) as usize]
+            | ROW_TO_VIS_BITS[4][((bits >> 24) & 0x3F) as usize]
+            | ROW_TO_VIS_BITS[5][((bits >> 30) & 0x3F) as usize];
+        SectionVisBits(out)
     }
 
     /// The same connectivity in `Direction` bit order — the inverse of

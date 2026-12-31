@@ -1927,7 +1927,7 @@ mod tests {
         let mut mixed_states = Box::new([0u32; 4096]);
         for (idx, state) in mixed_states.iter_mut().enumerate() {
             *state = match idx % 7 {
-                0 | 1 | 2 => 1,
+                0..=2 => 1,
                 3 => 2,
                 _ => 0,
             };

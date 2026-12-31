@@ -4556,6 +4556,8 @@ pub struct WorldState {
     /// through its own edit path — and it keeps a column whose derivation can
     /// never match the server (a border column lit from chunks outside the
     /// engine window) from re-lighting the whole loaded window per packet.
+    /// Cleared per column on [`Self::unload_chunk`] so a reloaded column can
+    /// be repaired again.
     light_engine_ingested: BTreeSet<(i32, i32)>,
     /// Tick-local, last-write-wins coalescer (`occlusion_table`) for the
     /// light edits block changes queue: a `SectionBlocksUpdate` batch
@@ -6059,6 +6061,13 @@ impl WorldState {
             }
             self.chunks_unloaded += 1;
         }
+        // The local light engine owns the same column set as `columns`; drop
+        // the column and its ingested-repair marker here so travelling does
+        // not grow light heap without bound.
+        if let Some(engine) = self.light_engine.as_mut() {
+            engine.unload_column(cx, cz);
+        }
+        self.light_engine_ingested.remove(&(cx, cz));
         self.forget_chunk(cx, cz);
     }
 
@@ -6628,6 +6637,20 @@ impl WorldState {
         self.section_mesh_revisions.get(&coord).copied()
     }
 
+    /// Heap bytes held by the local `LightEngine` (0 when absent).
+    /// Columns are fed on load and released on [`Self::unload_chunk`], so
+    /// this tracks the loaded column working set rather than travel distance.
+    pub fn light_engine_heap_bytes(&self) -> usize {
+        self.light_engine.as_ref().map_or(0, LightEngine::heap_bytes)
+    }
+
+    /// Chunk columns held by the local `LightEngine` (0 when absent).
+    pub fn light_engine_loaded_chunk_count(&self) -> usize {
+        self.light_engine
+            .as_ref()
+            .map_or(0, LightEngine::loaded_chunk_count)
+    }
+
     /// Dense block-array bytes still retained by the mesh cache.
     pub fn mesh_cache_dense_bytes(&self) -> usize {
         self.mesh_cache.mesh_cache_dense_bytes()
@@ -6648,7 +6671,14 @@ impl WorldState {
         self.mesh_cache.released_mesh_meta(coord)
     }
 
-    /// Post-upload zero-duplication release: once `coord`'s vertex data is
+    /// Post-upload zero-duplication release: once `coord`'s mesh has been
+    /// committed to VRAM by `GpuRenderer`, drop every CPU copy whose data the
+    /// shaped/greedy GPU entries now own — opaque quads, packed vertices,
+    /// baked terrain faces and unpacked shaped quads. The translucent re-sort
+    /// tail, mesh revision and released meta stay intact. Callers drain
+    /// `GpuRenderer::take_uploaded_section_coords` after the upload commits,
+    /// so shaped geometry has already been synced into the shaped terrain bank
+    /// before these CPU sidecars are dropped. Returns the freed CPU byte count.
     pub fn release_uploaded_section_cpu_copies(&mut self, coord: SectionCoord) -> usize {
         // Capture the translucent-quad -> grouped-index map only on the
         // first release, while the full mesh is still resident:
@@ -6667,6 +6697,7 @@ impl WorldState {
                 }
             }
         }
+        let was_unreleased = self.mesh_cache.released_mesh_meta(coord).is_none();
         let quad_bytes = self.mesh_cache.release_uploaded_opaque_cpu_mesh(coord);
         let packed_bytes = if self.mesh_cache.released_mesh_meta(coord).is_some() {
             self.packed_mesh_digests.remove(&coord);
@@ -6676,7 +6707,29 @@ impl WorldState {
         } else {
             0
         };
-        quad_bytes + packed_bytes
+        // Only drop the shaped sidecars when this call actually released the
+        // uploaded payload — either fresh release meta or freed bytes. A second
+        // drain or a re-dirty section must never delete freshly derived CPU
+        // faces for an upload that has not happened yet. `release_uploaded_opaque_cpu_mesh`
+        // already dropped its own `Arc<Vec<BakedTerrainFace>>` reference, so
+        // removing `baked_terrain` frees the faces' allocation outright.
+        let release_effective = (was_unreleased
+            && self.mesh_cache.released_mesh_meta(coord).is_some())
+            || quad_bytes + packed_bytes > 0;
+        let shaped_bytes = if release_effective {
+            let baked_bytes = self
+                .baked_terrain
+                .remove(&coord)
+                .map_or(0, |faces| faces.len() * std::mem::size_of::<BakedTerrainFace>());
+            let unpacked_bytes = self
+                .unpacked_terrain
+                .remove(&coord)
+                .map_or(0, |quads| quads.len() * std::mem::size_of::<Quad>());
+            baked_bytes + unpacked_bytes
+        } else {
+            0
+        };
+        quad_bytes + packed_bytes + shaped_bytes
     }
 
     /// Full rescan of the live renderer totals from the per-section maps.
@@ -10482,6 +10535,82 @@ mod tests {
         assert!(
             rebuilt.contains(&SectionCoord(1, 0, 0)),
             "its border neighbours remesh too (`setSectionDirtyWithNeighbors`)"
+        );
+    }
+
+    /// Task 1A regression: `unload_chunk` releases the column from the local
+    /// `LightEngine` (and its ingested-repair marker), so light column count
+    /// and heap track the loaded working set instead of growing with travel
+    /// distance. A subsequent chunk load re-ingests the column cleanly.
+    #[test]
+    fn unload_chunk_releases_light_engine_column() {
+        use crate::protocol::DecodedSection;
+        const LAMP: u32 = 1_000_000;
+        let dimension = DimensionMeta {
+            name: "megu:test_flat".to_string(),
+            min_y: 0,
+            height: 16,
+            has_skylight: false,
+        };
+        let mut world = WorldState::new(dimension, BlockTable::builtin());
+        assert_eq!(
+            world.install_dynamic_mod_registry_states(&[(LAMP, "megu:test_lamp".into(), 0xf0)]),
+            1
+        );
+        let mut states = [0u32; SECTION_CELLS];
+        states[section_index(8, 8, 8)] = LAMP;
+        let chunk = || DecodedChunk {
+            cx: 0,
+            cz: 0,
+            sections: vec![DecodedSection {
+                non_air: 1,
+                states: Box::new(states),
+                biomes: [0; 64],
+            }],
+            block_entities: Vec::new(),
+            light: no_light(),
+        };
+        world.apply_chunk(chunk()).unwrap();
+        let heap_loaded = world.light_engine_heap_bytes();
+        assert!(heap_loaded > 0, "engine holds the ingested column");
+        assert_eq!(world.light_engine_loaded_chunk_count(), 1);
+        world.light_engine_ingested.insert((0, 0));
+
+        world.unload_chunk(0, 0);
+
+        assert!(!world.columns.contains_key(&(0, 0)), "column unloaded");
+        assert_eq!(
+            world.light_engine_loaded_chunk_count(),
+            0,
+            "unload drops the engine column"
+        );
+        assert_eq!(
+            world.light_engine_heap_bytes(),
+            0,
+            "unload shrinks engine heap; it no longer grows with travel distance"
+        );
+        assert!(
+            !world.light_engine_ingested.contains(&(0, 0)),
+            "ingested-repair marker is cleared with the column"
+        );
+        // Unloading an absent column stays idempotent, and reloading
+        // re-ingests the column's light facts.
+        world.unload_chunk(0, 0);
+        assert_eq!(world.light_engine_loaded_chunk_count(), 0);
+        world.apply_chunk(chunk()).unwrap();
+        assert_eq!(world.light_engine_loaded_chunk_count(), 1);
+        assert!(world.light_engine_heap_bytes() > 0);
+        let engine = world.light_engine.as_ref().expect("engine present");
+        let engine_light = engine
+            .section(0, 0, LightKind::Block, 1)
+            .expect("reloaded column in engine");
+        let read_nibble = |bytes: &[u8; LIGHT_BYTES], idx: usize| -> u8 {
+            (bytes[idx / 2] >> ((idx & 1) * 4)) & 0x0f
+        };
+        assert_eq!(
+            read_nibble(&engine_light, section_index(8, 8, 8)),
+            15,
+            "reloaded column is re-ingested and relit"
         );
     }
 

@@ -732,6 +732,16 @@ pub struct F3SectionStats {
     pub deferred_uploads: u64,
     /// Mesh worker threads (`aB` analogue: live mesh capacity).
     pub mesh_workers: u32,
+    /// Payloads staged through the persistent staging ring, cumulative.
+    pub staging_ring_uploads: u64,
+    /// Staging ring map timeouts / slot wraps that fell back to `write_buffer`.
+    pub staging_ring_fallbacks: u64,
+    /// Staged writes deferred by the per-frame DMA cap, cumulative.
+    pub staging_ring_dma_defers: u64,
+    /// Number of `device.poll(PollType::Wait)` calls executed by `stage_copy`.
+    pub staging_ring_poll_waits: u64,
+    /// Cumulative microseconds spent inside `stage_copy` map/poll waits.
+    pub staging_ring_poll_wait_us: u64,
 }
 
 /// Schema tag of the `frame.meta.json` sidecar a [`CapturedFrame`] carries.

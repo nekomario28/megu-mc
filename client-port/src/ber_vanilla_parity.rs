@@ -338,7 +338,7 @@ impl EnchantingBookState {
     fn next_int(&mut self, bound: i32) -> i32 {
         self.rng = self
             .rng
-            .wrapping_mul(0x5de_ece6_d)
+            .wrapping_mul(0x5dee_ce6d)
             .wrapping_add(0xb);
         let value = ((self.rng >> 24) & 0x7fff_ffff) as i32;
         if bound <= 0 {

@@ -263,9 +263,9 @@ struct Affine {
 impl Affine {
     fn mul(self, rhs: Self) -> Self {
         let mut m = [[0.0; 3]; 3];
-        for r in 0..3 {
-            for c in 0..3 {
-                m[r][c] = self.m[r][0] * rhs.m[0][c]
+        for (r, row) in m.iter_mut().enumerate() {
+            for (c, cell) in row.iter_mut().enumerate() {
+                *cell = self.m[r][0] * rhs.m[0][c]
                     + self.m[r][1] * rhs.m[1][c]
                     + self.m[r][2] * rhs.m[2][c];
             }
@@ -388,7 +388,7 @@ fn emit_cube(mesh: &mut ExtrudedMesh, cube: &CubeDef, world: Affine, tex: [f32; 
         let e2 = sub3(positions[2], positions[0]);
         let n = cross(e1, e2);
         let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
-        if !(len > 1e-12) || !len.is_finite() {
+        if !len.is_finite() || len <= 1e-12 {
             continue;
         }
         mesh.quads.push(ExtrudedQuad {
@@ -700,15 +700,16 @@ fn apply_chicken(r: &mut VanillaPart, ps: &VanillaModelPose) {
 fn apply_spider(r: &mut VanillaPart, ps: &VanillaModelPose) {
     head_look(r, ps);
     let rmf = "right_middle_front_leg";
+    use std::f32::consts::{FRAC_PI_4, FRAC_PI_8};
     let legs = [
-        ("right_hind_leg", -0.785_398_2, 0.785_398_2, 0.),
-        ("left_hind_leg", 0.785_398_2, -0.785_398_2, 0.),
-        ("right_middle_hind_leg", -0.581_194_64, 0.392_699_1, PI),
-        ("left_middle_hind_leg", 0.581_194_64, -0.392_699_1, PI),
-        (rmf, -0.581_194_64, -0.392_699_1, PI * 0.5),
-        ("left_middle_front_leg", 0.581_194_64, 0.392_699_1, PI * 0.5),
-        ("right_front_leg", -0.785_398_2, -0.785_398_2, PI * 1.5),
-        ("left_front_leg", 0.785_398_2, 0.785_398_2, PI * 1.5),
+        ("right_hind_leg", -FRAC_PI_4, FRAC_PI_4, 0.),
+        ("left_hind_leg", FRAC_PI_4, -FRAC_PI_4, 0.),
+        ("right_middle_hind_leg", -0.581_194_64, FRAC_PI_8, PI),
+        ("left_middle_hind_leg", 0.581_194_64, -FRAC_PI_8, PI),
+        (rmf, -0.581_194_64, -FRAC_PI_8, PI * 0.5),
+        ("left_middle_front_leg", 0.581_194_64, FRAC_PI_8, PI * 0.5),
+        ("right_front_leg", -FRAC_PI_4, -FRAC_PI_4, PI * 1.5),
+        ("left_front_leg", FRAC_PI_4, FRAC_PI_4, PI * 1.5),
     ];
     let phase = ps.limb_swing * 0.6662 * 2.;
     let amp = ps.limb_swing_amount;
@@ -775,7 +776,7 @@ fn apply_wolf(r: &mut VanillaPart, ps: &VanillaModelPose) {
     });
     if ps.sitting {
         set(r, "upper_body", [-1., 16., -3.], [1.256_637_1, 0., 0.]);
-        set(r, "body", [0., 18., 0.], [0.785_398_2, 0., 0.]);
+        set(r, "body", [0., 18., 0.], [std::f32::consts::FRAC_PI_4, 0., 0.]);
         set(r, "tail", [-1., 21., 6.], [ps.age_ticks, tail_y, 0.]);
         for (name, x, y, z, rot) in [
             ("right_hind_leg", -2.5, 22.7, 2., 4.712_389),
@@ -820,7 +821,7 @@ fn apply_cat(r: &mut VanillaPart, ps: &VanillaModelPose) {
             set_yz(r, name, y, z);
             set_rot(r, name, [x, 0., 0.]);
         }
-        set(r, "body", [0., 8., -5.], [0.785_398_2, 0., 0.]);
+        set(r, "body", [0., 8., -5.], [std::f32::consts::FRAC_PI_4, 0., 0.]);
         add(r, "head", [0., -3.3, 1.], [0., 0., 0.]);
         set(r, "tail1", [0., 23., 6.], [1.727_876_1, 0., 0.]);
         set(r, "tail2", [0., 22., 13.2], [2.670_354, 0., 0.]);
@@ -839,7 +840,7 @@ fn apply_cat(r: &mut VanillaPart, ps: &VanillaModelPose) {
             set_rot(r, name, [rot, 0., 0.]);
         }
         with_part(r, "tail2", |p| {
-            p.x_rot = 1.727_876_1 + 0.785_398_2 * ps.limb_swing.cos() * amp;
+            p.x_rot = 1.727_876_1 + std::f32::consts::FRAC_PI_4 * ps.limb_swing.cos() * amp;
         });
     }
 }
@@ -852,7 +853,7 @@ fn apply_horse(r: &mut VanillaPart, ps: &VanillaModelPose) {
     let yaw = ps.head_yaw_deg.clamp(-20., 20.).to_radians();
     let forward = (ps.limb_swing * 0.6662 + PI).cos();
     let swing = forward * 0.8 * amp;
-    let hr = [0.523_598_8 + pitch, yaw, 0.];
+    let hr = [std::f32::consts::FRAC_PI_6 + pitch, yaw, 0.];
     set(r, "head_parts", [0., 4., -12.], hr);
     with_part(r, "body", |p| p.x_rot = 0.);
     for (name, rot, z) in [
@@ -868,7 +869,7 @@ fn apply_horse(r: &mut VanillaPart, ps: &VanillaModelPose) {
         r,
         &["body", "tail"],
         [0., -5. + amp, 2. + amp * 2.],
-        [0.523_598_8 + amp * 0.75, 0., 0.],
+        [std::f32::consts::FRAC_PI_6 + amp * 0.75, 0., 0.],
     );
     for (adult, baby) in [
         ("left_hind_leg", "left_hind_baby_leg"),
@@ -906,7 +907,7 @@ fn apply_bee(r: &mut VanillaPart, ps: &VanillaModelPose) {
         (-0.2618, 0.2618, 0., 0.)
     } else {
         let wing = (ps.age_ticks * 120.321_13 * (PI / 180.)).cos() * PI * 0.15;
-        (0., 0., wing, 0.785_398_2)
+        (0., 0., wing, std::f32::consts::FRAC_PI_4)
     };
     set_nested_rot(r, &["bone"], [0., 0., 0.]);
     set_nested_rot(r, &["bone", "right_wing"], [0., ry, wing_z]);
@@ -923,8 +924,8 @@ fn apply_bee(r: &mut VanillaPart, ps: &VanillaModelPose) {
         for name in ["left_antenna", "right_antenna"] {
             set_nested_rot(r, &["bone", "body", name], [wave * PI * 0.03, 0., 0.]);
         }
-        let f = [-wave * PI * 0.1 + 0.392_699_1, 0., 0.];
-        let b = [-wave * PI * 0.05 + 0.785_398_2, 0., 0.];
+        let f = [-wave * PI * 0.1 + std::f32::consts::FRAC_PI_8, 0., 0.];
+        let b = [-wave * PI * 0.05 + std::f32::consts::FRAC_PI_4, 0., 0.];
         set_nested_rot(r, &["bone", "front_legs"], f);
         set_nested_rot(r, &["bone", "back_legs"], b);
     }
@@ -941,7 +942,7 @@ fn apply_blaze(r: &mut VanillaPart, ps: &VanillaModelPose) {
     let age = ps.age_ticks;
     let groups = [
         (0..4, -2., 9., 2., 0.25, age * PI * -0.1),
-        (4..8, 2., 7., 2., 0.25, 0.785_398_2 + age * PI * 0.03),
+        (4..8, 2., 7., 2., 0.25, std::f32::consts::FRAC_PI_4 + age * PI * 0.03),
         (8..12, 11., 5., 1.5, 0.5, 0.471_238_94 + age * PI * -0.05),
     ];
     for (range, base_y, radius, ym, ys, mut angle) in groups {
@@ -1084,7 +1085,7 @@ pub fn build_vanilla_entity_mesh(
                 | VanillaAnimKind::Villager
         );
         let head_scale = 0.75_f32;
-        let head_y_off = if is_humanoid { 16.0 / 16.0 } else { 8.0 / 16.0 };
+        let head_y_off = if is_humanoid { 1.0 } else { 8.0 / 16.0 };
         let head_z_off = if is_humanoid { 0.0 } else { 4.0 / 16.0 };
         let head_mat = base.mul(Affine {
             m: [[head_scale, 0., 0.], [0., head_scale, 0.], [0., 0., head_scale]],

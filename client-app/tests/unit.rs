@@ -2643,9 +2643,11 @@ fn max_fps_monitor_mode_round_trips_and_uses_safe_os_refresh_hz_without_forcing_
     );
     assert_eq!(resolve_monitor_refresh_hz(Some(144)), 144);
 
-    let mut settings = ClientSettings::default();
-    settings.vsync = false;
-    settings.max_fps = Some(MAX_FPS_MATCH_MONITOR);
+    let settings = ClientSettings {
+        vsync: false,
+        max_fps: Some(MAX_FPS_MATCH_MONITOR),
+        ..ClientSettings::default()
+    };
     let toml = settings.to_toml();
     assert!(toml.contains("max_fps = \"monitor\""), "got:\n{toml}");
     let (parsed, warnings) = ClientSettings::from_toml(&toml);

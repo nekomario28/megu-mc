@@ -268,6 +268,7 @@ pub use world_mirror::{
     ExternalSectionsDelta, WorldBorderStatus, MAX_LOD_DIRTY_COLUMNS_PER_SYNC,
     MAX_LOD_SERVER_COLUMNS,
 };
+pub(crate) use world_mirror::insert_lod_server_column;
 #[cfg(test)]
 mod tests;
 

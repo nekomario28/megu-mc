@@ -356,6 +356,77 @@ fn world_with_inserted(section: Section, catalog: bool) -> WorldState {
     world
 }
 
+/// Task 1B: after the GPU upload commits, `release_uploaded_section_cpu_copies`
+/// must free both shaped sidecars (`baked_terrain`, `unpacked_terrain`) while
+/// keeping the mesh revision and translucent re-sort metadata, and a later
+/// re-mesh + upload must re-derive and release them again without drawing loss.
+#[test]
+fn release_uploaded_section_cpu_copies_drops_shaped_sidecars_and_rebuilds() {
+    let mut world = world_with_catalog();
+    assert!(world.mesh_cache.insert(COORD, test_section()));
+    assert_eq!(
+        world
+            .rebuild_dirty_bounded(8, [8.0, 8.0, 8.0])
+            .expect("synchronous world rebuild"),
+        1
+    );
+    let baked_faces = world
+        .baked_terrain_faces(COORD)
+        .expect("baked sidecar present before upload")
+        .len();
+    let unpacked_quads = world
+        .unpacked_terrain_quads(COORD)
+        .expect("unpacked sidecar present before upload")
+        .len();
+    assert!(baked_faces > 0 && unpacked_quads > 0);
+    let revision = world.section_mesh_revision(COORD).expect("meshed revision");
+
+    let freed = world.release_uploaded_section_cpu_copies(COORD);
+    assert!(
+        freed
+            >= baked_faces * std::mem::size_of::<megu_client_mesh::BakedTerrainFace>()
+                + unpacked_quads * std::mem::size_of::<megu_client_mesh::Quad>(),
+        "freed bytes include the baked and unpacked shaped sidecars"
+    );
+    assert!(world.baked_terrain_faces(COORD).is_none());
+    assert!(world.unpacked_terrain_quads(COORD).is_none());
+    assert_eq!(world.packed_mesh_count(), 0);
+    assert_eq!(
+        world.section_mesh_revision(COORD),
+        Some(revision),
+        "release keeps the VRAM mesh revision intact"
+    );
+    assert_eq!(
+        world.release_uploaded_section_cpu_copies(COORD),
+        0,
+        "idempotent second drain"
+    );
+
+    // Re-edit / re-mesh re-derives the shaped sidecars; the next upload can
+    // release them again without resurrecting stale CPU copies.
+    assert!(world.mesh_cache.mark_dirty(COORD));
+    assert_eq!(
+        world
+            .rebuild_dirty_bounded(8, [8.0, 8.0, 8.0])
+            .expect("rebuild after re-edit"),
+        1
+    );
+    assert_eq!(
+        world.baked_terrain_faces(COORD).map(|faces| faces.len()),
+        Some(baked_faces)
+    );
+    assert_eq!(
+        world.unpacked_terrain_quads(COORD).map(|quads| quads.len()),
+        Some(unpacked_quads)
+    );
+    let new_revision = world.section_mesh_revision(COORD).expect("new revision");
+    assert!(new_revision > revision);
+    assert!(world.release_uploaded_section_cpu_copies(COORD) > 0);
+    assert!(world.baked_terrain_faces(COORD).is_none());
+    assert!(world.unpacked_terrain_quads(COORD).is_none());
+    assert_eq!(world.section_mesh_revision(COORD), Some(new_revision));
+}
+
 #[test]
 fn world_state_stone_fast_path_is_identical_with_and_without_catalog() {
     let with_catalog = world_with_inserted(stone_only_section(), true);

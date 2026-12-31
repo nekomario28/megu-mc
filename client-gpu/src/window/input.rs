@@ -391,7 +391,7 @@ impl WindowInputRouter {
 
     /// [`Self::route_bound_inputs`] with an optional Vanilla lang-key
     /// translator so F3 debug chord chat messages use the active locale.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     pub fn route_bound_inputs_localized(
         &mut self,
         physical: Option<KeyCode>,
@@ -1128,7 +1128,7 @@ impl GpuApp {
                 if let Some(kind) = tech_block {
                     self.close_all_gameplay_modals();
                     match kind {
-                        0 | 1 | 2 => {
+                        0..=2 => {
                             let mut state = megu_ui::state::CommandBlockState::default();
                             state.block_pos = hit.block_pos;
                             state.mode = match kind {

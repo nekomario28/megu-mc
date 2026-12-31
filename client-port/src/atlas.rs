@@ -2078,6 +2078,7 @@ fn crop_rgba(
 ///
 /// `out` is cleared first and keeps its capacity, which is what lets a mip
 /// worker crop every sprite in its chunk without a fresh `Vec` per sprite.
+#[allow(clippy::too_many_arguments)]
 fn crop_rgba_into(
     image_w: u32,
     image_h: u32,

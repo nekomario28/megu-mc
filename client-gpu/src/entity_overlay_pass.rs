@@ -532,7 +532,7 @@ fn split_layer_shells(
     mesh: ExtrudedMesh,
     is_shell: impl Fn(&megu_client_mesh::vanilla_plus_3d::ExtrudedQuad) -> bool,
 ) -> ExtrudedMesh {
-    if !mesh.quads.iter().any(|quad| is_shell(quad)) {
+    if !mesh.quads.iter().any(&is_shell) {
         return mesh;
     }
     ExtrudedMesh {

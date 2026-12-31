@@ -116,7 +116,7 @@ fn lod_sample_light_above(views: &[SectionView<'_>], si: usize, x: usize, y: usi
 #[inline]
 fn section_has_renderable(blocks: &[Block; crate::section::SECTION_CELLS]) -> bool {
     const MASK: u8 = OPAQUE | CUTOUT | crate::section::TRANSLUCENT;
-    for chunk in blocks.chunks_exact(8) {
+    for chunk in blocks.as_chunks::<8>().0 {
         let any = ((chunk[0].flags & MASK) | chunk[0].fluid_kind)
             | ((chunk[1].flags & MASK) | chunk[1].fluid_kind)
             | ((chunk[2].flags & MASK) | chunk[2].fluid_kind)
@@ -799,6 +799,7 @@ fn lerp_rgb(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
 /// Build Voxy / Distant Horizons-grade far-terrain geometry for one chunk column
 /// from its [`LodRichCell`] grid, cross-chunk neighbor border heights, and
 /// data-driven top/side face colors.
+#[allow(clippy::too_many_arguments)]
 pub fn build_lod_column_mesh_rich(
     chunk: [i32; 2],
     min_y: i32,

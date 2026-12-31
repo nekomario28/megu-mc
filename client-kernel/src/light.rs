@@ -275,6 +275,24 @@ impl LightEngine {
         self.window().1 as usize * 256
     }
 
+    /// Total heap bytes held across loaded lighting chunks (measurement
+    /// only; delegation to the inner engine).
+    pub fn heap_bytes(&self) -> usize {
+        match &self.inner {
+            EngineInner::Standard(engine) => engine.heap_bytes(),
+            EngineInner::Tall(engine) => engine.heap_bytes(),
+        }
+    }
+
+    /// Number of chunk columns currently held by the engine (measurement
+    /// only; delegation to the inner engine).
+    pub fn loaded_chunk_count(&self) -> usize {
+        match &self.inner {
+            EngineInner::Standard(engine) => engine.loaded_chunk_count(),
+            EngineInner::Tall(engine) => engine.loaded_chunk_count(),
+        }
+    }
+
     fn window(&self) -> (i32, i32) {
         inner_window(&self.inner)
     }
@@ -320,6 +338,21 @@ impl LightEngine {
             EngineInner::Tall(engine) => engine.load_chunk_blocks(cx, cz, blocks),
         }
         Ok(())
+    }
+
+    /// Unload one column and settle the surviving neighbors' border ring.
+    /// Idempotent for coordinates the engine does not hold. Clears the reusable
+    /// edit scratch's neighbor target list so no stale edge state survives an
+    /// unload; the inner engine unlinks its face-table edges as it drops the
+    /// chunk.
+    pub fn unload_column(&mut self, cx: i32, cz: i32) {
+        let removed = [(cx, cz)];
+        match &mut self.inner {
+            EngineInner::Standard(engine) => engine.remove_chunks(&removed),
+            EngineInner::Tall(engine) => engine.remove_chunks(&removed),
+        }
+        self.edit_scratch.changes.clear();
+        self.edit_scratch.targets.clear();
     }
 
     /// Validate a batch the way `edit_batch` requires: nonempty, each edit in

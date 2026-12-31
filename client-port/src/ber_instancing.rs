@@ -1596,6 +1596,7 @@ pub enum BerSkullKind {
 /// except chest `lid_open`, which is the vanilla zero-to-one hinge progress
 /// rendered over the full 0..90 degree range.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum VanillaBerExtendedState {
     Chest { lid_open: f32, double: bool, facing: VanillaBerFacing, chest: BerChestKind },
     ShulkerBox { open_progress: f32, facing: VanillaBerFacing, dye: BerDyeColor },
@@ -1842,6 +1843,7 @@ pub enum VanillaBerKindInput {
     Overlay(VanillaBerOverlayKind),
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum VanillaBerStateInput {
     Legacy(VanillaBerState),
     Extended(VanillaBerExtendedState),
@@ -5484,8 +5486,8 @@ impl VanillaParticleWorld {
         let mut stream = particle_mix(seed);
         let lifetime = particle_default_lifetime_ticks(particle_unit(&mut stream) as f32);
         let mut jittered = [0.0f64; 3];
-        for axis in 0..3 {
-            jittered[axis] = (particle_unit(&mut stream) * 2.0 - 1.0) * 0.4;
+        for slot in &mut jittered {
+            *slot = (particle_unit(&mut stream) * 2.0 - 1.0) * 0.4;
         }
         let speed =
             (jittered[0] * jittered[0] + jittered[1] * jittered[1] + jittered[2] * jittered[2])

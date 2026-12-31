@@ -463,12 +463,15 @@ impl LiveSession {
                     Ok(frame) => {
                         self.lod_frames_accepted = self.lod_frames_accepted.saturating_add(1);
                         let key = (frame.cx, frame.cz);
-                        if self.lod_server_columns.len() >= MAX_LOD_SERVER_COLUMNS
-                            && !self.lod_server_columns.contains_key(&key)
-                        {
+                        let anchor = self.lod_anchor_chunk();
+                        if !insert_lod_server_column(
+                            &mut self.lod_server_columns,
+                            anchor,
+                            MAX_LOD_SERVER_COLUMNS,
+                            key,
+                            frame,
+                        ) {
                             self.lod_frames_dropped = self.lod_frames_dropped.saturating_add(1);
-                        } else {
-                            self.lod_server_columns.insert(key, frame);
                         }
                         self.custom_payload_inbox.accept(&channel, &payload);
                     }

@@ -352,6 +352,7 @@ fn is_chunk_worker_message(msg: &WorkerMessage) -> bool {
     )
 }
 
+#[allow(clippy::type_complexity)]
 fn entity_move_parts(msg: &WorkerMessage) -> Option<(i32, [f64; 3], Option<(f32, f32)>, bool)> {
     match msg {
         WorkerMessage::Play(ClientPlayEvent::Play(PlayEvent::MoveEntityPos {

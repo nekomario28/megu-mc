@@ -372,6 +372,7 @@ impl GpuApp {
             frame_start: Instant::now(),
             swapchain_acquire_wait: Duration::ZERO,
             last_frame_work: Duration::ZERO,
+            frame_phase_us: [0; 5],
             fatal: None,
             lod_manager: None,
             lod_last_camera_chunk: None,
@@ -379,9 +380,11 @@ impl GpuApp {
             lod_vertices_scratch: Vec::new(),
             lod_indices_scratch: Vec::new(),
             lod_column_meshes: BTreeMap::new(),
-            lod_requested_columns: std::collections::HashSet::new(),
+            lod_requested_columns: lod_requests::LodRequestTracker::new(Instant::now()),
             world_item_buffers: staging::world_items::WorldItemStageBuffers::default(),
             lod_mesh_pending: false,
+            lod_stage_dirty: false,
+            lod_last_stage: None,
         };
         for message in startup_status {
             app.status_line(message);

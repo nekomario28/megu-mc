@@ -430,6 +430,14 @@ impl GpuRenderer {
                 self.external_baked_sections.remove(coord);
                 self.external_unpacked_sections.remove(coord);
             }
+            // Shaped sidecars released post-upload: drop only the renderer's
+            // `Arc` clones of the baked/unpacked faces. `external_sections`
+            // keeps its `cpu_released` entry so `sync_shaped_terrain_section`
+            // retains the already-uploaded shaped bank geometry and its key.
+            for coord in &delta.shaped_released {
+                self.external_baked_sections.remove(coord);
+                self.external_unpacked_sections.remove(coord);
+            }
             for coord in &delta.upserts {
                 if let Some(faces) = live.baked_sections.get(coord) {
                     self.external_baked_sections
@@ -536,6 +544,7 @@ impl GpuRenderer {
         }
         if scheduled > 0 || removed_any || graphs_stamp != self.cull_graphs_stamp {
             self.cull_world_revision += 1;
+            self.cull_graph_revision += 1;
             self.cull_graphs_stamp = graphs_stamp;
         }
         scheduled
@@ -556,6 +565,7 @@ impl GpuRenderer {
     fn section_graph_remove(&mut self, coord: SectionCoord) {
         if self.section_graphs.remove(&coord).is_some() {
             self.cull_graphs_stamp = self.cull_graphs_stamp.wrapping_sub(graph_key_stamp(coord));
+            self.cull_graph_revision += 1;
         }
     }
 
@@ -710,7 +720,9 @@ impl GpuRenderer {
                     self.external_sections.remove(&coord);
                     self.pending_uploads.remove(&coord);
                     self.completed_geometry.remove(&coord);
-                    self.section_render_meta.remove(&coord);
+                    if self.section_render_meta.remove(&coord).is_some() {
+                        self.cull_graph_revision += 1;
+                    }
                     if let Some(section) = self.live_sections.remove(&coord) {
                         removed_any = true;
                         self.water_sections = self
@@ -783,7 +795,9 @@ impl GpuRenderer {
                         continue;
                     }
                     self.external_sections.remove(&coord);
-                    self.section_render_meta.remove(&coord);
+                    if self.section_render_meta.remove(&coord).is_some() {
+                        self.cull_graph_revision += 1;
+                    }
                     if let Some(section) = self.live_sections.remove(&coord) {
                         removed_any = true;
                         self.water_sections = self
@@ -823,18 +837,28 @@ impl GpuRenderer {
             // `graph_key_stamp`) so this stays O(dirty), not O(map).
             if !dirty.is_empty() {
                 for &coord in dirty {
-                    self.section_graph_remove(coord);
-                    if let Some(graph) = live_section_graph(world, coord) {
-                        if self.section_graphs.insert(coord, graph).is_none() {
-                            self.cull_graphs_stamp =
-                                self.cull_graphs_stamp.wrapping_add(graph_key_stamp(coord));
+                    let prev_graph = self.section_graphs.get(&coord).copied();
+                    let next_graph = live_section_graph(world, coord);
+                    if prev_graph != next_graph {
+                        self.section_graph_remove(coord);
+                        if let Some(graph) = next_graph {
+                            if self.section_graphs.insert(coord, graph).is_none() {
+                                self.cull_graphs_stamp =
+                                    self.cull_graphs_stamp.wrapping_add(graph_key_stamp(coord));
+                            }
+                            self.cull_graph_revision += 1;
                         }
                     }
                     // Same O(dirty) refresh for the render-metadata mirror.
-                    match world.section_render_meta(coord) {
-                        Some(meta) => self.section_render_meta.insert(coord, meta),
-                        None => self.section_render_meta.remove(&coord),
-                    };
+                    let prev_meta = self.section_render_meta.get(&coord).copied();
+                    let next_meta = world.section_render_meta(coord);
+                    if prev_meta != next_meta {
+                        match next_meta {
+                            Some(meta) => self.section_render_meta.insert(coord, meta),
+                            None => self.section_render_meta.remove(&coord),
+                        };
+                        self.cull_graph_revision += 1;
+                    }
                 }
                 self.section_graph_partial_syncs += 1;
             }
@@ -1733,6 +1757,11 @@ impl GpuRenderer {
             pending_uploads: self.pending_uploads.len(),
             deferred_uploads: self.deferred_uploads,
             mesh_workers: self.mesh_worker_threads,
+            staging_ring_uploads: self.staging_ring.staging_ring_uploads,
+            staging_ring_fallbacks: self.staging_ring.staging_ring_fallbacks,
+            staging_ring_dma_defers: self.staging_ring.staging_ring_dma_defers,
+            staging_ring_poll_waits: self.staging_ring.staging_ring_poll_waits,
+            staging_ring_poll_wait_us: self.staging_ring.staging_ring_poll_wait_us,
         }
     }
 
@@ -2075,5 +2104,18 @@ mod fluid_layer_state_tests {
                 .all(|v| v.state_id == water_row),
             "re-sorted waterlogged seagrass fluid face must stay on water_still, never seagrass"
         );
+    }
+
+    impl GpuRenderer {
+        pub(crate) fn uploaded_section_coords_for_test(&mut self) -> &mut Vec<SectionCoord> {
+            &mut self.uploaded_section_coords
+        }
+
+        pub(crate) fn shaped_sidecar_counts_for_test(&self) -> (usize, usize) {
+            (
+                self.external_baked_sections.len(),
+                self.external_unpacked_sections.len(),
+            )
+        }
     }
 }

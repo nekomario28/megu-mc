@@ -644,7 +644,7 @@ fn daytime_moon_is_not_drawn_below_the_horizon() {
     assert_eq!(vertices[0].data[2], TEXTURE_SUN);
 
     let horizon = vanilla_horizon_height(DIMENSION_KIND_OVERWORLD);
-    for quad in 0..quads as usize {
+    for quad in 0..quads {
         let top = (0..4)
             .map(|corner| vertices[quad * 4 + corner].position[1])
             .fold(f32::NEG_INFINITY, f32::max);

@@ -12,6 +12,7 @@ mod settings;
 mod world;
 mod netplay;
 mod lifecycle;
+mod lod;
 
 
 use crate::live_session::LiveSession;

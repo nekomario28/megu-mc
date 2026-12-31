@@ -74,7 +74,11 @@ fn flood_meta(
     open: Option<SectionOpenAirBox>,
 ) -> Option<SectionRenderMetadata> {
     if coord == camera {
-        let mut m = render_meta.get(&coord).copied().unwrap_or_default();
+        let mut m = if render_meta.is_empty() {
+            SectionRenderMetadata::default()
+        } else {
+            render_meta.get(&coord).copied().unwrap_or_default()
+        };
         m.vis_bits = graphs
             .get(&coord)
             .map_or(SectionVisBits::ALL, |g| g.vis_bits());
@@ -85,7 +89,11 @@ fn flood_meta(
             .filter(|island| island.contains(coord))
             .map(|_| SectionRenderMetadata::new(SectionVisBits::ALL));
     };
-    let mut m = render_meta.get(&coord).copied().unwrap_or_default();
+    let mut m = if render_meta.is_empty() {
+        SectionRenderMetadata::default()
+    } else {
+        render_meta.get(&coord).copied().unwrap_or_default()
+    };
     m.vis_bits = graph.vis_bits();
     Some(m)
 }
@@ -368,14 +376,16 @@ impl GpuRenderer {
                     cz: camera_section.2,
                 };
                 // The flood is view-independent by construction (see
-                // `meta`), so only the camera section and the world
-                // revision can change its answer — a camera rotation
-                // reuses `bfs_out` verbatim instead of re-flooding.
+                // `meta`) and reads only `section_graphs` +
+                // `section_render_meta`, so only the camera section and
+                // `cull_graph_revision` can change its answer — camera
+                // rotations and streaming GPU uploads reuse `bfs_out`
+                // verbatim instead of re-flooding.
                 let flood_key = (
                     camera_section.0,
                     camera_section.1,
                     camera_section.2,
-                    self.cull_world_revision,
+                    self.cull_graph_revision,
                 );
                 if self.cull_flood_key == Some(flood_key) {
                     self.cull_flood_reuses += 1;
