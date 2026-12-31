@@ -238,8 +238,8 @@ pub fn anvil_unpack_longs(data: &[i64], bits: u8, count: usize) -> Result<Vec<u6
 
 // ---------- blockstate <-> breg() state ids ----------
 
-/// One palette entry -> this registry's state id. Unknown blocks, properties or
-/// values (mods, newer saves) count toward `unknown` and decode as air — the
+// One palette entry -> this registry's state id. Unknown blocks, properties or
+// values (mods, newer saves) count toward `unknown` and decode as air — the
 // chunk still imports; only the unresolvable cells are lost.
 
 /// One component in the form `wz$a.a` writes: the JSON object `{"text": "..."}`
@@ -323,9 +323,9 @@ pub fn anvil_component_text(value: &str) -> String {
     text
 }
 
-/// One `Team.Visibility`/`Team.CollisionRule` field: a name from the vanilla table,
-/// or `always` when the key is absent or names nothing this release knows —
-/// vanilla's own default for every one of the four settings.
+// One `Team.Visibility`/`Team.CollisionRule` field: a name from the vanilla table,
+// or `always` when the key is absent or names nothing this release knows —
+// vanilla's own default for every one of the four settings.
 
 /// "true"/"false", integers as decimal strings.
 pub fn anvil_gamerule_string(is_bool: bool, value: i32) -> String {
@@ -336,8 +336,8 @@ pub fn anvil_gamerule_string(is_bool: bool, value: i32) -> String {
     }
 }
 
-/// Live `GameRules` compound from `command_gamerules()` + the eight atomic rules
-/// `gamerule_value` treats as authoritative.
+// Live `GameRules` compound from `command_gamerules()` + the eight atomic rules
+// `gamerule_value` treats as authoritative.
 
 pub const ANVIL_SCOREBOARD_DAT_NAME: &str = "scoreboard";
 /// `ScoreboardDisplaySlot`'s 19 entries.
@@ -382,16 +382,16 @@ pub fn anvil_window_chunks(ox: i32, oz: i32, n: i32) -> Vec<(i32, i32)> {
     chunks
 }
 
-/// Generate and export an explicit `n x n` chunk window (`[ox..ox+n) x [oz..oz+n)`)
-/// in `dim` into a vanilla Anvil world directory (`level.dat` + region `.mca`),
-/// merging into any existing region files at `out_dir` so multi-window captures
-/// (e.g. M2 worldgen parity proof) accumulate cleanly in one world directory.
-///
-/// The window is generated in full before anything is serialized, because a chunk's
-/// feature pass is what queues the leaf ticks and stages the authored block-entity
-/// payloads `anvil_window_drain` then drains: a captured chunk is the generated one
-/// after its queued ticks ran and its payloads materialized, exactly as a native
-/// server saves it.
+// Generate and export an explicit `n x n` chunk window (`[ox..ox+n) x [oz..oz+n)`)
+// in `dim` into a vanilla Anvil world directory (`level.dat` + region `.mca`),
+// merging into any existing region files at `out_dir` so multi-window captures
+// (e.g. M2 worldgen parity proof) accumulate cleanly in one world directory.
+//
+// The window is generated in full before anything is serialized, because a chunk's
+// feature pass is what queues the leaf ticks and stages the authored block-entity
+// payloads `anvil_window_drain` then drains: a captured chunk is the generated one
+// after its queued ticks ran and its payloads materialized, exactly as a native
+// server saves it.
 
 
 /// One JSON string literal — `level.dat` NBT values become `dimension/*.json`
@@ -676,6 +676,56 @@ pub fn codec_nbt_str_of_opt(t: &CodecNbt) -> Option<String> {
     codec_nbt_str_of(t)
 }
 
+/// `SignText`-shaped compound for one side of a sign.
+pub fn anvil_sign_side_core(
+    lines: &[String; 4],
+    filled: bool,
+    color: &str,
+    glow: bool,
+) -> CodecNbt {
+    let to_list = |values: Vec<String>| {
+        CodecNbt::List(8, values.iter().map(|v| codec_nbt_s(v)).collect())
+    };
+    codec_nbt_obj(&[
+        ("color", codec_nbt_s(color)),
+        ("has_glowing_text", CodecNbt::Byte(i8::from(glow))),
+        (
+            "messages",
+            to_list(if filled {
+                lines
+                    .iter()
+                    .map(|l| {
+                        let mut s = String::from("\"");
+                        for c in l.chars() {
+                            match c {
+                                '"' => s.push_str("\\\""),
+                                '\\' => s.push_str("\\\\"),
+                                c if (c as u32) < 0x20 => {
+                                    s.push_str(&format!("\\u{:04x}", c as u32))
+                                }
+                                c => s.push(c),
+                            }
+                        }
+                        s.push('"');
+                        s
+                    })
+                    .collect()
+            } else {
+                vec![String::new(), String::new(), String::new(), String::new()]
+            }),
+        ),
+    ])
+}
+
+/// A block-entity record's own `x`/`y`/`z` position.
+pub fn anvil_block_entity_pos_core(record: &CodecNbt) -> Option<(i32, i32, i32)> {
+    Some((
+        codec_nbt_i32(record, "x")?,
+        codec_nbt_i32(record, "y")?,
+        codec_nbt_i32(record, "z")?,
+    ))
+}
+
 #[cfg(test)]
 mod anvil_bit_packing_tests {
     use super::*;
@@ -732,54 +782,4 @@ mod anvil_bit_packing_tests {
         assert!(anvil_unpack_longs(&empty, 4, 1).is_err());
     }
 
-}
-
-/// `SignText`-shaped compound for one side of a sign.
-pub fn anvil_sign_side_core(
-    lines: &[String; 4],
-    filled: bool,
-    color: &str,
-    glow: bool,
-) -> CodecNbt {
-    let to_list = |values: Vec<String>| {
-        CodecNbt::List(8, values.iter().map(|v| codec_nbt_s(v)).collect())
-    };
-    codec_nbt_obj(&[
-        ("color", codec_nbt_s(color)),
-        ("has_glowing_text", CodecNbt::Byte(i8::from(glow))),
-        (
-            "messages",
-            to_list(if filled {
-                lines
-                    .iter()
-                    .map(|l| {
-                        let mut s = String::from("\"");
-                        for c in l.chars() {
-                            match c {
-                                '"' => s.push_str("\\\""),
-                                '\\' => s.push_str("\\\\"),
-                                c if (c as u32) < 0x20 => {
-                                    s.push_str(&format!("\\u{:04x}", c as u32))
-                                }
-                                c => s.push(c),
-                            }
-                        }
-                        s.push('"');
-                        s
-                    })
-                    .collect()
-            } else {
-                vec![String::new(), String::new(), String::new(), String::new()]
-            }),
-        ),
-    ])
-}
-
-/// A block-entity record's own `x`/`y`/`z` position.
-pub fn anvil_block_entity_pos_core(record: &CodecNbt) -> Option<(i32, i32, i32)> {
-    Some((
-        codec_nbt_i32(record, "x")?,
-        codec_nbt_i32(record, "y")?,
-        codec_nbt_i32(record, "z")?,
-    ))
 }

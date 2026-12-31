@@ -16,6 +16,8 @@ pub mod server_ops;
 pub mod server_reliability;
 pub mod tick_stats;
 pub mod voice_bridge;
+#[cfg(test)]
+pub(crate) use test_lock::world_guard;
 
 #[cfg(test)]
 mod test_lock {
@@ -25,5 +27,3 @@ mod test_lock {
         TEST_LOCK.lock_unpoison()
     }
 }
-#[cfg(test)]
-pub(crate) use test_lock::world_guard;

@@ -439,8 +439,7 @@
                 }
             }
             assert_eq!(
-                reg.get_prop(block_at_dim(DimId::Overworld, 101, 60, 100), "eye")
-                    .as_deref(),
+                reg.get_prop(block_at_dim(DimId::Overworld, 101, 60, 100), "eye"),
                 Some("true"),
                 "the clicked frame gained its eye"
             );
@@ -2039,7 +2038,7 @@
         assert!(try_tool_block_use(&me, dim, (500, 90, 500), 1, 0, 1, &place));
         let stripped = block_at_dim(dim, 500, 90, 500);
         assert_eq!(reg.name_of(stripped), "minecraft:stripped_oak_log");
-        assert_eq!(reg.get_prop(stripped, "axis").as_deref(), Some("x"));
+        assert_eq!(reg.get_prop(stripped, "axis"), Some("x"));
         // Hoe: grass_block -> farmland with air above.
         cells.set(501, 90, 500, reg.state_of("minecraft:grass_block", None));
         cells.set(501, 91, 500, reg.state_of("minecraft:air", None));

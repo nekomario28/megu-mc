@@ -1519,7 +1519,6 @@ fn dir_is_horizontal(dir: &str) -> bool {
 fn jigsaw_front_top(state: u32, reg: &BReg) -> (&'static str, &'static str) {
     let orient = reg.get_prop(state, "orientation");
     let (front, top) = orient
-        .as_deref()
         .and_then(|s| s.split_once('_'))
         .unwrap_or(("north", "up"));
     let norm = |d: &str| -> &'static str {
@@ -2882,7 +2881,7 @@ fn can_place_water_liquid(reg: &BReg, st: u32) -> bool {
     if !reg.has_prop(name, "waterlogged") {
         return false;
     }
-    if name.ends_with("_slab") && reg.get_prop(st, "type").as_deref() == Some("double") {
+    if name.ends_with("_slab") && reg.get_prop(st, "type") == Some("double") {
         return false;
     }
     true
@@ -4706,7 +4705,7 @@ pub mod jigsaw_structures {
             "knownShape=true must not run Block.updateFromNeighbourShapes and delete village crops"
         );
         assert_eq!(
-            reg.get_prop(ctx.get(0, 70, 0), "south").as_deref(),
+            reg.get_prop(ctx.get(0, 70, 0), "south"),
             Some("false"),
             "knownShape=true defers adjacent fence connection to chunk promotion"
         );
@@ -4717,13 +4716,13 @@ pub mod jigsaw_structures {
         let after = ctx.get(0, 70, 0);
         assert_eq!(reg.name_of(after), "minecraft:oak_fence");
         assert_eq!(
-            reg.get_prop(after, "south").as_deref(),
+            reg.get_prop(after, "south"),
             Some("true"),
             "promotion must connect the marked fence beside the jigsaw wall"
         );
-        assert_eq!(reg.get_prop(after, "west").as_deref(), Some("true"));
-        assert_eq!(reg.get_prop(after, "east").as_deref(), Some("false"));
-        assert_eq!(reg.get_prop(after, "north").as_deref(), Some("false"));
+        assert_eq!(reg.get_prop(after, "west"), Some("true"));
+        assert_eq!(reg.get_prop(after, "east"), Some("false"));
+        assert_eq!(reg.get_prop(after, "north"), Some("false"));
     }
 
     /// Bastion blast furnaces and village furnaces carry container `Items`, not a loot table.
@@ -4974,7 +4973,7 @@ pub mod jigsaw_structures {
         let marks = std::mem::take(&mut ctx.shape_marks);
         crate::structure_template::postprocess_shape_marks_with_states(&mut ctx, reg, &marks, &[]);
         assert_eq!(
-            reg.get_prop(ctx.get(0, 70, 0), "west").as_deref(),
+            reg.get_prop(ctx.get(0, 70, 0), "west"),
             Some("false"),
             "promotion must keep template iron_bars state unconnected to exterior stone"
         );

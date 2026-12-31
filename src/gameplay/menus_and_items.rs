@@ -2672,7 +2672,7 @@ fn hopper_state_facing(state: u32) -> Option<(HopperFacing, bool)> {
     if reg.name_of(state) != "minecraft:hopper" {
         return None;
     }
-    let facing = match reg.get_prop(state, "facing").as_deref()? {
+    let facing = match reg.get_prop(state, "facing")? {
         "down" => HopperFacing::Down,
         "north" => HopperFacing::North,
         "south" => HopperFacing::South,
@@ -2680,7 +2680,7 @@ fn hopper_state_facing(state: u32) -> Option<(HopperFacing, bool)> {
         "east" => HopperFacing::East,
         _ => return None,
     };
-    let enabled = reg.get_prop(state, "enabled").as_deref() != Some("false");
+    let enabled = reg.get_prop(state, "enabled") != Some("false");
     Some((facing, enabled))
 }
 
@@ -3420,7 +3420,7 @@ fn hopper_push_dim(dim: DimId, hx: i32, hy: i32, hz: i32, dst: BlockPos) -> bool
             return false;
         }
         if dst_name == "minecraft:jukebox" {
-            if reg.get_prop(dst_state, "has_record").as_deref() == Some("true") {
+            if reg.get_prop(dst_state, "has_record") == Some("true") {
                 return false;
             }
             return hopper_push_from_own_slots(source_pos, |stack| {
@@ -3737,7 +3737,7 @@ fn hopper_pull_dim(dim: DimId, hx: i32, hy: i32, hz: i32) -> bool {
         let src_state = block_at_dim(dim, src.0, src.1, src.2);
         let src_name = reg.name_of(src_state);
         if src_name == "minecraft:composter"
-            && reg.get_prop(src_state, "level").as_deref() == Some("8")
+            && reg.get_prop(src_state, "level") == Some("8")
         {
             if let Some(bone_meal) = cached_item_id!("bone_meal") {
                 if !hopper_insert_own_one(own_pos, bone_meal, Vec::new()) {
@@ -4658,7 +4658,7 @@ fn dispense_ignite(dim: DimId, pos: BlockPos) -> bool {
             || n == "minecraft:candle"
             || n.ends_with("_candle")
             || n.ends_with("_candle_cake"))
-            && reg.get_prop(state, "lit").as_deref() != Some("true")
+            && reg.get_prop(state, "lit") != Some("true")
     };
     if unlit(name) {
         let lit = reg.with_prop(state, "lit", "true");
@@ -4951,7 +4951,7 @@ fn dispense_bucket(dim: DimId, pos: BlockPos, item_name: &str) -> Option<i64> {
     };
     if let Some(fluid_name) = fluid {
         if fluid_name == "minecraft:water"
-            && reg.get_prop(target, "waterlogged").as_deref() == Some("false")
+            && reg.get_prop(target, "waterlogged") == Some("false")
         {
             if dim_ultrawarm(dim) {
                 evaporate_water_in_ultrawarm(dim, pos);
@@ -4982,7 +4982,7 @@ fn dispense_bucket(dim: DimId, pos: BlockPos, item_name: &str) -> Option<i64> {
         return cached_item_id!("bucket");
     }
     // Empty bucket: drain a waterlogged block or scoop a source fluid / powder snow.
-    if reg.get_prop(target, "waterlogged").as_deref() == Some("true") {
+    if reg.get_prop(target, "waterlogged") == Some("true") {
         let drained = reg.with_prop(target, "waterlogged", "false");
         if drained != target {
             set_block_dim(dim, pos.0, pos.1, pos.2, drained);
@@ -4990,7 +4990,7 @@ fn dispense_bucket(dim: DimId, pos: BlockPos, item_name: &str) -> Option<i64> {
             return cached_item_id!("water_bucket");
         }
     }
-    let is_source = reg.get_prop(target, "level").as_deref() == Some("0")
+    let is_source = reg.get_prop(target, "level") == Some("0")
         || matches!(target_name, "minecraft:water" | "minecraft:lava")
             && reg.get_prop(target, "level").is_none();
     let filled = match target_name {
@@ -5229,7 +5229,7 @@ fn dispense_glass_bottle(dim: DimId, front: BlockPos) -> Option<Stack> {
     let reg = breg()?;
     let target = block_at_dim(dim, front.0, front.1, front.2);
     if matches!(reg.name_of(target), "minecraft:beehive" | "minecraft:bee_nest")
-        && reg.get_prop(target, "honey_level").as_deref() == Some("5")
+        && reg.get_prop(target, "honey_level") == Some("5")
     {
         let next = reg.with_prop(target, "honey_level", "0");
         set_block_dim(dim, front.0, front.1, front.2, next);
@@ -5564,7 +5564,7 @@ fn dispense_minecart(dim: DimId, front: BlockPos, item_name: &str) -> bool {
     };
     let is_ascending = |st: u32| {
         matches!(
-            reg.get_prop(st, "shape").as_deref(),
+            reg.get_prop(st, "shape"),
             Some(
                 "ascending_east"
                     | "ascending_west"
@@ -6461,7 +6461,7 @@ fn drop_tick() {
             let cur_y = y.floor() as i32;
             let cur_state = block_at_dim(ddim, bx, cur_y, bz);
             let target_y = if reg.name_of(cur_state) == "minecraft:bubble_column" {
-                let drag_down = reg.get_prop(cur_state, "drag").as_deref() == Some("true");
+                let drag_down = reg.get_prop(cur_state, "drag") == Some("true");
                 if drag_down {
                     let next_y = y - 0.12;
                     let below_y = next_y.floor() as i32;
@@ -16259,7 +16259,6 @@ fn emit_block_entity_item((dim, x, y, z): DimBlockPos, item: BlockEntityItem) {
 fn crafter_front_offset(reg: &BReg, state: u32) -> BlockPos {
     match reg
         .get_prop(state, "orientation")
-        .as_deref()
         .and_then(|o| o.split('_').next())
     {
         Some("down") => (0, -1, 0),
@@ -16357,7 +16356,7 @@ fn live_entity_hit(c: &Client, (x, y, z): BlockPos) -> Option<(RsDir, [f64; 3])>
 
 fn live_bookshelf_slot(reg: &BReg, state: u32, hit: (RsDir, [f64; 3])) -> Option<usize> {
     let (face, [x, y, z]) = hit;
-    if reg.get_prop(state, "facing").as_deref() != Some(face.property()) {
+    if reg.get_prop(state, "facing") != Some(face.property()) {
         return None;
     }
     let horizontal = match face {
@@ -16395,7 +16394,7 @@ pub(crate) fn use_live_block_entity(
             return false;
         }
         if default_block_use && reg.name_of(state) == "minecraft:lectern"
-            && reg.get_prop(state, "has_book").as_deref() == Some("true")
+            && reg.get_prop(state, "has_book") == Some("true")
         {
             open_live_menu(c, Some(key), LiveMenu::Lectern);
             return true;
@@ -16421,7 +16420,7 @@ pub(crate) fn use_live_block_entity(
             };
             match entity {
                 BlockEntity::Campfire(fire)
-                    if reg.get_prop(state, "lit").as_deref() == Some("true") =>
+                    if reg.get_prop(state, "lit") == Some("true") =>
                 {
                     let placed = fire
                         .place(&mut held, |item| {
@@ -16798,6 +16797,7 @@ fn trial_spawner_convert_omen(client: &Arc<Client>) -> bool {
         .any(|eff| eff.id == trial)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn tick_live_trial_spawner(
     spawner: &mut TrialSpawner,
     reg: &BReg,
@@ -16811,8 +16811,8 @@ fn tick_live_trial_spawner(
     let property = "trial_spawner_state";
     let mut state = state;
     let mut phase = reg.get_prop(state, property);
-    if reg.get_prop(state, "ominous").as_deref() != Some("true")
-        && matches!(phase.as_deref(), Some("active" | "waiting_for_players"))
+    if reg.get_prop(state, "ominous") != Some("true")
+        && matches!(phase, Some("active" | "waiting_for_players"))
     {
         let center = [
             x as f64 + 0.5,
@@ -16857,7 +16857,7 @@ fn tick_live_trial_spawner(
     if DIFFICULTY.load(Ordering::Relaxed) == 0 || gamerule_live_value("doMobSpawning") == 0 {
         return state;
     }
-    let ominous = reg.get_prop(state, "ominous").as_deref() == Some("true");
+    let ominous = reg.get_prop(state, "ominous") == Some("true");
     spawner.ensure_spawn_data(ominous, world_rng::next_u64());
     let Some(spawn) = spawner.spawn_data.as_ref() else {
         return state;
@@ -16870,7 +16870,7 @@ fn tick_live_trial_spawner(
     else {
         return state;
     };
-    match phase.as_deref() {
+    match phase {
         Some("cooldown") if now < spawner.cooldown_ends_at => return state,
         Some("cooldown") => {
             spawner.registered_players.clear();
@@ -16900,7 +16900,7 @@ fn tick_live_trial_spawner(
     if spawner.registered_players.is_empty() {
         return reg.with_prop(state, property, "waiting_for_players");
     }
-    let ominous_active = reg.get_prop(state, "ominous").as_deref() == Some("true");
+    let ominous_active = reg.get_prop(state, "ominous") == Some("true");
     let (config, inherited_config) = spawner.configs(ominous_active);
     let config_number = |key| {
         config
@@ -17040,7 +17040,7 @@ pub(crate) fn tick_live_block_entities(players: &[Arc<Client>]) {
                 let mut items = Vec::new();
                 let mut pulse = None;
                 let mut event = None;
-                let lit = || reg.get_prop(state, "lit").as_deref() == Some("true");
+                let lit = || reg.get_prop(state, "lit") == Some("true");
                 for now in game_time..game_time + i64::from(GAME_TICKS_PER_TICK) {
                     match entity {
                         BlockEntity::Beacon(beacon) => {
@@ -19780,7 +19780,7 @@ pub(crate) fn comparator_analog_output_dim(dim: DimId, pos @ (x, y, z): BlockPos
     let name = reg.name_of(state);
     let path = name.rsplit_once(':').map_or(name, |(_, p)| p);
     if is_detector_rail_name(name) {
-        if reg.get_prop(state, "powered").as_deref() != Some("true") {
+        if reg.get_prop(state, "powered") != Some("true") {
             return Some(rs_comparator_signal(&RsAnalogSource::DetectorRail {
                 cart_signal: 0,
             }));
@@ -19865,7 +19865,7 @@ pub(crate) fn comparator_analog_output_dim(dim: DimId, pos @ (x, y, z): BlockPos
         }));
     }
     if matches!(path, "sculk_sensor" | "calibrated_sculk_sensor") {
-        let active = reg.get_prop(state, "sculk_sensor_phase").as_deref() == Some("active");
+        let active = reg.get_prop(state, "sculk_sensor_phase") == Some("active");
         let frequency = if active {
             sculk_sensor_frequencies()
                 .get(&(dim, x, y, z))
@@ -19885,11 +19885,11 @@ pub(crate) fn comparator_analog_output_dim(dim: DimId, pos @ (x, y, z): BlockPos
             return Some(rs_comparator_signal(&RsAnalogSource::Cake { bites }));
         }
         "end_portal_frame" => {
-            let eye = reg.get_prop(state, "eye").as_deref() == Some("true");
+            let eye = reg.get_prop(state, "eye") == Some("true");
             return Some(rs_comparator_signal(&RsAnalogSource::EndPortalFrame { eye }));
         }
         _ if path.ends_with("copper_bulb") => {
-            let lit = reg.get_prop(state, "lit").as_deref() == Some("true");
+            let lit = reg.get_prop(state, "lit") == Some("true");
             return Some(rs_comparator_signal(&RsAnalogSource::CopperBulb { lit }));
         }
         _ => {}
@@ -22154,7 +22154,7 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
         _ => -1,
     };
     let mut bag = c.inventory.lock_unpoison();
-    let (mut inventory, mut cursor) = {
+    let (inventory, cursor) = {
         let ClientInventory { inv, cursor } = &mut *bag;
         (inv, cursor)
     };
@@ -22195,7 +22195,7 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
         let creative = c.gm.get() == 1;
         let selected = c.held.get();
         let mut drop_item = |stack: Stack| throw_from_player(c, stack);
-        let fx = live_swap_clone_throw(c, session, slots, output_slot, &mut inventory, &mut cursor, slot, click, button, creative, selected, &mut drop_item);
+        let fx = live_swap_clone_throw(c, session, slots, output_slot, inventory, cursor, slot, click, button, creative, selected, &mut drop_item);
         offer_changed |= fx.offer;
         merchant_xp_orbs.extend(fx.merchant_xp_orbs);
         if let Some(s) = fx.merchant_sound { merchant_sound = Some(s); }
@@ -22207,7 +22207,7 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
         container_changed |= fx.container;
         if fx.horse.is_some() { horse_armor_sync = fx.horse; }
     } else if click == ClickType::PickupAll {
-        let fx = live_pickup_all_live(c, session, slots, output_slot, &mut inventory, &mut cursor, slot, button);
+        let fx = live_pickup_all_live(c, session, slots, output_slot, inventory, cursor, slot, button);
         offer_changed |= fx.offer;
         merchant_xp_orbs.extend(fx.merchant_xp_orbs);
         if let Some(s) = fx.merchant_sound { merchant_sound = Some(s); }
@@ -22235,7 +22235,7 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
                     && cursor.2 == result.2
                     && i64::from(cursor.1) + i64::from(result.1) <= stack_max_of(result))
         };
-        let take = live_take_result_raw(c, session, &inventory, click == ClickType::QuickMove, &mut receive);
+        let take = live_take_result_raw(c, session, inventory, click == ClickType::QuickMove, &mut receive);
         offer_changed |= take.offer;
         merchant_xp_orbs.extend(take.merchant_xp_orbs);
         if let Some(s) = take.merchant_sound { merchant_sound = Some(s); }
@@ -22258,11 +22258,11 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
             if let Some(entry) = store.brewing_stand_mut(anchor) {
                 let bottle_before = entry.menu.slots[slot as usize].clone();
                 brewing_changed = if click == ClickType::Pickup {
-                    entry.menu.click_slot(slot, button, &mut cursor)
+                    entry.menu.click_slot(slot, button, cursor)
                 } else {
                     let stack = &mut entry.menu.slots[slot as usize];
                     let before = stack.1;
-                    pickup_into_inventory(&mut inventory, c.held.get(), false, stack);
+                    pickup_into_inventory(inventory, c.held.get(), false, stack);
                     before != stack.1
                 };
                 // `CriteriaTriggers.BREWED_POTION`: a player taking a brewed
@@ -22290,18 +22290,18 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
                             .as_ref()
                             .and_then(BlockEntityItem::to_stack)
                             .is_some())
-                    && (cursor.1 == 0 || BlockEntityItem::from_stack(&cursor).is_some())
+                    && (cursor.1 == 0 || BlockEntityItem::from_stack(cursor).is_some())
                 {
                     let mut target = original
                         .as_ref()
                         .and_then(BlockEntityItem::to_stack)
                         .unwrap_or_default();
                     if click == ClickType::Pickup {
-                        let limit = stack_max_of(&cursor) as u8;
-                        click_live_input(&mut target, &mut cursor, button, limit);
+                        let limit = stack_max_of(cursor) as u8;
+                        click_live_input(&mut target, cursor, button, limit);
                     } else {
                         pickup_into_inventory(
-                            &mut inventory,
+                            inventory,
                             c.held.get(),
                             false,
                             &mut target,
@@ -22327,10 +22327,10 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
                 };
                 let before = target.clone();
                 if click == ClickType::Pickup {
-                    let limit = stack_max_of(&cursor) as u8;
-                    click_live_input(target, &mut cursor, button, limit);
+                    let limit = stack_max_of(cursor) as u8;
+                    click_live_input(target, cursor, button, limit);
                 } else {
-                    pickup_into_inventory(&mut inventory, selected, false, target);
+                    pickup_into_inventory(inventory, selected, false, target);
                 }
                 if target.1 < before.1 && click == ClickType::QuickMove {
                     container_taken = Some(before);
@@ -22348,7 +22348,7 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
             }
         } else if let LiveMenu::Horse { entity_id, is_llama } = session.menu {
             let selected = c.held.get();
-            let limit = live_input_limit(&session.menu, slot as usize, &cursor);
+            let limit = live_input_limit(&session.menu, slot as usize, cursor);
             if slot == 0 && !is_llama {
                 let mut target: Stack = if is_mob_saddled(entity_id) {
                     cached_item_id!("saddle").map_or_else(Stack::default, |id| (id, 1, Vec::new()))
@@ -22356,9 +22356,9 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
                     Stack::default()
                 };
                 if click == ClickType::Pickup {
-                    click_live_input(&mut target, &mut cursor, button, limit);
+                    click_live_input(&mut target, cursor, button, limit);
                 } else {
-                    pickup_into_inventory(&mut inventory, selected, false, &mut target);
+                    pickup_into_inventory(inventory, selected, false, &mut target);
                 }
                 let now_saddled = target.1 > 0;
                 {
@@ -22377,9 +22377,9 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
             } else if slot == 1 {
                 let mut target = live_wolf_body_armor(entity_id).unwrap_or_default();
                 if click == ClickType::Pickup {
-                    click_live_input(&mut target, &mut cursor, button, limit);
+                    click_live_input(&mut target, cursor, button, limit);
                 } else {
-                    pickup_into_inventory(&mut inventory, selected, false, &mut target);
+                    pickup_into_inventory(inventory, selected, false, &mut target);
                 }
                 {
                     let mut worn = wolf_body_armor();
@@ -22398,13 +22398,13 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
                 LiveMenu::Stonecutter(menu) => Some(menu.input.0),
                 _ => None,
             };
-            let limit = live_input_limit(&session.menu, slot as usize, &cursor);
+            let limit = live_input_limit(&session.menu, slot as usize, cursor);
             let mut inputs = session.menu.input_slots();
             let target = &mut inputs[slot as usize];
             if click == ClickType::Pickup {
-                click_live_input(target, &mut cursor, button, limit);
+                click_live_input(target, cursor, button, limit);
             } else {
-                pickup_into_inventory(&mut inventory, c.held.get(), false, target);
+                pickup_into_inventory(inventory, c.held.get(), false, target);
             }
             drop(inputs);
             if let (LiveMenu::Stonecutter(menu), Some(before)) =
@@ -22422,7 +22422,7 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
             _ => None,
         };
         if click == ClickType::Pickup {
-            click_slot(&mut inventory, &mut cursor, inv_slot, button);
+            click_slot(inventory, cursor, inv_slot, button);
         } else if let Some(mut source) = inventory.remove(&inv_slot) {
             let source_before = source.clone();
             let try_inputs = live_quick_move_try_inputs(&session.menu);
@@ -22520,7 +22520,7 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
                 } else {
                     LIVE_HOTBAR_SLOTS
                 };
-                move_item_stack_to(&mut inventory, &mut source, range, false);
+                move_item_stack_to(inventory, &mut source, range, false);
             }
             if source.1 != 0 {
                 inventory.insert(inv_slot, source);
@@ -22541,7 +22541,7 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
         // `throw_live_stack` reproduces.
         let count = if button == 0 { cursor.1 } else { 1 };
         throw_from_player(c, (cursor.0, count, cursor.2.clone()));
-        consume_menu_stack(&mut cursor, count);
+        consume_menu_stack(cursor, count);
     }
 
     drop(bag);
@@ -22640,7 +22640,7 @@ fn wear_live_anvil(dim: DimId, x: i32, y: i32, z: i32) -> bool {
     };
     let mut updated = reg.state_of(next, None);
     if let Some(facing) = reg.get_prop(state, "facing") {
-        updated = reg.with_prop(updated, "facing", &facing);
+        updated = reg.with_prop(updated, "facing", facing);
     }
     if set_block_if_dim(dim, x, y, z, updated, Some(state)) {
         note_block_update_dim(dim, x, y, z, updated);
@@ -22675,7 +22675,7 @@ fn live_menu_valid(c: &Client, session: &LiveMenuSession) -> bool {
     let state = block_at_dim(dim, x, y, z);
     if matches!(session.menu, LiveMenu::Lectern) {
         return reg.name_of(state) == "minecraft:lectern"
-            && reg.get_prop(state, "has_book").as_deref() == Some("true");
+            && reg.get_prop(state, "has_book") == Some("true");
     }
     if let LiveMenu::Container(menu) = session.menu {
         // `AbstractContainerMenu.stillValid`: the window is a view of this block
@@ -23929,7 +23929,7 @@ fn potion_effect_area_apply(
                 } else if (matches!(name, "minecraft:campfire" | "minecraft:soul_campfire")
                     || name.ends_with("candle")
                     || name.ends_with("candle_cake"))
-                    && reg.get_prop(state, "lit").as_deref() == Some("true")
+                    && reg.get_prop(state, "lit") == Some("true")
                 {
                     let doused = reg.with_prop(state, "lit", "false");
                     if set_block_if_dim(dim, cx, cy, cz, doused, Some(state)) {
@@ -24653,7 +24653,7 @@ fn place_on_water_block_name(item_name: &str) -> Option<&'static str> {
 /// directly beneath an air target cell.
 fn is_water_source_for_surface_place(reg: &BReg, below_state: u32, target_state: u32) -> bool {
     reg.name_of(below_state) == "minecraft:water"
-        && reg.get_prop(below_state, "level").as_deref() == Some("0")
+        && reg.get_prop(below_state, "level") == Some("0")
         && reg.is_air(target_state)
 }
 
@@ -24776,7 +24776,7 @@ fn bucket_pov_raycast(
 /// `#minecraft:candles` (`lit=false`), returning any extinguish sound.
 fn waterlog_block_state(reg: &BReg, state: u32) -> (u32, Option<&'static str>) {
     let mut wl = reg.with_prop(state, "waterlogged", "true");
-    if reg.get_prop(wl, "lit").as_deref() == Some("true") {
+    if reg.get_prop(wl, "lit") == Some("true") {
         if reg.in_tag(wl, "minecraft:campfires") {
             wl = reg.with_prop(wl, "lit", "false");
             return (wl, Some("entity.generic.extinguish_fire"));
@@ -24862,7 +24862,7 @@ fn try_use_bucket_air(me: &Arc<Client>, use_slot: i16, used_item: i64) -> bool {
                 (0, "lava_bucket", "item.bucket.fill_lava")
             } else if hit_name == "minecraft:powder_snow" {
                 (0, "powder_snow_bucket", "item.bucket.fill_powder_snow")
-            } else if reg.get_prop(hit.state, "waterlogged").as_deref() == Some("true") {
+            } else if reg.get_prop(hit.state, "waterlogged") == Some("true") {
                 (
                     reg.with_prop(hit.state, "waterlogged", "false"),
                     "water_bucket",
@@ -24895,7 +24895,7 @@ fn try_use_bucket_air(me: &Arc<Client>, use_slot: i16, used_item: i64) -> bool {
     let (hx, hy, hz) = hit.pos;
     let (nx, ny, nz) = hit.face_normal;
     let can_waterlog = is_water_like
-        && reg.get_prop(hit.state, "waterlogged").as_deref() == Some("false");
+        && reg.get_prop(hit.state, "waterlogged") == Some("false");
     let target = if can_waterlog || reg.is_replaceable(hit.state) {
         (hx, hy, hz)
     } else {
@@ -24923,7 +24923,7 @@ fn try_use_bucket_air(me: &Arc<Client>, use_slot: i16, used_item: i64) -> bool {
         return true;
     }
     let target_can_waterlog = is_water_like
-        && reg.get_prop(target_state, "waterlogged").as_deref() == Some("false");
+        && reg.get_prop(target_state, "waterlogged") == Some("false");
     let (placed_state, sound, extinguish_sound) = if target_can_waterlog {
         let (wl, ext) = waterlog_block_state(reg, target_state);
         let s = if mob_etype.is_some() {
@@ -28826,7 +28826,7 @@ mod f2_hopper_furnace_tests {
             assert!(f.burn_left > 0, "furnace must ignite once both fuel and input arrive");
         }
         assert_eq!(
-            reg.get_prop(block_at_dim(dim, furnace.0, furnace.1, furnace.2), "lit").as_deref(),
+            reg.get_prop(block_at_dim(dim, furnace.0, furnace.1, furnace.2), "lit"),
             Some("true"),
             "furnace block state must transition to lit=true"
         );
@@ -30699,7 +30699,7 @@ fn debug_stick_cycle(state: u32, comps: &Comps) -> Option<u32> {
     let mut values: Vec<String> = Vec::new();
     for candidate in DEBUG_STICK_PROP_VALUES {
         let ns = reg.with_prop(state, &prop, candidate);
-        if reg.get_prop(ns, &prop).as_deref() == Some(*candidate) {
+        if reg.get_prop(ns, &prop) == Some(*candidate) {
             values.push((*candidate).to_string());
         }
     }
@@ -31800,6 +31800,7 @@ fn firework_lifetime_game_ticks(flight: i64, first_roll: u64, second_roll: u64) 
 fn tick_elytra_firework_boosts(players: &[Arc<Client>]) {
     let mut finished = Vec::new();
     let mut updates = Vec::new();
+    #[allow(clippy::type_complexity)]
     let mut sends: Vec<(Arc<Client>, i32, [f64; 3], Vec<u8>)> = Vec::new();
     {
         let mut boosts = elytra_firework_boosts();
@@ -32874,7 +32875,7 @@ mod v1211_comp_tests {
 
         let reg = breg().unwrap();
         let base = reg.state_of("minecraft:furnace", None);
-        assert_eq!(reg.get_prop(base, "lit").as_deref(), Some("false"));
+        assert_eq!(reg.get_prop(base, "lit"), Some("false"));
         let mut payload = vi(1);
         comp_write_string(&mut payload, "lit");
         comp_write_string(&mut payload, "true");
@@ -32884,7 +32885,7 @@ mod v1211_comp_tests {
             vec![(COMP_BLOCK_STATE, payload)],
         );
         let resolved = item_block_state_override(&st, base);
-        assert_eq!(reg.get_prop(resolved, "lit").as_deref(), Some("true"));
+        assert_eq!(reg.get_prop(resolved, "lit"), Some("true"));
         // No component: the base state is untouched.
         assert_eq!(item_block_state_override(&(item("furnace"), 1, Vec::new()), base), base);
     }
@@ -40779,7 +40780,7 @@ mod w12_enchant_beacon_parity_tests {
         air_use_item(&client, 0, 1, Some(0), false);
         assert_eq!(reg.name_of(block_at_dim(dim, ax + 4, ay, az + 3)), "minecraft:water");
         assert_eq!(
-            reg.get_prop(block_at_dim(dim, ax + 4, ay, az + 3), "level").as_deref(),
+            reg.get_prop(block_at_dim(dim, ax + 4, ay, az + 3), "level"),
             Some("0")
         );
         assert_eq!(
@@ -40864,8 +40865,8 @@ mod w12_enchant_beacon_parity_tests {
             "false",
         );
         let (wl_cf, cf_sound) = waterlog_block_state(reg, campfire_lit);
-        assert_eq!(reg.get_prop(wl_cf, "waterlogged").as_deref(), Some("true"));
-        assert_eq!(reg.get_prop(wl_cf, "lit").as_deref(), Some("false"));
+        assert_eq!(reg.get_prop(wl_cf, "waterlogged"), Some("true"));
+        assert_eq!(reg.get_prop(wl_cf, "lit"), Some("false"));
         assert_eq!(cf_sound, Some("entity.generic.extinguish_fire"));
 
         let soul_lit = reg.with_prop(
@@ -40874,8 +40875,8 @@ mod w12_enchant_beacon_parity_tests {
             "false",
         );
         let (wl_soul, soul_sound) = waterlog_block_state(reg, soul_lit);
-        assert_eq!(reg.get_prop(wl_soul, "waterlogged").as_deref(), Some("true"));
-        assert_eq!(reg.get_prop(wl_soul, "lit").as_deref(), Some("false"));
+        assert_eq!(reg.get_prop(wl_soul, "waterlogged"), Some("true"));
+        assert_eq!(reg.get_prop(wl_soul, "lit"), Some("false"));
         assert_eq!(soul_sound, Some("entity.generic.extinguish_fire"));
 
         // Live bucket raycast on lit campfire waterlogs and extinguishes it.
@@ -40898,8 +40899,8 @@ mod w12_enchant_beacon_parity_tests {
             .insert(slot0, (water_bucket, 1, Vec::new()));
         air_use_item(&client, 0, 1, Some(0), false);
         let after = block_at_dim(dim, ax + 2, ay, az + 1);
-        assert_eq!(reg.get_prop(after, "waterlogged").as_deref(), Some("true"));
-        assert_eq!(reg.get_prop(after, "lit").as_deref(), Some("false"));
+        assert_eq!(reg.get_prop(after, "waterlogged"), Some("true"));
+        assert_eq!(reg.get_prop(after, "lit"), Some("false"));
         assert_eq!(
             client
                 .inv_guard()
@@ -41014,7 +41015,7 @@ fn set_bed_occupied(dim: DimId, bed: (i32, i32, i32), occupied: bool) {
         reg.get_prop(state, "part"),
         reg.get_prop(state, "facing"),
     ) {
-        if let Some((head, foot)) = bed_head_and_foot(bed.0, bed.1, bed.2, &part, &facing) {
+        if let Some((head, foot)) = bed_head_and_foot(bed.0, bed.1, bed.2, part, facing) {
             for (bx, by, bz) in [head, foot] {
                 let st = block_at_dim(dim, bx, by, bz);
                 if is_bed_state(st) {

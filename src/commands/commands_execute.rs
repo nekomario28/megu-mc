@@ -2790,7 +2790,7 @@ fn execute_block_data_live(dim: DimId, (x, y, z): BlockPos) -> Option<ExecTag> {
                     }
                 }
             } else if block_full_name.as_deref() == Some("minecraft:crafter")
-                && breg().and_then(|reg| reg.get_prop(state, "triggered")).as_deref()
+                && breg().and_then(|reg| reg.get_prop(state, "triggered"))
                     == Some("true")
             {
                 fields.insert(NbtString::text("triggered"), ExecTag::Int(1));
@@ -2842,7 +2842,7 @@ fn execute_block_data_live(dim: DimId, (x, y, z): BlockPos) -> Option<ExecTag> {
         if let Some(defaults) = vanilla_block_entity_defaults().get(full_name) {
             let mut fields = defaults.clone();
             if full_name == "minecraft:crafter"
-                && breg().and_then(|reg| reg.get_prop(state, "triggered")).as_deref()
+                && breg().and_then(|reg| reg.get_prop(state, "triggered"))
                     == Some("true")
             {
                 fields.insert(NbtString::text("triggered"), ExecTag::Int(1));
@@ -4639,7 +4639,7 @@ fn block_pred_match(st: u32, pred: &str) -> bool {
         .split(',')
         .filter(|p| !p.is_empty())
         .all(|p| match p.split_once('=') {
-            Some((key, value)) => reg.get_prop(st, key.trim()).as_deref() == Some(value.trim()),
+            Some((key, value)) => reg.get_prop(st, key.trim()) == Some(value.trim()),
             None => false,
         })
 }

@@ -288,7 +288,7 @@ impl<'a, W: RedstoneBlockWorld> RedstoneWorldAdapter<'a, W> {
         let name = self.reg.name_of(state);
         let path = name.rsplit_once(':').map_or(name, |(_, path)| path);
         let level = |key: &str| -> Option<u8> { self.reg.get_prop(state, key)?.parse().ok() };
-        let truthy = |key: &str| self.reg.get_prop(state, key).as_deref() == Some("true");
+        let truthy = |key: &str| self.reg.get_prop(state, key) == Some("true");
         let source = match path {
             "cake" => RsAnalogSource::Cake { bites: level("bites")? },
             "composter" => RsAnalogSource::Composter {
@@ -334,7 +334,7 @@ impl<'a, W: RedstoneBlockWorld> RedstoneWorldAdapter<'a, W> {
             }
             "detector_rail" => RsAnalogSource::DetectorRail { cart_signal: 0 },
             "sculk_sensor" | "calibrated_sculk_sensor" => RsAnalogSource::SculkSensor {
-                frequency: if self.reg.get_prop(state, "sculk_sensor_phase").as_deref()
+                frequency: if self.reg.get_prop(state, "sculk_sensor_phase")
                     == Some("active")
                 {
                     level("power").unwrap_or(0)

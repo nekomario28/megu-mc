@@ -9687,7 +9687,7 @@ fn set_command_minecart_activated(entity_id: i32, activated: bool) {
     }
 }
 
-/// Drop the minecart record when the entity dies.
+// Drop the minecart record when the entity dies.
 
 /// `minecraft:(chain_|repeating_)?command_block` — the three placed forms.
 pub(crate) fn command_block_name(name: &str) -> bool {
@@ -9716,7 +9716,7 @@ pub(crate) fn command_block_record_of(
         _ => return None,
     };
     rec.automatic = rec.mode == CommandBlockMode::Sequence;
-    rec.facing = match reg.get_prop(state, "facing").as_deref() {
+    rec.facing = match reg.get_prop(state, "facing") {
         Some("down") => CommandBlockFacing::Down,
         Some("north") => CommandBlockFacing::North,
         Some("south") => CommandBlockFacing::South,
@@ -9724,7 +9724,7 @@ pub(crate) fn command_block_record_of(
         Some("east") => CommandBlockFacing::East,
         _ => CommandBlockFacing::Up,
     };
-    rec.conditional = reg.get_prop(state, "conditional").as_deref() == Some("true");
+    rec.conditional = reg.get_prop(state, "conditional") == Some("true");
     Some(rec)
 }
 
@@ -9766,7 +9766,7 @@ pub(crate) fn command_minecart_tick() {
                 rail_updates.push((
                     *id,
                     reg.name_of(st) == "minecraft:activator_rail"
-                        && reg.get_prop(st, "powered").as_deref() == Some("true"),
+                        && reg.get_prop(st, "powered") == Some("true"),
                 ));
             }
         }

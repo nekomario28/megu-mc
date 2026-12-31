@@ -8,11 +8,11 @@
 // `lod_v1` packet. The `LOD1` frame layout is byte-for-byte the codec in
 // `client-app/src/lod.rs` (`encode_lod_v1` / `decode_lod_v1`).
 use super::*;
-/// Shared `megu:lod_v1` wire constants from `megu_proto::lod_v1`.
+/// Shared `megu:lod_v1` wire constants and codec types from `megu_proto::lod_v1`.
 pub(crate) use megu_proto::lod_v1::LOD_V1_CHANNEL;
 pub(crate) use megu_proto::lod_v1::{
-    LOD_RES_COARSE, LOD_RES_FINE, LOD_V1_CELL_BYTES, LOD_V1_HEADER, LOD_V1_MAGIC,
-    LOD_V1_REQ_BYTES, LOD_V1_REQ_MAGIC, LOD_V1_VERSION,
+    LOD_CELL_EMPTY, LOD_RES_COARSE, LOD_RES_FINE, LOD_V1_MAX_RANGE_CHUNKS, LOD_V1_REQ_BURST,
+    LOD_V1_REQ_BYTES, LOD_V1_REQ_MAGIC, LOD_V1_REQ_PER_SEC, LodCellV1,
 };
 
 /// Channel-name and payload caps on the C2S `0x12` body, the same bounds the
@@ -21,24 +21,17 @@ pub(crate) use megu_proto::lod_v1::{
 const LOD_V1_MAX_CHANNEL: usize = 256;
 const LOD_V1_MAX_PAYLOAD: usize = 32 * 1024;
 
-/// A requester may ask only for columns inside this Chebyshev chunk radius of
-/// its own chunk: distant requests force worldgen, and each in-range request
-/// runs up to 256 heightmap scans. 64 chunks already covers every sane LOD
-/// horizon; the original 128 multiplied the worst-case fan-out fourfold.
-pub(crate) const LOD_V1_MAX_RANGE_CHUNKS: i32 = 64;
-
 /// One `LOD1` answer costs up to 256 `lod_top_cell` scans (each possibly
 /// generating a chunk), so encoded frames are cached per
 /// `(dim, cx, cz, resolution)` and capped: the oldest entry is evicted once
 /// the cap is reached, and a block write in the chunk invalidates the frame.
 const LOD_V1_CACHE_CAP: usize = 2048;
 
-/// Per-connection `REQ1` budget: up to `LOD_V1_REQ_BURST` requests may burst,
-/// then the bucket refills at `LOD_V1_REQ_PER_SEC` per second. Requests over
-/// budget are dropped the same way malformed ones are — silently, and before
-/// any world scan runs.
-pub(crate) const LOD_V1_REQ_BURST: u32 = 16;
-const LOD_V1_REQ_PER_SEC: u32 = 8;
+/// Per-connection `REQ1` budget (`LOD_V1_REQ_BURST` / `LOD_V1_REQ_PER_SEC`)
+/// and request radius (`LOD_V1_MAX_RANGE_CHUNKS`) live in
+/// `megu_proto::lod_v1` so the client pacer and horizon clamp cannot drift
+/// from this gate. Requests over budget are dropped silently before any world
+/// scan runs.
 
 /// How many column scans ran (cache misses): the counter tests read to prove
 /// a cache hit skipped `encode_lod_v1_column`.
@@ -48,106 +41,20 @@ pub(crate) static LOD_V1_COLUMN_SCANS: AtomicU64 = AtomicU64::new(0);
 /// above-ground generated blocks before it gives up.
 const LOD_SCAN_ABOVE_SURFACE: i32 = 32;
 
-/// One wire cell of a `LOD1` frame. `top_y` is `i16::MIN` when the footprint
-/// holds no non-air block; `light` packs `(sky << 4) | block` nibbles.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct LodCellV1 {
-    pub(crate) state_id: u32,
-    pub(crate) tint: u32,
-    pub(crate) top_y: i16,
-    pub(crate) light: u8,
-}
-
-const LOD_CELL_EMPTY: LodCellV1 = LodCellV1 {
-    state_id: 0,
-    tint: 0,
-    top_y: i16::MIN,
-    light: 0,
-};
-
-/// Encode one column summary as a `LOD1` frame; `cells` must hold exactly
-/// `resolution * resolution` entries in x-fastest, z-major order, matching
-/// `client-app/src/lod.rs::encode_lod_v1` byte for byte.
+/// Encode one column summary as a `LOD1` frame via the shared
+/// `megu_proto::lod_v1` codec.
 pub(crate) fn encode_lod_v1(cx: i32, cz: i32, resolution: u8, cells: &[LodCellV1]) -> Option<Vec<u8>> {
-    if !matches!(resolution, LOD_RES_COARSE | LOD_RES_FINE) {
-        return None;
-    }
-    if cells.len() != usize::from(resolution) * usize::from(resolution) {
-        return None;
-    }
-    let mut frame = Vec::with_capacity(LOD_V1_HEADER + cells.len() * LOD_V1_CELL_BYTES);
-    frame.extend_from_slice(LOD_V1_MAGIC);
-    frame.push(LOD_V1_VERSION);
-    frame.push(resolution);
-    frame.extend_from_slice(&(cells.len() as u16).to_le_bytes());
-    frame.extend_from_slice(&cx.to_le_bytes());
-    frame.extend_from_slice(&cz.to_le_bytes());
-    for cell in cells {
-        frame.extend_from_slice(&cell.state_id.to_le_bytes());
-        frame.extend_from_slice(&cell.tint.to_le_bytes());
-        frame.extend_from_slice(&cell.top_y.to_le_bytes());
-        frame.push(cell.light);
-    }
-    Some(frame)
+    megu_proto::lod_v1::encode_lod_v1(cx, cz, resolution, cells).ok()
 }
 
-/// The decode direction of `LOD1`, for round-trip verification against the
-/// client codec's layout. Only the round-trip tests drive it.
+/// The decode direction of `LOD1`, delegating to `megu_proto::lod_v1` for
+/// round-trip verification in server tests.
 #[cfg(test)]
 pub(crate) mod lod_protocol_test_support {
-    use super::*;
+    pub(crate) use megu_proto::lod_v1::LodFrameV1;
 
-    /// A decoded `LOD1` frame.
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    pub(crate) struct LodFrameV1 {
-        pub(crate) cx: i32,
-        pub(crate) cz: i32,
-        pub(crate) resolution: u8,
-        pub(crate) cells: Vec<LodCellV1>,
-    }
-
-    /// Decode a `LOD1` frame with the same rejections as the client codec:
-    /// truncated, trailing bytes, wrong magic/version, bad resolution or a cell
-    /// count that does not match `resolution * resolution`.
     pub(crate) fn decode_lod_v1_frame(frame: &[u8]) -> Option<LodFrameV1> {
-        if frame.len() < LOD_V1_HEADER || !frame.starts_with(LOD_V1_MAGIC) {
-            return None;
-        }
-        if frame[4] != LOD_V1_VERSION {
-            return None;
-        }
-        let resolution = frame[5];
-        if !matches!(resolution, LOD_RES_COARSE | LOD_RES_FINE) {
-            return None;
-        }
-        let count = u16::from_le_bytes([frame[6], frame[7]]) as usize;
-        if count != usize::from(resolution) * usize::from(resolution) {
-            return None;
-        }
-        if frame.len() != LOD_V1_HEADER + count * LOD_V1_CELL_BYTES {
-            return None;
-        }
-        let cx = i32::from_le_bytes(frame[8..12].try_into().expect("header cx"));
-        let cz = i32::from_le_bytes(frame[12..16].try_into().expect("header cz"));
-        let mut cells = Vec::with_capacity(count);
-        let mut cursor = LOD_V1_HEADER;
-        for _ in 0..count {
-            cells.push(LodCellV1 {
-                state_id: u32::from_le_bytes(frame[cursor..cursor + 4].try_into().expect("state_id")),
-                tint: u32::from_le_bytes(frame[cursor + 4..cursor + 8].try_into().expect("tint")),
-                top_y: i16::from_le_bytes(
-                    frame[cursor + 8..cursor + 10].try_into().expect("top_y"),
-                ),
-                light: frame[cursor + 10],
-            });
-            cursor += LOD_V1_CELL_BYTES;
-        }
-        Some(LodFrameV1 {
-            cx,
-            cz,
-            resolution,
-            cells,
-        })
+        megu_proto::lod_v1::decode_lod_v1(frame).ok()
     }
 }
 
@@ -204,7 +111,7 @@ fn lod_top_cell(dim: DimId, x: i32, z: i32) -> LodCellV1 {
             return LodCellV1 {
                 state_id: state,
                 tint: lod_tint(state),
-                top_y: y.clamp(i32::from(i16::MIN) + 1, i32::from(i16::MAX)) as i16,
+                top_y: (y - dim.min_y()).clamp(0, i32::from(i16::MAX)) as i16,
                 light: if dim.has_skylight() { 0xf0 } else { 0 },
             };
         }
@@ -670,6 +577,7 @@ fn chunk_hash_c2s(client: &Client, payload: &[u8]) {
 mod lod_protocol_tests {
     use super::lod_protocol_test_support::decode_lod_v1_frame;
     use super::*;
+    use megu_proto::lod_v1::{LOD_V1_CELL_BYTES, LOD_V1_HEADER};
 
     fn cells_filled(n: usize, top_y: i16) -> Vec<LodCellV1> {
         (0..n)
@@ -690,7 +598,7 @@ mod lod_protocol_tests {
                 let frame = encode_lod_v1(cx, cz, resolution, &cells).expect("encodes");
                 assert_eq!(frame.len(), LOD_V1_HEADER + n * LOD_V1_CELL_BYTES);
                 assert_eq!(&frame[..4], b"LOD1");
-                assert_eq!(frame[4], LOD_V1_VERSION);
+                assert_eq!(frame[4], megu_proto::lod_v1::LOD_V1_VERSION);
                 assert_eq!(frame[5], resolution);
                 assert_eq!(
                     u16::from_le_bytes([frame[6], frame[7]]) as usize,
@@ -704,12 +612,49 @@ mod lod_protocol_tests {
                 assert_eq!(decoded.cells, cells);
             }
         }
-        // The empty-cell sentinel (top_y = i16::MIN) round-trips too.
+        // The empty-cell sentinel (top_y = -1) round-trips too.
         let cells = vec![LOD_CELL_EMPTY; 16];
         let frame = encode_lod_v1(-7, 9, LOD_RES_COARSE, &cells).unwrap();
         let decoded = decode_lod_v1_frame(&frame).unwrap();
         assert!(decoded.cells.iter().all(|c| *c == LOD_CELL_EMPTY));
-        assert_eq!(decoded.cells[0].top_y, i16::MIN);
+        assert_eq!(decoded.cells[0].top_y, -1);
+    }
+
+    /// Golden contract: exact wire bytes for a coarse frame at (-7, 9) whose
+    /// first cell is empty (top_y = -1) and whose remaining cells sit at
+    /// column-local top_y = 10. The byte string is fixed by hand from the
+    /// documented layout; never regenerate it from current encoder output —
+    /// a mismatch means the wire contract changed, not that this test is
+    /// stale. The client codec must decode these same bytes identically.
+    #[test]
+    fn lod_v1_golden_frame_bytes() {
+        const GOLDEN: &[u8] = &[
+            0x4c, 0x4f, 0x44, 0x31, 0x01, 0x04, 0x10, 0x00, 0xf9, 0xff, 0xff, 0xff, 0x09, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0x00, 0x00, 0x00, 0xed, 0xfe, 0xff,
+            0x00, 0xff, 0x00, 0x0a, 0x00, 0xf0, 0x01, 0x00, 0xed, 0xfe, 0xff, 0x00, 0xff, 0x00, 0x0a, 0x00,
+            0xf0, 0x02, 0x00, 0xed, 0xfe, 0xff, 0x00, 0xff, 0x00, 0x0a, 0x00, 0xf0, 0x03, 0x00, 0xed, 0xfe,
+            0xff, 0x00, 0xff, 0x00, 0x0a, 0x00, 0xf0, 0x04, 0x00, 0xed, 0xfe, 0xff, 0x00, 0xff, 0x00, 0x0a,
+            0x00, 0xf0, 0x05, 0x00, 0xed, 0xfe, 0xff, 0x00, 0xff, 0x00, 0x0a, 0x00, 0xf0, 0x06, 0x00, 0xed,
+            0xfe, 0xff, 0x00, 0xff, 0x00, 0x0a, 0x00, 0xf0, 0x07, 0x00, 0xed, 0xfe, 0xff, 0x00, 0xff, 0x00,
+            0x0a, 0x00, 0xf0, 0x08, 0x00, 0xed, 0xfe, 0xff, 0x00, 0xff, 0x00, 0x0a, 0x00, 0xf0, 0x09, 0x00,
+            0xed, 0xfe, 0xff, 0x00, 0xff, 0x00, 0x0a, 0x00, 0xf0, 0x0a, 0x00, 0xed, 0xfe, 0xff, 0x00, 0xff,
+            0x00, 0x0a, 0x00, 0xf0, 0x0b, 0x00, 0xed, 0xfe, 0xff, 0x00, 0xff, 0x00, 0x0a, 0x00, 0xf0, 0x0c,
+            0x00, 0xed, 0xfe, 0xff, 0x00, 0xff, 0x00, 0x0a, 0x00, 0xf0, 0x0d, 0x00, 0xed, 0xfe, 0xff, 0x00,
+            0xff, 0x00, 0x0a, 0x00, 0xf0, 0x0e, 0x00, 0xed, 0xfe, 0xff, 0x00, 0xff, 0x00, 0x0a, 0x00, 0xf0,
+        ];
+        let mut cells = vec![LOD_CELL_EMPTY];
+        cells.extend((0..15).map(|i| LodCellV1 {
+            state_id: 0xfeed_0000 + i as u32,
+            tint: 0x00ff_00ff,
+            top_y: 10,
+            light: 0xf0,
+        }));
+        let frame = encode_lod_v1(-7, 9, LOD_RES_COARSE, &cells).expect("encodes");
+        assert_eq!(frame.as_slice(), GOLDEN);
+        let decoded = decode_lod_v1_frame(GOLDEN).expect("golden decodes");
+        assert_eq!((decoded.cx, decoded.cz, decoded.resolution), (-7, 9, LOD_RES_COARSE));
+        assert_eq!(decoded.cells, cells);
+        assert_eq!(decoded.cells[0].top_y, -1, "empty sentinel");
     }
 
     #[test]
@@ -830,16 +775,18 @@ mod lod_protocol_tests {
             assert!(bucket.take(base), "burst token available");
         }
         assert!(!bucket.take(base), "burst exhausted");
-        // 500ms at 8/sec refills 4 tokens.
+        // Half a second refills half the per-second rate.
+        let half_sec = LOD_V1_REQ_PER_SEC / 2;
+        assert_eq!(half_sec * 2, LOD_V1_REQ_PER_SEC, "rate must be even");
         let t = base + Duration::from_millis(500);
-        for _ in 0..4 {
+        for _ in 0..half_sec {
             assert!(bucket.take(t));
         }
         assert!(!bucket.take(t));
         // `last` advanced by exactly the granted tokens' worth of time, so
-        // sub-token remainders keep accruing: another 500ms grants 4 more.
+        // sub-token remainders keep accruing: another 500ms grants the same.
         let t2 = t + Duration::from_millis(500);
-        for _ in 0..4 {
+        for _ in 0..half_sec {
             assert!(bucket.take(t2));
         }
         assert!(!bucket.take(t2));
@@ -853,13 +800,34 @@ mod lod_protocol_tests {
     }
 
     #[test]
+    fn lod_v1_bucket_absorbs_aligned_client_pacer() {
+        // The client starts with LOD_V1_REQ_BURST / 2 tokens and refills at
+        // LOD_V1_REQ_PER_SEC. Even with its whole burst arriving in one
+        // instant, the server bucket must not drop a legitimate request.
+        let base = Instant::now();
+        let mut bucket = LodV1Bucket {
+            tokens: LOD_V1_REQ_BURST,
+            last: base,
+        };
+        let client_burst = LOD_V1_REQ_BURST / 2;
+        for _ in 0..client_burst {
+            assert!(bucket.take(base), "client burst fits server bucket");
+        }
+        let step_ms = 1000 / u64::from(LOD_V1_REQ_PER_SEC);
+        for i in 1..=LOD_V1_REQ_PER_SEC {
+            let now = base + Duration::from_millis(u64::from(i) * step_ms);
+            assert!(bucket.take(now), "paced client request {i} must not drop");
+        }
+    }
+
+    #[test]
     fn lod_v1_rate_take_isolates_connections_and_recovers() {
         let eid = 0x10d01i32;
         let base = Instant::now();
         for i in 0..LOD_V1_REQ_BURST {
-            assert!(lod_v1_rate_take(eid, base + Duration::from_millis(i as u64)), "burst {i}");
+            assert!(lod_v1_rate_take(eid, base), "burst {i}");
         }
-        assert!(!lod_v1_rate_take(eid, base + Duration::from_millis(100)));
+        assert!(!lod_v1_rate_take(eid, base + Duration::from_millis(1)));
         // One second later the bucket refilled at the per-second rate.
         let later = base + Duration::from_secs(1);
         let mut granted = 0;
@@ -873,8 +841,9 @@ mod lod_protocol_tests {
         // Disconnect sweeps the bucket: a reconnect starts with a full burst.
         lod_v1_forget(eid);
         for i in 0..LOD_V1_REQ_BURST {
-            assert!(lod_v1_rate_take(eid, later + Duration::from_millis(i as u64)));
+            assert!(lod_v1_rate_take(eid, later), "reconnect burst {i}");
         }
+        assert!(!lod_v1_rate_take(eid, later));
         lod_v1_forget(eid);
     }
 

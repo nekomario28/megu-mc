@@ -1025,9 +1025,9 @@ mod df_portable_tests {
             for y in [-64, -61, 0, 63, 319] {
                 for x in [0, 4, 8, 12] {
                     let v = trilinear_x4_portable(&cells, &cc, x, y, z).unwrap();
-                    for k in 0..4 {
+                    for (k, &val) in v.iter().enumerate() {
                         assert_eq!(
-                            v[k].to_bits(),
+                            val.to_bits(),
                             trilinear(&cells, &cc, x + k as i32, y, z).to_bits()
                         );
                     }

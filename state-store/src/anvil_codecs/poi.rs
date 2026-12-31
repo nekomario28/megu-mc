@@ -342,7 +342,7 @@ where
 
 /// Merge the live POI export into `poi/r.<rx>.<rz>.mca` files and return
 /// `(files_written, records_written, stored_keys)`.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn anvil_write_poi_regions_core<D, R, C, M>(
     out_dir: &Path,
     data_version: i32,

@@ -494,7 +494,7 @@ mod main_rs_ops_tests {
         power_lightning_rod(DimId::Overworld, x, y, z);
         let struck = overlay_block_dim(DimId::Overworld, x, y, z).expect("the rod cell is live");
         assert_eq!(
-            reg.get_prop(struck, "powered").as_deref(),
+            reg.get_prop(struck, "powered"),
             Some("true"),
             "a rod that takes the bolt is POWERED"
         );
@@ -508,7 +508,7 @@ mod main_rs_ops_tests {
         scheduled_block_tick();
         let still = overlay_block_dim(DimId::Overworld, x, y, z).expect("the rod cell is live");
         assert_eq!(
-            reg.get_prop(still, "powered").as_deref(),
+            reg.get_prop(still, "powered"),
             Some("true"),
             "the release is 8 game ticks out, not immediate"
         );
@@ -517,7 +517,7 @@ mod main_rs_ops_tests {
         scheduled_block_tick();
         let released = overlay_block_dim(DimId::Overworld, x, y, z).expect("the rod cell is live");
         assert_eq!(
-            reg.get_prop(released, "powered").as_deref(),
+            reg.get_prop(released, "powered"),
             Some("false"),
             "LightningRodBlock.tick clears POWERED"
         );
@@ -1213,7 +1213,7 @@ mod w10_root_parity_main_tests {
         };
         let writes = placement_states(reg, "oak_stairs", &ctx_src).expect("stairs placement");
         assert_eq!(
-            reg.get_prop(writes[0].1, "waterlogged").as_deref(),
+            reg.get_prop(writes[0].1, "waterlogged"),
             Some("true"),
             "waterloggable blocks placed into source water must be waterlogged"
         );
@@ -1225,7 +1225,7 @@ mod w10_root_parity_main_tests {
         let writes_flow =
             placement_states(reg, "oak_stairs", &ctx_flow).expect("stairs placement in flow");
         assert_eq!(
-            reg.get_prop(writes_flow[0].1, "waterlogged").as_deref(),
+            reg.get_prop(writes_flow[0].1, "waterlogged"),
             Some("false"),
             "flowing water must not waterlog placed blocks"
         );
@@ -1292,7 +1292,7 @@ mod w10_root_parity_main_tests {
             .1;
         assert_eq!(reg.name_of(banner), "minecraft:white_wall_banner");
         assert_eq!(
-            reg.get_prop(banner, "facing").as_deref(),
+            reg.get_prop(banner, "facing"),
             Some("east"),
             "a wall banner faces the face it was clicked against"
         );
@@ -1305,9 +1305,9 @@ mod w10_root_parity_main_tests {
             .expect("wall hanging sign placement")[0]
             .1;
         assert_eq!(reg.name_of(hanging), "minecraft:oak_wall_hanging_sign");
-        assert_eq!(reg.get_prop(hanging, "facing").as_deref(), Some("east"));
+        assert_eq!(reg.get_prop(hanging, "facing"), Some("east"));
         assert_eq!(
-            reg.get_prop(hanging, "waterlogged").as_deref(),
+            reg.get_prop(hanging, "waterlogged"),
             Some("false"),
             "the ceiling block's `waterlogged` is carried by the wall twin too"
         );
@@ -1322,7 +1322,7 @@ mod w10_root_parity_main_tests {
         .1;
         assert_eq!(reg.name_of(floor), "minecraft:white_banner");
         assert_eq!(
-            reg.get_prop(floor, "rotation").as_deref(),
+            reg.get_prop(floor, "rotation"),
             Some("4"),
             "yaw 90 is rotation 4"
         );
@@ -1415,13 +1415,13 @@ mod w10_root_parity_main_tests {
         let dripstone = reg.state_of("minecraft:pointed_dripstone", None);
         let wet_drip = falling_land_state(reg, dripstone, water_src);
         assert_eq!(
-            reg.get_prop(wet_drip, "waterlogged").as_deref(),
+            reg.get_prop(wet_drip, "waterlogged"),
             Some("true"),
             "pointed_dripstone landing in source water must become waterlogged"
         );
         let dry_drip = falling_land_state(reg, dripstone, water_flow);
         assert_eq!(
-            reg.get_prop(dry_drip, "waterlogged").as_deref(),
+            reg.get_prop(dry_drip, "waterlogged"),
             Some("false"),
             "pointed_dripstone landing in flowing water must stay dry"
         );
@@ -1505,7 +1505,7 @@ mod w10_root_parity_main_tests {
             }
             let wire_state = block_at_dim(dim, ax + 2, ay, az);
             assert_eq!(
-                reg.get_prop(wire_state, "power").as_deref(),
+                reg.get_prop(wire_state, "power"),
                 Some(want_power),
                 "respawn_anchor charges={charges} must drive wire power={want_power}"
             );
@@ -1579,9 +1579,9 @@ mod w10_root_parity_main_tests {
 
         assert!(ok0 && ok1, "packet-hit bookshelf clicks must succeed");
         assert_eq!(count1, 3, "inserting one book must decrement stack 4 -> 3");
-        assert_eq!(reg.get_prop(st1, "slot_0_occupied").as_deref(), Some("true"));
+        assert_eq!(reg.get_prop(st1, "slot_0_occupied"), Some("true"));
         assert_eq!(sig1, Some(1), "slot 0 interaction must report comparator signal 1");
-        assert_eq!(reg.get_prop(st2, "slot_1_occupied").as_deref(), Some("true"));
+        assert_eq!(reg.get_prop(st2, "slot_1_occupied"), Some("true"));
         assert_eq!(sig2, Some(2), "slot 1 interaction must report comparator signal 2");
     }
 

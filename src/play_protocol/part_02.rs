@@ -1739,7 +1739,7 @@ fn live_slot_update<R>(
     if idx >= slots as usize { return None; }
     let anchor = session.anchor;
     let mut inputs = session.menu.input_slots();
-    if let Some(target) = inputs.get_mut(idx) { let (_, r) = f(&mut **target); return Some(r); }
+    if let Some(target) = inputs.get_mut(idx) { let (_, r) = f(target); return Some(r); }
     drop(inputs);
     match &mut session.menu {
         LiveMenu::Brewing => {
@@ -2029,6 +2029,7 @@ fn live_window_stack(
     if slot < slots { return live_slot_stack(session, slot, slots); }
     None
 }
+#[allow(clippy::too_many_arguments)]
 fn live_quick_craft(
     c: &Client, session: &mut LiveMenuSession, inventory: &mut SlotMap,
     cursor: &mut Stack, slot: i16, button: i8, slots: i16, output: i16,
@@ -2097,6 +2098,7 @@ fn live_quick_craft(
     *cursor = if remaining > 0 { (copy.0, remaining.min(255) as u8, copy.2.clone()) } else { (0, 0, Vec::new()) };
     fx
 }
+#[allow(clippy::too_many_arguments)]
 fn live_swap_clone_throw(
     c: &Client, session: &mut LiveMenuSession, slots: i16, output: i16,
     inventory: &mut SlotMap, cursor: &mut Stack, slot: i16,
@@ -2166,6 +2168,7 @@ fn live_swap_clone_throw(
     });
     fx
 }
+#[allow(clippy::too_many_arguments)]
 fn live_pickup_all_live(
     c: &Client, session: &mut LiveMenuSession, slots: i16, output: i16,
     inventory: &mut SlotMap, cursor: &mut Stack, slot: i16, button: i8,

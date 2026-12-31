@@ -527,15 +527,15 @@ pub(crate) fn ac_effective_speed_allowance(
         .effective_speed_allowance(base_max_speed, tick_ms, player_rtt_ms)
 }
 
-/// Server-measured round-trip per player, keyed by entity id. Populated by
-/// `ac_note_player_rtt_ms` (keepalive wiring); absent means quiet, not zero-lat.
+// Server-measured round-trip per player, keyed by entity id. Populated by
+// `ac_note_player_rtt_ms` (keepalive wiring); absent means quiet, not zero-lat.
 
 /// Record a player's measured round-trip (ms) for lag compensation.
 pub(crate) fn ac_note_player_rtt_ms(eid: i32, rtt_ms: u32) {
     ac_rtts().insert(eid, rtt_ms);
 }
 
-/// Maximum extra `burst_ticks` granted for client-reported KeepAlive RTT.
+// Maximum extra `burst_ticks` granted for client-reported KeepAlive RTT.
 
 pub(crate) fn ac_player_rtt_ms(eid: i32) -> u32 {
     ac_rtts()
@@ -1508,9 +1508,9 @@ mod anticheat_unit_tests {
         ops2_reset_lag();
     }
 
-    /// End to end through the token bucket: a legit player whose movement
-    /// clumped during a spike is absorbed by the widened envelope instead of
-    /// rubber-banding, while a sustained speed-hacker still drains the capped
+    // End to end through the token bucket: a legit player whose movement
+    // clumped during a spike is absorbed by the widened envelope instead of
+    // rubber-banding, while a sustained speed-hacker still drains the capped
 
     /// Build an unnamed-compound NBT payload the way a component carries it.
     fn ops5_nbt_compound(entries: &[(&str, crate::nbt::Tag)]) -> Vec<u8> {

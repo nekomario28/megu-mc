@@ -447,7 +447,7 @@ mod tests {
                                 axis
                             };
                             assert_eq!(
-                                reg.get_prop(transformed, "axis").as_deref(),
+                                reg.get_prop(transformed, "axis"),
                                 Some(expected)
                             );
                         }
@@ -482,7 +482,7 @@ mod tests {
                     if family == 0
                         && matches!(mirror, Mirror::FrontBack)
                         && matches!(rotation, Rotation::Clockwise90 | Rotation::Counterclockwise90)
-                        && reg.get_prop(state_id, "shape").as_deref() != Some("straight")
+                        && reg.get_prop(state_id, "shape") != Some("straight")
                     {
                         assert_eq!(
                             reg.get_prop(restored, "facing"),

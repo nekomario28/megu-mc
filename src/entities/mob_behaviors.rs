@@ -5690,7 +5690,7 @@ fn tick_incubation(
 // so the live `on_random_tick_dim` driver in `main.rs` runs the model for
 // every in-world egg.
 
-/// Per-block incubation progress, keyed like the block-entity registry.
+// Per-block incubation progress, keyed like the block-entity registry.
 
 /// The substrate observation an egg block sits on: sand-family below maps to
 /// `SandNight`, moss to `MossBlock`; anything else is a plain custom tag that
@@ -5906,8 +5906,8 @@ pub(crate) fn note_bred_pet_fields(mob: &Mob, mate: &Mob, baby: &Mob) {
 /// evicted pregnancy simply never lays its `frogspawn`.
 pub(crate) const MAX_FROG_PREGNANCY_ROWS: usize = 65_536;
 
-/// `Frog`'s `IS_PREGNANT` (`ccs.Y`) brain memory as an eid set — written by
-/// `Frog.spawnChildFromBreeding`, erased by [`live_frog_lay_step`].
+// `Frog`'s `IS_PREGNANT` (`ccs.Y`) brain memory as an eid set — written by
+// `Frog.spawnChildFromBreeding`, erased by [`live_frog_lay_step`].
 
 /// `TryLaySpawnOnWaterNearLand` (`byh`): a pregnant frog out of water and on
 /// the ground scans the horizontal neighbours of `blockPosition().below()`

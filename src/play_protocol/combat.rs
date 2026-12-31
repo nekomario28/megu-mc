@@ -807,8 +807,8 @@ fn try_feed_equine(me: &Arc<Client>, target: i32, hand_slot: i16) -> bool {
             false
         }
     };
-    if love_food && tamed {
-        if mob
+    if love_food && tamed
+        && mob
             .love
             .compare_exchange(0, ANIMAL_LOVE_TICKS, Ordering::Relaxed, Ordering::Relaxed)
             .is_ok()
@@ -816,7 +816,6 @@ fn try_feed_equine(me: &Arc<Client>, target: i32, hand_slot: i16) -> bool {
             used = true;
             broadcast_seen(target, |_| (0x1f, entity_event_pkt(target, 18)));
         }
-    }
     if !used {
         return false;
     }

@@ -3805,7 +3805,7 @@ fn spc_kind(reg: &BReg, st: u32) -> SpcKind {
 }
 
 fn spc_has_face(reg: &BReg, st: u32, d: u8) -> bool {
-    reg.get_prop(st, multiface_property(d)).as_deref() == Some("true")
+    reg.get_prop(st, multiface_property(d)) == Some("true")
 }
 
 /// `MultifaceBlock.pack(Collection<Direction>)` as the 6-bit face mask (`dmu$a` stores it).
@@ -9090,7 +9090,7 @@ fn multiface_property(d: u8) -> &'static str {
 fn multiface_state(ctx: &mut FC, reg: &BReg, p: (i32, i32, i32), name: &str, d: u8) -> Option<u32> {
     let cur = ctx.get(p.0, p.1, p.2);
     if reg.name_of(cur) == name
-        && reg.get_prop(cur, multiface_property(d)).as_deref() == Some("true")
+        && reg.get_prop(cur, multiface_property(d)) == Some("true")
     {
         return None;
     }
@@ -9119,7 +9119,7 @@ fn multiface_state_cfg(
 ) -> Option<u32> {
     let cur = ctx.get(p.0, p.1, p.2);
     let is_self = reg.block_id_of(cur) == Some(cfg.block_id);
-    if is_self && reg.get_prop(cur, multiface_property(d)).as_deref() == Some("true") {
+    if is_self && reg.get_prop(cur, multiface_property(d)) == Some("true") {
         return None;
     }
     let support = multiface_relative(p, d);
@@ -9148,7 +9148,7 @@ fn multiface_spread(
     feature_util_shuffle(&mut dirs, rng);
     for to in dirs {
         if to / 2 == from / 2
-            || reg.get_prop(state, multiface_property(to)).as_deref() == Some("true")
+            || reg.get_prop(state, multiface_property(to)) == Some("true")
         {
             continue;
         }
@@ -15875,7 +15875,7 @@ mod mark_above_tests {
             "minecraft:water",
             "promotion must tick unprefetched MARK_FILL fluid source (-2851,22,2846)"
         );
-        assert_eq!(reg.get_prop(below, "level").as_deref(), Some("8"));
+        assert_eq!(reg.get_prop(below, "level"), Some("8"));
         assert!(
             ctx.g.take_shape_marks(-179, 177).is_empty(),
             "promotion marks must be consumed once"
@@ -17678,7 +17678,7 @@ mod wg_terrain_fix_carver_tests {
         // A water cell becomes the configured water state with `WATERLOGGED=true` set on it.
         assert_eq!(br.name_of(ids.states[DebugIds::WATER]), "minecraft:candle");
         assert_eq!(
-            br.get_prop(ids.states[DebugIds::WATER], "waterlogged").as_deref(),
+            br.get_prop(ids.states[DebugIds::WATER], "waterlogged"),
             Some("true"),
             "mapDebugState sets the waterlogged property on the substituted water state"
         );

@@ -472,9 +472,7 @@ fn vanilla_sprint_jump_and_blue_ice_prediction_never_triggers_rubberband() {
         let (mut vx, mut vy, mut y) = (0.0_f64, 0.0_f64, 0.0_f64);
         let (mut on_ground, mut no_jump_delay) = (true, 0_u32);
         for tick in 0..200 {
-            if no_jump_delay > 0 {
-                no_jump_delay -= 1;
-            }
+            no_jump_delay = no_jump_delay.saturating_sub(1);
             let started_on_ground = on_ground;
             if on_ground && no_jump_delay == 0 {
                 vy = 0.42;

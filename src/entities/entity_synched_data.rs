@@ -103,15 +103,15 @@ pub(crate) struct MobMetaRolls {
 pub(crate) const MAX_SPAWN_ROLL_ROWS: usize = 65_536;
 
 
-/// Registry id of the painting a placed `Mob` carries. `place_painting`
-/// chooses the variant before `insert_live_mob_entity` allocates the eid, so
-/// the id is recorded against the eid there.
+// Registry id of the painting a placed `Mob` carries. `place_painting`
+// chooses the variant before `insert_live_mob_entity` allocates the eid, so
+// the id is recorded against the eid there.
 
-/// Per-eid `Mob.canPickUpLoot`. Vanilla stores a boolean on the mob itself:
-/// the zombie and skeleton `finalizeSpawn` chains roll it once, constructors of
-/// the always-on types set it, and later pickup/conversion paths can mutate it.
-/// It is deliberately separate from [`MobMetaRolls`], whose entries are variant
-/// rolls rather than mutable living-entity state.
+// Per-eid `Mob.canPickUpLoot`. Vanilla stores a boolean on the mob itself:
+// the zombie and skeleton `finalizeSpawn` chains roll it once, constructors of
+// the always-on types set it, and later pickup/conversion paths can mutate it.
+// It is deliberately separate from [`MobMetaRolls`], whose entries are variant
+// rolls rather than mutable living-entity state.
 
 /// Whether the pickup boolean has already been written, either by the
 /// finalizeSpawn roll or by a later `setCanPickUpLoot` mutation. The write
@@ -137,7 +137,7 @@ pub(crate) fn mob_spawn_pick_up_loot(eid: i32) -> bool {
         .unwrap_or(false)
 }
 
-/// Drop the per-eid `canPickUpLoot` row when its entity leaves the world.
+// Drop the per-eid `canPickUpLoot` row when its entity leaves the world.
 
 /// The jar-extracted `can_pick_up_loot_site` policy for one entity type. This
 /// is the data distinction the pickup pass needs: `always` is a type-level true,
@@ -158,8 +158,8 @@ pub(crate) fn note_painting_variant(eid: i32, registry_id: u32) {
         .insert(eid, registry_id);
 }
 
-/// Drop every per-eid spawn-roll memo when the mob leaves the world — the
-/// same lifecycle `live_mob_ages`/`sheared` follow in `remove_live_mob`.
+// Drop every per-eid spawn-roll memo when the mob leaves the world — the
+// same lifecycle `live_mob_ages`/`sheared` follow in `remove_live_mob`.
 
 // ---------- change-event state (lane W12-ENTITY-STATE-METADATA-2) ----------
 //
@@ -174,13 +174,13 @@ pub(crate) fn note_painting_variant(eid: i32, registry_id: u32) {
 /// evicted bolt id lets the same bolt toggle it once more.
 pub(crate) const MAX_MOOSHROOM_STATE_ROWS: usize = 65_536;
 
-/// `MushroomCow` brown-variant eids. Vanilla stores the variant on
-/// `DATA_TYPE` (index 17, `String`); a natural mooshroom is always `red` —
-/// brown arrives only through `MushroomCow.thunderHit` or breeding.
+// `MushroomCow` brown-variant eids. Vanilla stores the variant on
+// `DATA_TYPE` (index 17, `String`); a natural mooshroom is always `red` —
+// brown arrives only through `MushroomCow.thunderHit` or breeding.
 
-/// The lightning-bolt entity id that last toggled each mooshroom — vanilla's
-/// `MushroomCow.ch` (`lastLightningBoltUUID`): the same bolt cannot toggle a
-/// mooshroom twice.
+// The lightning-bolt entity id that last toggled each mooshroom — vanilla's
+// `MushroomCow.ch` (`lastLightningBoltUUID`): the same bolt cannot toggle a
+// mooshroom twice.
 
 /// `MushroomCow.thunderHit`: a bolt that has not already toggled this
 /// mooshroom flips `red`/`brown` and returns `true` (the caller plays the
@@ -273,9 +273,9 @@ pub(crate) fn snow_golem_pumpkin_byte(eid: i32) -> u8 {
 /// which only an already-resolved fuse would have read.
 pub(crate) const MAX_CREEPER_IGNITED_ROWS: usize = 65_536;
 
-/// `Creeper` `DATA_IS_IGNITED` (index 18): flint-and-steel ignition is
-/// irrevocable until the fuse resolves, so this is a set, not a flag that
-/// ticks back down.
+// `Creeper` `DATA_IS_IGNITED` (index 18): flint-and-steel ignition is
+// irrevocable until the fuse resolves, so this is a set, not a flag that
+// ticks back down.
 
 pub(crate) fn is_creeper_ignited(eid: i32) -> bool {
     creeper_ignited()
@@ -290,8 +290,8 @@ pub(crate) fn ignite_creeper(eid: i32) {
     broadcast_mob_meta(eid, 18, MetaValue::Boolean(true));
 }
 
-/// Per-creeper `Fuse` NBT override in game ticks (`Creeper.maxSwell`, default
-/// `CREEPER_IGNITE_GT = 30`). Bounded to `MAX_CREEPER_IGNITED_ROWS`.
+// Per-creeper `Fuse` NBT override in game ticks (`Creeper.maxSwell`, default
+// `CREEPER_IGNITE_GT = 30`). Bounded to `MAX_CREEPER_IGNITED_ROWS`.
 
 pub(crate) fn set_creeper_fuse_limit(eid: i32, fuse_gt: u64) {
     let mut limits = creeper_fuse_limits();
@@ -316,21 +316,20 @@ pub(crate) fn creeper_fuse_limit_ticks(eid: i32) -> i32 {
 /// `(kind, profession, level)` — the three ints `VillagerData` syncs.
 pub(crate) type VillagerDataKey = (i32, i32, i32);
 
-/// Last `VillagerDataKey` sent for each villager eid — the spawn emission and
-/// every change broadcast update it, so the dirty check in `live_villager_tick`
-/// compares against what watchers hold.
+// Last `VillagerDataKey` sent for each villager eid — the spawn emission and
+// every change broadcast update it, so the dirty check in `live_villager_tick`
+// compares against what watchers hold.
 
-/// Last `DATA_PEEK` byte sent for each shulker eid.
+// Last `DATA_PEEK` byte sent for each shulker eid.
 
-
-/// Last `(DATA_ID_MOVING, DATA_ID_ATTACK_TARGET)` pair sent per guardian eid.
+// Last `(DATA_ID_MOVING, DATA_ID_ATTACK_TARGET)` pair sent per guardian eid.
 
 /// Ceiling on the four "last `SynchedEntityData` value sent" stores above. An
 /// evicted eid re-seeds on its next `sync_*` comparison, which costs one
 /// re-broadcast of the value the client already holds.
 pub(crate) const MAX_META_SENT_ROWS: usize = 65_536;
 
-/// Last `DATA_SWELL_DIR` int sent per creeper eid.
+// Last `DATA_SWELL_DIR` int sent per creeper eid.
 
 /// `VillagerType.byBiome` kind id for a spawn position: the biome name at
 /// `(dim, x, y, z)` resolved through the bytecode-derived
@@ -599,15 +598,15 @@ pub(crate) fn biome_in_tag(biome: Option<&str>, tag: &str) -> bool {
         || datapack_tag_contains("biome", &tag, &biome)
 }
 
-/// The `entity_types` section of `assets/vanilla_world_facts_1211.json`: one
-/// row per `EntityType` registration, carrying the dimensions, category, sync
-/// facts, attribute health and the `Mob` despawn/persistence/pickup facts the
-/// class hierarchy of the pinned 1.21.1 jar answers.
-///
-/// The artefact is a generated local output (`.gitignore` keeps every
-/// `assets/**/*_1211*` table out of the index), so a stripped checkout has no
-/// rows at all. That case is reported once, loudly, and every lookup answers
-/// `None` — an absent artefact must never look like "vanilla says no".
+// The `entity_types` section of `assets/vanilla_world_facts_1211.json`: one
+// row per `EntityType` registration, carrying the dimensions, category, sync
+// facts, attribute health and the `Mob` despawn/persistence/pickup facts the
+// class hierarchy of the pinned 1.21.1 jar answers.
+//
+// The artefact is a generated local output (`.gitignore` keeps every
+// `assets/**/*_1211*` table out of the index), so a stripped checkout has no
+// rows at all. That case is reported once, loudly, and every lookup answers
+// `None` — an absent artefact must never look like "vanilla says no".
 // `entity_type_fact_rows` / `entity_type_fact_row` live in `megu_sim::entity_registry`
 // and are re-exported into crate root via `src/entities/entity_registry.rs`.
 

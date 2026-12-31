@@ -3034,10 +3034,10 @@ impl PandaState {
 /// path missed.
 const MAX_OCELOT_TRUSTING_ROWS: usize = 65_536;
 
-/// `Ocelot.isTrusting` — the flag `Ocelot.mobInteract`'s
-/// `nextInt(3) == 0` roll earns (`cfs.b` → `cfs.x(Z)`). A trusting ocelot is
-/// `requiresCustomPersistence` in vanilla, so the set also marks the despawn
-/// exemption flags.
+// `Ocelot.isTrusting` — the flag `Ocelot.mobInteract`'s
+// `nextInt(3) == 0` roll earns (`cfs.b` → `cfs.x(Z)`). A trusting ocelot is
+// `requiresCustomPersistence` in vanilla, so the set also marks the despawn
+// exemption flags.
 
 fn live_ocelot_trusting(eid: i32) -> bool {
     ocelot_trusting_eids()
@@ -3054,10 +3054,10 @@ fn live_ocelot_set_trusting(eid: i32) {
 /// [`MAX_OCELOT_TRUSTING_ROWS`].
 const MAX_DOLPHIN_GOT_FISH_ROWS: usize = 65_536;
 
-/// `Dolphin.gotFish` — `Dolphin.mobInteract` sets it on a `#minecraft:fishes`
-/// feed (`cfm.b` → `cfm.x(Z)`). The swim-to-treasure goal that reads it is not
-/// ported in this live model yet; the flag is carried so the interaction is
-/// honest.
+// `Dolphin.gotFish` — `Dolphin.mobInteract` sets it on a `#minecraft:fishes`
+// feed (`cfm.b` → `cfm.x(Z)`). The swim-to-treasure goal that reads it is not
+// ported in this live model yet; the flag is carried so the interaction is
+// honest.
 
 fn live_dolphin_got_fish(eid: i32) {
     dolphin_got_fish_eids()
@@ -7687,7 +7687,7 @@ fn live_consume_powered_bells(dim: DimId) -> Vec<BlockPos> {
     let mut ringing = Vec::new();
     for pos in positions {
         let st = block_at_dim(dim, pos.0, pos.1, pos.2);
-        if reg.name_of(st) != "minecraft:bell" || reg.get_prop(st, "powered").as_deref() != Some("true") {
+        if reg.name_of(st) != "minecraft:bell" || reg.get_prop(st, "powered") != Some("true") {
             continue;
         }
         let reset = reg.with_prop(st, "powered", "false");
@@ -9233,7 +9233,7 @@ fn can_summon_shrieker_at(dim: DimId, pos: BlockPos) -> bool {
     let Some(reg) = crate::block_registry::breg() else { return false };
     let state = block_at_dim(dim, pos.0, pos.1, pos.2);
     reg.name_of(state) == "minecraft:sculk_shrieker"
-        && reg.get_prop(state, "can_summon").as_deref() == Some("true")
+        && reg.get_prop(state, "can_summon") == Some("true")
 }
 
 /// Event-driven entry point for shrieker vibrations, contact, non-sneaking
@@ -9254,7 +9254,7 @@ pub(crate) fn on_sculk_shrieker_vibration(
     }
     if let Some(reg) = crate::block_registry::breg() {
         let cur = block_at_dim(dim, shrieker_pos.0, shrieker_pos.1, shrieker_pos.2);
-        if reg.get_prop(cur, "shrieking").as_deref() == Some("true") {
+        if reg.get_prop(cur, "shrieking") == Some("true") {
             return false;
         }
     }
@@ -9277,7 +9277,7 @@ pub(crate) fn on_sculk_shrieker_vibration(
             let (sx, sy, sz) = shrieker_pos;
             let cur = block_at_dim(dim, sx, sy, sz);
             if reg.name_of(cur) == "minecraft:sculk_shrieker"
-                && reg.get_prop(cur, "shrieking").as_deref() != Some("true")
+                && reg.get_prop(cur, "shrieking") != Some("true")
             {
                 let next = reg.with_prop(cur, "shrieking", "true");
                 if next != cur && set_block_if_dim(dim, sx, sy, sz, next, Some(cur)) {
@@ -9383,7 +9383,7 @@ fn can_summon_shrieker_near(dim: DimId, bx: i32, by: i32, bz: i32) -> bool {
                             continue;
                         };
                         if reg.name_of(st) == "minecraft:sculk_shrieker"
-                            && reg.get_prop(st, "can_summon").as_deref() == Some("true")
+                            && reg.get_prop(st, "can_summon") == Some("true")
                         {
                             return true;
                         }

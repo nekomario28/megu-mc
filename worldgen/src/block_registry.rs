@@ -2592,7 +2592,7 @@ impl BReg {
         {
             return None;
         }
-        (self.get_prop(state, key).as_deref() == Some("false"))
+        (self.get_prop(state, key) == Some("false"))
             .then(|| self.with_prop(state, key, "true"))
     }
 
@@ -2623,7 +2623,7 @@ impl BReg {
         {
             return None;
         }
-        (self.get_prop(state, key).as_deref() == Some("false"))
+        (self.get_prop(state, key) == Some("false"))
             .then(|| self.with_prop(state, key, "true"))
     }
 
@@ -2662,15 +2662,15 @@ impl BReg {
         };
         if ["north", "south", "west", "east"]
             .iter()
-            .any(|side| self.get_prop(state, side).as_deref() == Some("tall"))
+            .any(|side| self.get_prop(state, side) == Some("tall"))
         {
             return None;
         }
         let next = self.with_prop(state, key, wanted);
-        let north = self.get_prop(next, "north").as_deref() == Some("low");
-        let south = self.get_prop(next, "south").as_deref() == Some("low");
-        let east = self.get_prop(next, "east").as_deref() == Some("low");
-        let west = self.get_prop(next, "west").as_deref() == Some("low");
+        let north = self.get_prop(next, "north") == Some("low");
+        let south = self.get_prop(next, "south") == Some("low");
+        let east = self.get_prop(next, "east") == Some("low");
+        let west = self.get_prop(next, "west") == Some("low");
         let straight = (north && south && !east && !west)
             || (east && west && !north && !south);
         let result = self.with_prop(next, "up", if straight { "false" } else { "true" });
@@ -2714,11 +2714,11 @@ impl BReg {
         let pane = name.ends_with("_pane") || name == "minecraft:iron_bars";
         let other_pane = other.ends_with("_pane") || other == "minecraft:iron_bars";
         if fence_connect || (pane && other_pane) {
-            return (self.get_prop(state, key).as_deref() != Some("true"))
+            return (self.get_prop(state, key) != Some("true"))
                 .then(|| self.with_prop(state, key, "true"));
         }
         if self.is_air(neighbor) && (fence || pane) {
-            return (self.get_prop(state, key).as_deref() == Some("true"))
+            return (self.get_prop(state, key) == Some("true"))
                 .then(|| self.with_prop(state, key, "false"));
         }
         // The isolated post remains raised in this case. Do not silently
@@ -2734,10 +2734,10 @@ impl BReg {
         if name.ends_with("_wall")
             && unclassified
             && self.is_air(above)
-            && self.get_prop(state, "up").as_deref() == Some("true")
-            && self.get_prop(state, key).as_deref() == Some("low")
+            && self.get_prop(state, "up") == Some("true")
+            && self.get_prop(state, key) == Some("low")
             && ["north", "south", "west", "east"].iter().all(|other| {
-                *other == key || self.get_prop(state, other).as_deref() == Some("none")
+                *other == key || self.get_prop(state, other) == Some("none")
             })
         {
             return Some(self.with_prop(state, key, "none"));
@@ -2826,7 +2826,7 @@ impl BReg {
                 }
             }
         }
-        (self.get_prop(state, "shape").as_deref() != Some(shape))
+        (self.get_prop(state, "shape") != Some(shape))
             .then(|| self.with_prop(state, "shape", shape))
     }
 
@@ -2892,7 +2892,7 @@ impl BReg {
         let name = self.name_of(neighbor);
         let bare = name.strip_prefix("minecraft:").unwrap_or(name);
         let fence_gate = bare.ends_with("_fence_gate")
-            && match self.get_prop(neighbor, "facing").as_deref() {
+            && match self.get_prop(neighbor, "facing") {
                 Some("north" | "south") => matches!(opposite, 4 | 5),
                 Some("west" | "east") => matches!(opposite, 2 | 3),
                 _ => false,
@@ -2915,7 +2915,7 @@ impl BReg {
         if direction == 0 {
             return state;
         }
-        let connected = |key: &str| self.get_prop(state, key).as_deref() != Some("none");
+        let connected = |key: &str| self.get_prop(state, key) != Some("none");
         let (north, south, west, east, above) = if direction == 1 {
             (
                 connected("north"),
@@ -2968,7 +2968,7 @@ impl BReg {
 
         let above_wall_up = (self.name_of(above).ends_with("_wall")
             || self.in_tag(above, "minecraft:walls"))
-            && self.get_prop(above, "up").as_deref() == Some("true");
+            && self.get_prop(above, "up") == Some("true");
         let up_val = if above_wall_up {
             true
         } else {
@@ -3035,7 +3035,7 @@ impl BReg {
             | "minecraft:soul_wall_torch"
             | "minecraft:redstone_wall_torch" => {
                 let face = self.get_prop(state, "facing");
-                let behind = match face.as_deref() {
+                let behind = match face {
                     Some("north") => 3,
                     Some("south") => 2,
                     Some("west") => 5,
@@ -3047,7 +3047,7 @@ impl BReg {
             "minecraft:lantern" | "minecraft:soul_lantern" => {
                 let hanging = self.get_prop(state, "hanging");
                 Some((
-                    if hanging.as_deref() == Some("true") { 1 } else { 0 },
+                    if hanging == Some("true") { 1 } else { 0 },
                     Support::Center,
                 ))
             }

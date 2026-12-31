@@ -100,7 +100,7 @@ where
 }
 
 /// Merge exported entity records into `entities/r.<rx>.<rz>.mca` files.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn anvil_write_entity_regions_core<D, R, C, M>(
     out_dir: &Path,
     data_version: i32,

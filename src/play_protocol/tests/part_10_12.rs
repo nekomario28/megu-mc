@@ -385,7 +385,7 @@ mod w24_block_use_and_snow_golem_shear_tests {
         assert!(try_use_block_family(&me, DimId::Overworld, pos, dot, 0, 1));
         let after_first = block_at_dim(DimId::Overworld, pos.0, pos.1, pos.2);
         for side in ["north", "south", "east", "west"] {
-            assert_eq!(reg.get_prop(after_first, side).as_deref(), Some("side"));
+            assert_eq!(reg.get_prop(after_first, side), Some("side"));
         }
 
         assert!(try_use_block_family(
@@ -398,7 +398,7 @@ mod w24_block_use_and_snow_golem_shear_tests {
         ));
         let after_second = block_at_dim(DimId::Overworld, pos.0, pos.1, pos.2);
         for side in ["north", "south", "east", "west"] {
-            assert_eq!(reg.get_prop(after_second, side).as_deref(), Some("none"));
+            assert_eq!(reg.get_prop(after_second, side), Some("none"));
         }
 
         let partial = reg.with_prop(after_second, "north", "side");
@@ -441,7 +441,7 @@ mod w24_block_use_and_snow_golem_shear_tests {
             1
         ));
         let vine_after = block_at_dim(DimId::Overworld, pos.0, pos.1, pos.2);
-        assert_eq!(reg.get_prop(vine_after, "berries").as_deref(), Some("false"));
+        assert_eq!(reg.get_prop(vine_after, "berries"), Some("false"));
         assert!(!try_use_block_family(
             &me,
             DimId::Overworld,

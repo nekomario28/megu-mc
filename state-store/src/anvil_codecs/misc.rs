@@ -36,11 +36,11 @@ pub fn anvil_custom_dim_region_dir(key: &str) -> Option<String> {
     Some(rel)
 }
 
-/// The region subdirectory a dimension exports to, relative to the world root.
-/// Vanilla dimensions keep their historical paths; a registered custom
-/// dimension maps onto the vanilla `dimensions/<namespace>/<path>/region`
-/// layout. `None` only for an unregistered slot or a key that fails path
-/// sanitization.
+// The region subdirectory a dimension exports to, relative to the world root.
+// Vanilla dimensions keep their historical paths; a registered custom
+// dimension maps onto the vanilla `dimensions/<namespace>/<path>/region`
+// layout. `None` only for an unregistered slot or a key that fails path
+// sanitization.
 
 pub fn anvil_mc_path_segment(seg: &str) -> bool {
     !seg.is_empty()
@@ -142,8 +142,8 @@ pub fn anvil_custom_dim_leaf_dirs(
     found
 }
 
-/// One JSON string literal — `level.dat` NBT values become `dimension/*.json`
-/// bodies through this and `anvil_nbt_to_json_into`.
+// One JSON string literal — `level.dat` NBT values become `dimension/*.json`
+// bodies through this and `anvil_nbt_to_json_into`.
 
 pub fn anvil_dir_has_data(dir: &std::path::Path) -> bool {
     if dir.join("level.dat").is_file() {
@@ -165,11 +165,11 @@ pub fn anvil_dir_has_data(dir: &std::path::Path) -> bool {
         }
 }
 
-/// `level.dat` with vanilla's own rotation: the new contents are staged as
-/// `level.dat_new` (fsynced), any existing `level.dat` becomes `level.dat_old`,
-/// then the staged file takes the live name. A crash at any step leaves a
-/// complete file under one of the three names; a failed final rename tries to
-/// put the previous file back. Returns whether a backup was rotated.
+// `level.dat` with vanilla's own rotation: the new contents are staged as
+// `level.dat_new` (fsynced), any existing `level.dat` becomes `level.dat_old`,
+// then the staged file takes the live name. A crash at any step leaves a
+// complete file under one of the three names; a failed final rename tries to
+// put the previous file back. Returns whether a backup was rotated.
 
 pub const PLAYER_HOTBAR_SLOT_COUNT: u8 = 9;
 pub const PLAYER_MAIN_SLOT_COUNT: u8 = 27;
@@ -404,8 +404,8 @@ pub fn playerdata_uuid_of(stem: &str) -> Option<[u8; 16]> {
     Some(uuid)
 }
 
-/// `Tag::Float`/`Tag::Double` hold raw bits; this is the same coercion the
-/// `anvil_f*` key accessors apply, for list elements.
+// `Tag::Float`/`Tag::Double` hold raw bits; this is the same coercion the
+// `anvil_f*` key accessors apply, for list elements.
 
 pub fn uuid_to_int_array(uuid: &[u8; 16]) -> Vec<i32> {
     (0..4)
@@ -431,8 +431,8 @@ pub fn uuid_from_int_array(values: &[i32]) -> Option<[u8; 16]> {
     Some(uuid)
 }
 
-/// Read one player file's NBT back into a `PlayerSave`. Required fields that
-/// are missing or misshapen abort the file; vanilla extras the record does not
+// Read one player file's NBT back into a `PlayerSave`. Required fields that
+// are missing or misshapen abort the file; vanilla extras the record does not
 // model are ignored.
 
 pub const PLAYERDATA_BACKUP_SUFFIX: &str = "_old";
@@ -487,12 +487,12 @@ pub fn playerdata_quarantine(path: &std::path::Path) -> Result<std::path::PathBu
     ))
 }
 
-/// Write one player's `.dat` with the rotation `write_level_dat_rotating` gives
-/// `level.dat`: the new bytes are staged as `<uuid>.dat.tmp` (fsynced), an
-/// existing `<uuid>.dat` becomes `<uuid>.dat_old`, then the staged file takes
-/// the live name. A crash at any step leaves a complete file under one of the
-/// three names, and a failed final rename puts the rotated file back rather than
-/// leaving the player with nothing.
+// Write one player's `.dat` with the rotation `write_level_dat_rotating` gives
+// `level.dat`: the new bytes are staged as `<uuid>.dat.tmp` (fsynced), an
+// existing `<uuid>.dat` becomes `<uuid>.dat_old`, then the staged file takes
+// the live name. A crash at any step leaves a complete file under one of the
+// three names, and a failed final rename puts the rotated file back rather than
+// leaving the player with nothing.
 
 pub fn playerdata_write_rotating(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
     if !path.exists() {
@@ -526,13 +526,13 @@ pub fn playerdata_write_rotating(path: &std::path::Path, bytes: &[u8]) -> Result
     }
 }
 
-/// Every record a save should write: the persisted `saved_players` snapshots
-/// with each *online* player's live state merged over its own stale snapshot.
-///
-/// `saved_players` only receives a live capture on disconnect (`save_live_player_snapshot`),
-/// so a save that read it alone wrote whatever the player looked like when they
-/// last left — a `/save-all` during play persisted a position, health, food,
-/// inventory and XP the player had already outgrown. Vanilla's
+// Every record a save should write: the persisted `saved_players` snapshots
+// with each *online* player's live state merged over its own stale snapshot.
+//
+// `saved_players` only receives a live capture on disconnect (`save_live_player_snapshot`),
+// so a save that read it alone wrote whatever the player looked like when they
+// last left — a `/save-all` during play persisted a position, health, food,
+// inventory and XP the player had already outgrown. Vanilla's
 
 pub fn anvil_in_chunk(cx: i32, cz: i32, x: i32, z: i32) -> bool {
     x >> 4 == cx && z >> 4 == cz
@@ -601,6 +601,7 @@ pub fn write_bytes_rotating(path: &std::path::Path, bytes: &[u8]) -> Result<bool
 }
 
 /// Read the `playerdata/` directory into the live and previous generations per UUID.
+#[allow(clippy::type_complexity)]
 pub fn playerdata_candidates(
     world_dir: &std::path::Path,
 ) -> Result<
@@ -691,6 +692,28 @@ pub fn write_player_bytes(
     }
     std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     playerdata_write_rotating(&dir.join(playerdata_file_name(uuid)), bytes)
+}
+
+/// A window-0 slot map re-keyed to the `Slot` keys vanilla writes.
+pub fn playerdata_slots_to_vanilla<T: Clone>(
+    slots: &megu_core::slot_grid::SlotGrid<T>,
+) -> megu_core::slot_grid::SlotGrid<T> {
+    slots
+        .iter()
+        .filter_map(|(&slot, stack)| {
+            playerdata_slot_to_vanilla(slot).map(|key| (key, stack.clone()))
+        })
+        .collect()
+}
+
+/// A vanilla `Slot`-keyed map re-keyed to window-0 player inventory slots.
+pub fn playerdata_slots_from_vanilla<T>(
+    slots: megu_core::slot_grid::SlotGrid<T>,
+) -> megu_core::slot_grid::SlotGrid<T> {
+    slots
+        .into_iter()
+        .filter_map(|(slot, stack)| playerdata_slot_from_vanilla(slot).map(|key| (key, stack)))
+        .collect()
 }
 
 #[cfg(test)]
@@ -788,26 +811,4 @@ mod anvil_slot_conversion_tests {
             assert_eq!(PlayerNbtSlot::from_raw(nbt), None, "nbt {nbt}");
         }
     }
-}
-
-/// A window-0 slot map re-keyed to the `Slot` keys vanilla writes.
-pub fn playerdata_slots_to_vanilla<T: Clone>(
-    slots: &megu_core::slot_grid::SlotGrid<T>,
-) -> megu_core::slot_grid::SlotGrid<T> {
-    slots
-        .iter()
-        .filter_map(|(&slot, stack)| {
-            playerdata_slot_to_vanilla(slot).map(|key| (key, stack.clone()))
-        })
-        .collect()
-}
-
-/// A vanilla `Slot`-keyed map re-keyed to window-0 player inventory slots.
-pub fn playerdata_slots_from_vanilla<T>(
-    slots: megu_core::slot_grid::SlotGrid<T>,
-) -> megu_core::slot_grid::SlotGrid<T> {
-    slots
-        .into_iter()
-        .filter_map(|(slot, stack)| playerdata_slot_from_vanilla(slot).map(|key| (key, stack)))
-        .collect()
 }

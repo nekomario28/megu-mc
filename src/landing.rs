@@ -475,8 +475,8 @@ pub fn fall_on_at_state(state: u32, suppressing_bounce: bool) -> FallOn {
     };
     let name = registry.name_of(state);
     let dripstone_tip_up = name == "minecraft:pointed_dripstone"
-        && registry.get_prop(state, "vertical_direction").as_deref() == Some("up")
-        && registry.get_prop(state, "thickness").as_deref() == Some("tip");
+        && registry.get_prop(state, "vertical_direction") == Some("up")
+        && registry.get_prop(state, "thickness") == Some("tip");
     fall_on_for_block(name, suppressing_bounce, dripstone_tip_up)
 }
 
@@ -960,7 +960,7 @@ pub fn dispatch_entity_inside_block(
         return false;
     }
     if reg.in_tag(st, "minecraft:wooden_buttons") {
-        let already_powered = reg.get_prop(st, "powered").as_deref() == Some("true");
+        let already_powered = reg.get_prop(st, "powered") == Some("true");
         if button_pressed_by_entity(true, entity_id, already_powered) {
             let next = reg.with_prop(st, "powered", "true");
             if next != st && set_block_if_dim(dim, bx, by, bz, next, Some(st)) {
@@ -992,14 +992,14 @@ pub fn dispatch_entity_inside_block(
         let powered = placement_powered(&placement_world(reg, dim), (bx, by, bz));
         let tilt = reg.get_prop(st, "tilt");
         if powered {
-            if tilt.as_deref() != Some("none") {
+            if tilt != Some("none") {
                 let reset = reg.with_prop(st, "tilt", "none");
                 if reset != st && set_block_if_dim(dim, bx, by, bz, reset, Some(st)) {
                     note_block_update_dim(dim, bx, by, bz, reset);
                     return true;
                 }
             }
-        } else if tilt.as_deref() == Some("none") {
+        } else if tilt == Some("none") {
             if let Some((next_tilt, delay)) = big_dripleaf_next_tilt("none", false) {
                 let next = reg.with_prop(st, "tilt", next_tilt);
                 if next != st && set_block_if_dim(dim, bx, by, bz, next, Some(st)) {
@@ -1039,7 +1039,7 @@ fn dispatch_entity_inside(me: &Client, step: &MoveStep, feet: u32) -> bool {
 
     match feet_name {
         "minecraft:bubble_column" => {
-            let drag_down = reg.get_prop(feet, "drag").as_deref() == Some("true");
+            let drag_down = reg.get_prop(feet, "drag") == Some("true");
             let above_is_air = block_at_loaded_dim(dim, bx, by + 1, bz)
                 .is_none_or(|st| reg.is_air(st));
             let next_vy = bubble_column_vertical_velocity(dy, drag_down, above_is_air);
@@ -1078,7 +1078,7 @@ fn dispatch_entity_inside(me: &Client, step: &MoveStep, feet: u32) -> bool {
         }
         "minecraft:campfire" | "minecraft:soul_campfire" => {
             if !invulnerable && fire_damage_enabled {
-                let lit = reg.get_prop(feet, "lit").as_deref() == Some("true");
+                let lit = reg.get_prop(feet, "lit") == Some("true");
                 if let Some(dmg) = campfire_contact_damage(feet_name, lit, fire_immune) {
                     apply_hook_damage(me, dmg, "campfire");
                 }
@@ -1146,13 +1146,13 @@ fn dispatch_entity_inside(me: &Client, step: &MoveStep, feet: u32) -> bool {
             let powered = placement_powered(&placement_world(reg, dim), (bx, by, bz));
             let tilt = reg.get_prop(feet, "tilt");
             if powered {
-                if tilt.as_deref() != Some("none") {
+                if tilt != Some("none") {
                     let reset = reg.with_prop(feet, "tilt", "none");
                     if reset != feet && set_block_if_dim(dim, bx, by, bz, reset, Some(feet)) {
                         note_block_update_dim(dim, bx, by, bz, reset);
                     }
                 }
-            } else if tilt.as_deref() == Some("none") {
+            } else if tilt == Some("none") {
                 if let Some((next_tilt, delay)) = big_dripleaf_next_tilt("none", false) {
                     let next = reg.with_prop(feet, "tilt", next_tilt);
                     if next != feet && set_block_if_dim(dim, bx, by, bz, next, Some(feet)) {
@@ -1178,8 +1178,8 @@ fn dispatch_entity_inside(me: &Client, step: &MoveStep, feet: u32) -> bool {
             if step.game_mode != 1 && step.game_mode != 3 {
                 let sneaking = me.sneaking.get();
                 if !sneaking
-                    && reg.get_prop(feet, "can_summon").as_deref() == Some("true")
-                    && reg.get_prop(feet, "shrieking").as_deref() != Some("true")
+                    && reg.get_prop(feet, "can_summon") == Some("true")
+                    && reg.get_prop(feet, "shrieking") != Some("true")
                 {
                     on_sculk_shrieker_vibration(
                         me.uuid,
@@ -1276,7 +1276,7 @@ fn dispatch_step_on(me: &Client, step: &MoveStep, pos: (i32, i32, i32), state: u
             }
         }
         "minecraft:redstone_ore" | "minecraft:deepslate_redstone_ore" => {
-            if !sneaking && reg.get_prop(state, "lit").as_deref() == Some("false") {
+            if !sneaking && reg.get_prop(state, "lit") == Some("false") {
                 let lit = reg.with_prop(state, "lit", "true");
                 if lit != state && set_block_if_dim(dim, pos.0, pos.1, pos.2, lit, Some(state)) {
                     note_block_update_dim(dim, pos.0, pos.1, pos.2, lit);
@@ -1294,7 +1294,7 @@ fn dispatch_step_on(me: &Client, step: &MoveStep, pos: (i32, i32, i32), state: u
         "minecraft:sculk_sensor" | "minecraft:calibrated_sculk_sensor" => {
             if !sneaking
                 && moved_horiz
-                && reg.get_prop(state, "sculk_sensor_phase").as_deref() == Some("inactive")
+                && reg.get_prop(state, "sculk_sensor_phase") == Some("inactive")
             {
                 let active = reg.with_prop(
                     reg.with_prop(state, "sculk_sensor_phase", "active"),
@@ -1963,7 +1963,7 @@ mod tests {
             }
         );
         attrs().insert(
-            key.to_owned(),
+            key,
             std::collections::HashMap::from([
                 ("generic.safe_fall_distance".to_owned(), 5.0),
                 ("generic.fall_damage_multiplier".to_owned(), 0.5),
@@ -1991,7 +1991,7 @@ mod tests {
         );
         // An explicit zero row wins over the vanilla default.
         attrs().insert(
-            key.to_owned(),
+            key,
             std::collections::HashMap::from([("generic.fall_damage_multiplier".to_owned(), 0.0)]),
         );
         assert_eq!(fall_attributes(key, 0.0).damage_multiplier, 0.0);
@@ -2424,7 +2424,7 @@ mod tests {
         dispatch_step_on(&client, &step, pos, unlit_ore);
         let lit_after = block_at_dim(DimId::Overworld, pos.0, pos.1, pos.2);
         assert_eq!(
-            reg.get_prop(lit_after, "lit").as_deref(),
+            reg.get_prop(lit_after, "lit"),
             Some("true"),
             "stepping on redstone ore must light it"
         );
@@ -2434,7 +2434,7 @@ mod tests {
         set_block_dim(DimId::Overworld, pos.0, pos.1, pos.2, two_eggs);
         assert!(destroy_turtle_egg(DimId::Overworld, pos, two_eggs));
         let one_egg = block_at_dim(DimId::Overworld, pos.0, pos.1, pos.2);
-        assert_eq!(reg.get_prop(one_egg, "eggs").as_deref(), Some("1"));
+        assert_eq!(reg.get_prop(one_egg, "eggs"), Some("1"));
         assert!(destroy_turtle_egg(DimId::Overworld, pos, one_egg));
         assert!(reg.is_air(block_at_dim(DimId::Overworld, pos.0, pos.1, pos.2)));
 
@@ -2457,7 +2457,7 @@ mod tests {
         let after_leaf = block_at_dim(DimId::Overworld, feet_pos.0, feet_pos.1, feet_pos.2);
         set_block_dim(DimId::Overworld, feet_pos.0, feet_pos.1, feet_pos.2, orig_feet);
         assert_eq!(
-            reg.get_prop(after_leaf, "tilt").as_deref(),
+            reg.get_prop(after_leaf, "tilt"),
             Some("unstable"),
             "stepping into big dripleaf must begin tilt transition"
         );
@@ -2485,7 +2485,7 @@ mod tests {
             "minecraft:arrow"
         ));
         let pressed = block_at_dim(DimId::Overworld, pos.0, pos.1, pos.2);
-        assert_eq!(reg.get_prop(pressed, "powered").as_deref(), Some("true"));
+        assert_eq!(reg.get_prop(pressed, "powered"), Some("true"));
 
         // CropBlock & PitcherCropBlock: ravager breaks crop when mobGriefing=true.
         let prev_grief = GR_MOB_GRIEFING.swap(1, Ordering::Relaxed);

@@ -1265,7 +1265,7 @@ fn portal_state_is_named(st: u32, block: &str) -> bool {
 /// block that declares no `axis` property (a mod's own) spans X, the vanilla default.
 fn portal_state_axis_x(st: u32) -> bool {
     match block_registry::breg() {
-        Some(reg) => reg.get_prop(st, "axis").as_deref() != Some("z"),
+        Some(reg) => reg.get_prop(st, "axis") != Some("z"),
         None => st == CANONICAL_NETHER_PORTAL_AXIS_X,
     }
 }

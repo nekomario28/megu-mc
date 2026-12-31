@@ -42,7 +42,7 @@ fn dpj_str(j: &JsonValue, key: &str) -> String {
 fn dpj_f64(j: &JsonValue, key: &str) -> f64 {
     match j.get(key) {
         Some(JsonValue::Number(n)) => *n,
-        Some(JsonValue::Bool(b)) => if *b { 1.0 } else { 0.0 },
+        Some(JsonValue::Bool(b)) if *b => { 1.0 },
         _ => 0.0,
     }
 }
@@ -197,6 +197,12 @@ pub struct Dpc1Sha256 {
     block: [u8; 64],
     buffered: usize,
     bits: u64,
+}
+
+impl Default for Dpc1Sha256 {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Dpc1Sha256 {

@@ -3816,7 +3816,7 @@ const CAMPFIRE_SMOKE_DISTANCE: i32 = 5;
 /// state-based equivalent of the property/tag bytecode.
 fn is_lit_campfire(reg: &crate::block_registry::BReg, state: u32) -> bool {
     reg.in_tag(state, "minecraft:campfires")
-        && reg.get_prop(state, "lit").as_deref() == Some("true")
+        && reg.get_prop(state, "lit") == Some("true")
 }
 
 /// The occlusion half of `CampfireBlock.isSmokeyPos` (1.21.1 `dgm.a`):
@@ -4173,7 +4173,7 @@ fn tick_world_block_entities_inner(
         match entity {
             BlockEntity::Campfire(fire) => {
                 let lit = reg.is_some_and(|reg| {
-                    reg.get_prop(block_at_dim(dim, x, y, z), "lit").as_deref() == Some("true")
+                    reg.get_prop(block_at_dim(dim, x, y, z), "lit") == Some("true")
                 });
                 tick_campfire(dim, fire, lit, pos, &mut events);
             }
@@ -4884,7 +4884,6 @@ mod w_be_integration_tests {
                 block_at_dim(dim, pos.0, pos.1, pos.2),
                 &format!("slot_{slot}_occupied"),
             )
-            .as_deref()
                 == Some("true")
         };
         assert!((0..6).all(|slot| !occupied(slot)));
@@ -4938,7 +4937,7 @@ mod w_be_integration_tests {
         );
         assert_eq!(comparator_signal_at_be(dim, pos), Some(0));
         assert_eq!(
-            reg.get_prop(block_at_dim(dim, pos.0, pos.1, pos.2), "honey_level").as_deref(),
+            reg.get_prop(block_at_dim(dim, pos.0, pos.1, pos.2), "honey_level"),
             Some("0")
         );
         let BlockEntity::Beehive(mut hive) = remove(dim, pos) else {
@@ -6671,7 +6670,7 @@ fn dripstone_random_tick(
     st: u32,
 ) {
     // Only downward-pointing stalactites drip (`PointedDripstoneBlock.isStalactite`).
-    if reg.get_prop(st, "vertical_direction").as_deref() != Some("down") {
+    if reg.get_prop(st, "vertical_direction") != Some("down") {
         return;
     }
     // Find the lowest pointed dripstone in this column (the tip) and the
@@ -6687,10 +6686,10 @@ fn dripstone_random_tick(
     // or lava (`level == "0"`), or `minecraft:mud` outside ultrawarm dimensions.
     let cap_above = block_at_dim(dim, x, top + 2, z);
     let fluid = match reg.name_of(cap_above) {
-        "minecraft:water" if reg.get_prop(cap_above, "level").as_deref() == Some("0") => {
+        "minecraft:water" if reg.get_prop(cap_above, "level") == Some("0") => {
             CauldronDripFluid::Water
         }
-        "minecraft:lava" if reg.get_prop(cap_above, "level").as_deref() == Some("0") => {
+        "minecraft:lava" if reg.get_prop(cap_above, "level") == Some("0") => {
             CauldronDripFluid::Lava
         }
         "minecraft:mud" if dim != DimId::Nether => CauldronDripFluid::Water,
@@ -6922,8 +6921,8 @@ fn budding_amethyst_random_tick(
     let neighbor = block_at_dim(dim, nx, ny, nz);
     let neighbor_name = reg.name_of(neighbor);
     let is_water_source = neighbor_name == "minecraft:water"
-        && reg.get_prop(neighbor, "level").as_deref() == Some("0");
-    let facing_matches = reg.get_prop(neighbor, "facing").as_deref() == Some(face);
+        && reg.get_prop(neighbor, "level") == Some("0");
+    let facing_matches = reg.get_prop(neighbor, "facing") == Some(face);
     let Some(next_name) = eval_budding_amethyst_next_stage(
         neighbor_name,
         reg.is_air(neighbor),
@@ -6933,7 +6932,7 @@ fn budding_amethyst_random_tick(
         return;
     };
     let waterlogged = is_water_source
-        || reg.get_prop(neighbor, "waterlogged").as_deref() == Some("true");
+        || reg.get_prop(neighbor, "waterlogged") == Some("true");
     let mut next_state = reg.state_of(next_name, None);
     next_state = reg.with_prop(next_state, "facing", face);
     next_state = reg.with_prop(
@@ -7100,7 +7099,7 @@ fn growing_plant_head_random_tick(
     let mut body = reg.state_of(body_name, None);
     if name == "minecraft:cave_vines" {
         if let Some(berries) = reg.get_prop(st, "berries") {
-            body = reg.with_prop(body, "berries", &berries);
+            body = reg.with_prop(body, "berries", berries);
         }
     }
     let mut next_head = reg.with_prop(reg.state_of(name, None), "age", &(age + 1).to_string());
@@ -7126,7 +7125,7 @@ fn mangrove_propagule_random_tick(
     z: i32,
     st: u32,
 ) {
-    if reg.get_prop(st, "hanging").as_deref() == Some("true") {
+    if reg.get_prop(st, "hanging") == Some("true") {
         let age = reg
             .get_prop(st, "age")
             .and_then(|a| a.parse::<u8>().ok())
@@ -7275,7 +7274,7 @@ fn redstone_ore_random_tick(
     z: i32,
     st: u32,
 ) {
-    if reg.get_prop(st, "lit").as_deref() == Some("true") {
+    if reg.get_prop(st, "lit") == Some("true") {
         set_and_note_world_block(dim, (x, y, z), reg.with_prop(st, "lit", "false"));
     }
 }
@@ -11547,7 +11546,7 @@ mod p2_parity_world_tests {
         }
         cactus_random_tick(reg, DimId::Overworld, 0, 100, 0, block_at(0, 100, 0));
         assert_eq!(reg.name_of(block_at(0, 101, 0)), "minecraft:cactus");
-        assert_eq!(prop(reg, block_at(0, 100, 0), "age").as_deref(), Some("0"));
+        assert_eq!(prop(reg, block_at(0, 100, 0), "age"), Some("0"));
 
         // A three-high column is capped: no fourth segment.
         cells.set(4, 99, 0, sand);
@@ -11618,7 +11617,7 @@ mod p2_parity_world_tests {
             }
         }
         assert!(grew, "sapling must transition to a bamboo stalk");
-        assert_eq!(prop(reg, block_at(0, 150, 0), "leaves").as_deref(), Some("small"));
+        assert_eq!(prop(reg, block_at(0, 150, 0), "leaves"), Some("small"));
 
         // A stage-0 stalk grows a new top with leaves=large; the old top
         // relaxes to leaves=small.
@@ -11633,8 +11632,8 @@ mod p2_parity_world_tests {
             }
         }
         assert!(grew, "a stage-0 stalk must grow a new top");
-        assert_eq!(prop(reg, block_at(4, 151, 0), "leaves").as_deref(), Some("large"));
-        assert_eq!(prop(reg, block_at(4, 150, 0), "leaves").as_deref(), Some("small"));
+        assert_eq!(prop(reg, block_at(4, 151, 0), "leaves"), Some("large"));
+        assert_eq!(prop(reg, block_at(4, 150, 0), "leaves"), Some("small"));
 
         // A 16-high column is capped.
         cells.set(8, 149, 0, reg.state_of("minecraft:dirt", None));
@@ -11678,7 +11677,7 @@ mod p2_parity_world_tests {
         cells.set(0, 101, 0, water);
         kelp_random_tick(reg, DimId::Overworld, 0, 100, 0, block_at(0, 100, 0));
         assert_eq!(reg.name_of(block_at(0, 101, 0)), "minecraft:kelp");
-        assert_eq!(prop(reg, block_at(0, 101, 0), "age").as_deref(), Some("6"));
+        assert_eq!(prop(reg, block_at(0, 101, 0), "age"), Some("6"));
 
         // Age 25 is the cap, and air above is not a growth cell.
         cells.set(4, 100, 0, reg.with_prop(kelp, "age", "25"));
@@ -11705,7 +11704,7 @@ mod p2_parity_world_tests {
         cells.set(12, 101, 0, flowing_water);
         kelp_random_tick(reg, DimId::Overworld, 12, 100, 0, block_at(12, 100, 0));
         assert_eq!(reg.name_of(block_at(12, 101, 0)), "minecraft:kelp");
-        assert_eq!(prop(reg, block_at(12, 101, 0), "age").as_deref(), Some("4"));
+        assert_eq!(prop(reg, block_at(12, 101, 0), "age"), Some("4"));
         assert_eq!(reg.name_of(block_at(12, 100, 0)), "minecraft:kelp_plant");
     }
 
@@ -12864,7 +12863,7 @@ pub(crate) fn note_block_power_dim(
     if reg.name_of(st) != "minecraft:note_block" {
         return None;
     }
-    let powered = reg.get_prop(st, "powered").as_deref() == Some("true");
+    let powered = reg.get_prop(st, "powered") == Some("true");
     let (next_powered, rising) = note_block_neighbor_update(powered, has_signal);
     if next_powered == powered {
         return Some((powered, false));
@@ -13381,7 +13380,7 @@ fn sponge_dry_replacement(reg: &crate::block_registry::BReg, st: u32) -> Option<
     if reg.is_air(st) {
         return None;
     }
-    if reg.get_prop(st, "waterlogged").as_deref() == Some("true") {
+    if reg.get_prop(st, "waterlogged") == Some("true") {
         return Some(reg.with_prop(st, "waterlogged", "false"));
     }
     let removable = matches!(
@@ -13583,14 +13582,14 @@ mod vanilla_blocks_tests {
         set_block_dim(dim, pos.0, pos.1 + 1, pos.2, state("minecraft:air"));
         set_block_dim(dim, pos.0 + 1, pos.1, pos.2, state("minecraft:redstone_block"));
         assert_eq!(
-            reg.get_prop(block_at_dim(dim, pos.0, pos.1, pos.2), "powered").as_deref(),
+            reg.get_prop(block_at_dim(dim, pos.0, pos.1, pos.2), "powered"),
             Some("true"),
             "the live pass latches POWERED from the adjacent redstone block"
         );
         assert_eq!(note_block_power_dim(dim, pos, true), Some((true, false)));
         set_block_dim(dim, pos.0 + 1, pos.1, pos.2, state("minecraft:air"));
         assert_eq!(
-            reg.get_prop(block_at_dim(dim, pos.0, pos.1, pos.2), "powered").as_deref(),
+            reg.get_prop(block_at_dim(dim, pos.0, pos.1, pos.2), "powered"),
             Some("false"),
             "losing the signal clears the latch"
         );
@@ -14284,7 +14283,7 @@ mod parity_live_wire_world_tests {
         set_block_dim(DimId::Overworld, x, y, z, composter7);
         assert!(p2_plant_random_tick(reg, DimId::Overworld, x, y, z, composter7));
         assert_eq!(
-            reg.get_prop(block_at_dim(DimId::Overworld, x, y, z), "level").as_deref(),
+            reg.get_prop(block_at_dim(DimId::Overworld, x, y, z), "level"),
             Some("8"),
             "level-7 composter matures through the live random tick",
         );
@@ -14358,8 +14357,7 @@ mod parity_live_wire_world_tests {
             reg.state_of("minecraft:redstone_block", None),
         );
         assert_eq!(
-            reg.get_prop(block_at_dim(DimId::Overworld, x, y + 6, z), "powered")
-                .as_deref(),
+            reg.get_prop(block_at_dim(DimId::Overworld, x, y + 6, z), "powered"),
             Some("true"),
             "the live pass latches POWERED from the adjacent redstone block",
         );
@@ -14376,8 +14374,7 @@ mod parity_live_wire_world_tests {
             reg.state_of("minecraft:air", None),
         );
         assert_eq!(
-            reg.get_prop(block_at_dim(DimId::Overworld, x, y + 6, z), "powered")
-                .as_deref(),
+            reg.get_prop(block_at_dim(DimId::Overworld, x, y + 6, z), "powered"),
             Some("false"),
             "losing the signal clears the latch",
         );
@@ -15751,7 +15748,7 @@ mod w24_world_mechanisms_tests {
         for _ in 0..128 {
             let cur = block_at_dim(dim, x, y, z);
             assert!(p2_plant_random_tick(reg, dim, x, y, z, cur));
-            if reg.get_prop(block_at_dim(dim, x, y, z), "age").as_deref() == Some("1") {
+            if reg.get_prop(block_at_dim(dim, x, y, z), "age") == Some("1") {
                 advanced = true;
                 break;
             }
@@ -15815,7 +15812,7 @@ mod w24_world_mechanisms_tests {
         set_block_dim(dim, x + 2, y, z, lit_ore);
         assert!(p2_plant_random_tick(reg, dim, x + 2, y, z, lit_ore));
         assert_eq!(
-            reg.get_prop(block_at_dim(dim, x + 2, y, z), "lit").as_deref(),
+            reg.get_prop(block_at_dim(dim, x + 2, y, z), "lit"),
             Some("false")
         );
 
@@ -15905,12 +15902,12 @@ mod w24_world_mechanisms_tests {
         tick_sculk_catalyst_block_entities(Some(reg), dim);
         assert_eq!(reg.name_of(block_at_dim(dim, x, y - 1, z)), "minecraft:sculk");
         assert_eq!(
-            reg.get_prop(block_at_dim(dim, x, y, z), "bloom").as_deref(),
+            reg.get_prop(block_at_dim(dim, x, y, z), "bloom"),
             Some("true")
         );
         tick_sculk_catalyst_block_entities(Some(reg), dim);
         assert_eq!(
-            reg.get_prop(block_at_dim(dim, x, y, z), "bloom").as_deref(),
+            reg.get_prop(block_at_dim(dim, x, y, z), "bloom"),
             Some("false")
         );
         unified_block_entities()
@@ -15989,7 +15986,7 @@ mod w24_world_mechanisms_tests {
         set_block_dim(dim, sx + 1, sy - 1, sz, stone);
         set_block_dim(dim, sx, sy, sz, catalyst);
         assert!(notify_sculk_catalyst_mob_death(dim, [f64::from(sx) + 1.5, f64::from(sy), f64::from(sz) + 0.5], 5));
-        assert_eq!(reg.get_prop(block_at_dim(dim, sx, sy, sz), "bloom").as_deref(), Some("true"));
+        assert_eq!(reg.get_prop(block_at_dim(dim, sx, sy, sz), "bloom"), Some("true"));
         tick_sculk_catalyst_block_entities(Some(reg), dim);
         assert_eq!(reg.name_of(block_at_dim(dim, sx + 1, sy - 1, sz)), "minecraft:sculk");
         set_block_dim(dim, sx, sy, sz, air);

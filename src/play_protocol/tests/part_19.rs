@@ -448,11 +448,11 @@ mod w15_server_spawn_exec_tests {
 
         assert!(handled, "daylight_detector right-click must be handled");
         assert_eq!(
-            reg.get_prop(world_state, "inverted").as_deref(),
+            reg.get_prop(world_state, "inverted"),
             Some("true")
         );
         assert_eq!(
-            reg.get_prop(world_state, "power").as_deref(),
+            reg.get_prop(world_state, "power"),
             Some("11"),
             "inverted daylight detector at midnight must output power=11"
         );

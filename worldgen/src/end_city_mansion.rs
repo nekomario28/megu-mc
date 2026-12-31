@@ -3187,7 +3187,7 @@ mod end_city_mansion_tests {
         );
         let state = world.writes[&(4, 70, 4)];
         assert_eq!(
-            reg.get_prop(state, "facing").as_deref(),
+            reg.get_prop(state, "facing"),
             Some("north"),
             "west rotated a quarter turn clockwise faces north"
         );

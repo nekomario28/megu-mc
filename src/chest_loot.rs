@@ -264,10 +264,10 @@ pub(crate) fn loot_item_enchantability(item: &str) -> i32 {
     crate::item_enchantability(item.strip_prefix("minecraft:").unwrap_or(item))
 }
 
-/// Resolve an `EnchantRandomlyFunction`/`EnchantWithLevelsFunction` `options`
-/// `HolderSet`: absent means every registered enchantment, a `#tag` expands
-/// through the enchantment tag registry, an id names itself, and a list keeps
-/// its members in file order (tags inside the list expand in place).
+// Resolve an `EnchantRandomlyFunction`/`EnchantWithLevelsFunction` `options`
+// `HolderSet`: absent means every registered enchantment, a `#tag` expands
+// through the enchantment tag registry, an id names itself, and a list keeps
+// its members in file order (tags inside the list expand in place).
 
 pub(crate) fn builtin_loot_resolvers() -> LootResolvers<'static> {
     LootResolvers {
@@ -281,8 +281,8 @@ pub(crate) fn builtin_loot_resolvers() -> LootResolvers<'static> {
     }
 }
 
-/// Apply an entry's or pool's `functions` array. A function's own
-/// `conditions` gate it; a missing list means no gating and no RNG draws.
+// Apply an entry's or pool's `functions` array. A function's own
+// `conditions` gate it; a missing list means no gating and no RNG draws.
 
 fn vanilla_loot_table_bodies() -> &'static Mutex<HashMap<String, &'static str>> {
     &chest_loot_stores().vanilla_table_bodies
@@ -469,9 +469,9 @@ pub(crate) fn block_loot_table_available(block: &str) -> bool {
     loot_table_available(&block_loot_table_id(block))
 }
 
-/// `#minecraft:creeper_drop_music_discs` item-tag expansion. The mounted pack's
-/// `tags/item` entry wins; this pinned list is only the no-pack fallback for
-/// the single `minecraft:tag` loot entry the 1.21.1 tables use.
+// `#minecraft:creeper_drop_music_discs` item-tag expansion. The mounted pack's
+// `tags/item` entry wins; this pinned list is only the no-pack fallback for
+// the single `minecraft:tag` loot entry the 1.21.1 tables use.
 
 fn vanilla_loot_tags(tag: &str) -> Vec<String> {
     let id = crate::dp_norm_id(tag);
@@ -500,9 +500,9 @@ fn vanilla_loot_max_damage(item: &str) -> i32 {
     crate::item_max_durability(item).map_or(0, |damage| damage as i32)
 }
 
-/// `LootTable.fill`'s item splitting pass, generic over the structured loot
-/// item. Splitting consumes the same RNG stream after slot-order shuffling and
-/// before final placement.
+// `LootTable.fill`'s item splitting pass, generic over the structured loot
+// item. Splitting consumes the same RNG stream after slot-order shuffling and
+// before final placement.
 
 #[cfg(test)]
 pub(crate) mod loot_test_support {

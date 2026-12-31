@@ -1966,7 +1966,7 @@ fn beehive_admission_failure_at_mob_cap_preserves_live_bee() {
 
     // Cleanup.
     lock_world_block_entities().remove(key);
-    *mobs().lock_unpoison() = prev_mobs.into();
+    *mobs().lock_unpoison() = prev_mobs;
     bump_mob_death_epoch();
 }
 

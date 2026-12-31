@@ -911,9 +911,9 @@ fn forwarded_skin(properties: &[ForwardedProperty]) -> Option<(String, String)> 
 
 // ---------- mob equipment (S2C 0x5b SetEquipment) ----------
 
-/// Live mob equipment keyed by entity id, so `Mob` literals stay untouched:
-/// `default_mob_equipment` decides the loadout the first time an entity's
-/// spawn packets are built, and the entry dies with the mob.
+// Live mob equipment keyed by entity id, so `Mob` literals stay untouched:
+// `default_mob_equipment` decides the loadout the first time an entity's
+// spawn packets are built, and the entry dies with the mob.
 
 /// The `ClientboundSetEquipmentPacket` body for an entity, or `None` when it
 /// has nothing worn at all — vanilla requires at least one slot entry on the

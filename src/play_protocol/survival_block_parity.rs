@@ -9,6 +9,7 @@
 /// `BeetrootBlock` divides that draw by three; `CocoaBlock` and
 /// `SweetBerryBushBlock` advance by one; `TorchflowerCropBlock` and
 /// `PitcherCropBlock` each own their own one-stage bonemeal growth.
+#[allow(clippy::too_many_arguments)]
 fn bonemeal_grow_aged_block(
     reg: &crate::block_registry::BReg,
     dim: DimId,
@@ -39,7 +40,7 @@ fn bonemeal_grow_aged_block(
     }
     let bump = if name == "minecraft:beetroots" {
         // `BeetrootBlock.getBonemealAgeIncrease`: `super.getBonemealAgeIncrease(level) / 3`.
-        ((2 + world_rng::next_below(4)) / 3) as u8
+        world_rng::next_below(4).div_ceil(3) as u8
     } else if name == "minecraft:cocoa" || name == "minecraft:sweet_berry_bush" {
         // `CocoaBlock.performBonemeal` / `SweetBerryBushBlock.performBonemeal`: +1.
         1
@@ -103,12 +104,12 @@ fn pitcher_lower_half(
     if reg.name_of(state) != "minecraft:pitcher_crop" {
         return None;
     }
-    if reg.get_prop(state, "half").as_deref() == Some("lower") {
+    if reg.get_prop(state, "half") == Some("lower") {
         return Some((x, y, z, state));
     }
     let below = block_at_dim(dim, x, y - 1, z);
     if reg.name_of(below) == "minecraft:pitcher_crop"
-        && reg.get_prop(below, "half").as_deref() == Some("lower")
+        && reg.get_prop(below, "half") == Some("lower")
     {
         Some((x, y - 1, z, below))
     } else {
@@ -199,7 +200,7 @@ fn bonemeal_pitcher_crop(
 /// the plain water block at source level zero.
 fn is_water_source_state(reg: &crate::block_registry::BReg, state: u32) -> bool {
     reg.name_of(state) == "minecraft:water"
-        && reg.get_prop(state, "level").as_deref().unwrap_or("0") == "0"
+        && reg.get_prop(state, "level").unwrap_or("0") == "0"
 }
 
 fn direction_name_of_face(face: usize) -> &'static str {
@@ -244,7 +245,7 @@ fn can_survive_water_plant(
     if reg.in_tag(state, "minecraft:wall_corals") {
         let Some(facing) = reg
             .get_prop(state, "facing")
-            .and_then(|value| face_of_direction_name(&value))
+            .and_then(face_of_direction_name)
         else {
             return false;
         };
@@ -441,7 +442,7 @@ fn bed_use_preflight(dim: DimId, x: i32, y: i32, z: i32) -> BedUseDecision {
     let Some(facing) = reg.get_prop(clicked_state, "facing") else {
         return BedUseDecision::Handled;
     };
-    let Some((dx, dz)) = horizontal_step(&facing) else {
+    let Some((dx, dz)) = horizontal_step(facing) else {
         return BedUseDecision::Handled;
     };
     let head = if part == "head" {
@@ -464,7 +465,7 @@ fn bed_use_preflight(dim: DimId, x: i32, y: i32, z: i32) -> BedUseDecision {
         explode_nonworking_bed(dim, head, foot, head.0, head.1, head.2);
         return BedUseDecision::Handled;
     }
-    if reg.get_prop(head_state, "occupied").as_deref() == Some("true") {
+    if reg.get_prop(head_state, "occupied") == Some("true") {
         if bed_kick_villager_out_of_bed(dim, head) {
             return BedUseDecision::Handled;
         }
@@ -682,8 +683,8 @@ mod survival_block_parity_tests {
             assert!((2..=5).contains(&age), "wheat turn {seed} grew to age {age}");
             wheat_ages[age as usize] = true;
         }
-        for age in 2..=5 {
-            assert!(wheat_ages[age], "wheat must reach age {age} across seeds");
+        for (age, &seen) in wheat_ages.iter().enumerate().take(6).skip(2) {
+            assert!(seen, "wheat must reach age {age} across seeds");
         }
 
         let beetroots = reg.state_of("minecraft:beetroots", None);
@@ -718,7 +719,7 @@ mod survival_block_parity_tests {
         assert!(try_bonemeal_growth(dim, x, y, z));
         let after_one = block_at_dim(dim, x, y, z);
         assert_eq!(reg.name_of(after_one), "minecraft:torchflower_crop");
-        assert_eq!(reg.get_prop(after_one, "age").as_deref(), Some("1"));
+        assert_eq!(reg.get_prop(after_one, "age"), Some("1"));
         assert!(try_bonemeal_growth(dim, x, y, z));
         assert_eq!(reg.name_of(block_at_dim(dim, x, y, z)), "minecraft:torchflower");
         assert!(!try_bonemeal_growth(dim, x, y, z));
@@ -750,30 +751,30 @@ mod survival_block_parity_tests {
         // Age 1 -> 2 is still single; 2 -> 3 creates the upper half at y + 1.
         set_block_dim(dim, x, y, z, lower("1"));
         assert!(try_bonemeal_growth(dim, x, y, z));
-        assert_eq!(reg.get_prop(block_at_dim(dim, x, y, z), "age").as_deref(), Some("2"));
+        assert_eq!(reg.get_prop(block_at_dim(dim, x, y, z), "age"), Some("2"));
         assert_eq!(block_at_dim(dim, x, y + 1, z), 0);
 
         assert!(try_bonemeal_growth(dim, x, y, z));
         let lower3 = block_at_dim(dim, x, y, z);
         let upper3 = block_at_dim(dim, x, y + 1, z);
-        assert_eq!(reg.get_prop(lower3, "age").as_deref(), Some("3"));
+        assert_eq!(reg.get_prop(lower3, "age"), Some("3"));
         assert_eq!(reg.name_of(upper3), "minecraft:pitcher_crop");
-        assert_eq!(reg.get_prop(upper3, "half").as_deref(), Some("upper"));
-        assert_eq!(reg.get_prop(upper3, "age").as_deref(), Some("3"));
+        assert_eq!(reg.get_prop(upper3, "half"), Some("upper"));
+        assert_eq!(reg.get_prop(upper3, "age"), Some("3"));
 
         // Clicking the upper half resolves the lower half and grows both to 4.
         assert!(try_bonemeal_growth(dim, x, y + 1, z));
-        assert_eq!(reg.get_prop(block_at_dim(dim, x, y, z), "age").as_deref(), Some("4"));
+        assert_eq!(reg.get_prop(block_at_dim(dim, x, y, z), "age"), Some("4"));
         let upper4 = block_at_dim(dim, x, y + 1, z);
-        assert_eq!(reg.get_prop(upper4, "half").as_deref(), Some("upper"));
-        assert_eq!(reg.get_prop(upper4, "age").as_deref(), Some("4"));
+        assert_eq!(reg.get_prop(upper4, "half"), Some("upper"));
+        assert_eq!(reg.get_prop(upper4, "age"), Some("4"));
         assert!(!try_bonemeal_growth(dim, x, y, z), "age 4 is mature");
 
         // Blocked above rejects a double-stage growth without consuming it.
         set_block_dim(dim, x, y, z, lower("2"));
         set_block_dim(dim, x, y + 1, z, stone);
         assert!(!try_bonemeal_growth(dim, x, y, z));
-        assert_eq!(reg.get_prop(block_at_dim(dim, x, y, z), "age").as_deref(), Some("2"));
+        assert_eq!(reg.get_prop(block_at_dim(dim, x, y, z), "age"), Some("2"));
         assert_eq!(block_at_dim(dim, x, y + 1, z), stone);
 
         set_block_dim(dim, x, y, z, 0);
@@ -828,8 +829,8 @@ mod survival_block_parity_tests {
             let high = block_at_dim(dim, x, y + 2, z);
             if reg.name_of(low) == "minecraft:tall_seagrass"
                 && reg.name_of(high) == "minecraft:tall_seagrass"
-                && reg.get_prop(low, "half").as_deref() == Some("lower")
-                && reg.get_prop(high, "half").as_deref() == Some("upper")
+                && reg.get_prop(low, "half") == Some("lower")
+                && reg.get_prop(high, "half") == Some("upper")
             {
                 saw_tall = true;
                 break;
@@ -880,7 +881,7 @@ mod survival_block_parity_tests {
             "warm ocean bonemeal places a wall coral, got {}",
             reg.name_of(coral)
         );
-        assert_eq!(reg.get_prop(coral, "facing").as_deref(), Some("east"));
+        assert_eq!(reg.get_prop(coral, "facing"), Some("east"));
         set_block_dim(dim, x, y, z, 0);
         set_block_dim(dim, x + 1, y, z, 0);
     }
@@ -964,7 +965,7 @@ mod survival_block_parity_tests {
             "occupied bed must not overwrite the respawn point"
         );
         assert_eq!(
-            reg.get_prop(block_at_dim(ow, bhead.0, bhead.1, bhead.2), "occupied").as_deref(),
+            reg.get_prop(block_at_dim(ow, bhead.0, bhead.1, bhead.2), "occupied"),
             Some("true"),
             "occupied stays set when no sleeping villager occupies the bed"
         );
@@ -1016,7 +1017,7 @@ mod survival_block_parity_tests {
             "sleeping villager is woken"
         );
         assert_eq!(
-            reg.get_prop(block_at_dim(ow, vhead.0, vhead.1, vhead.2), "occupied").as_deref(),
+            reg.get_prop(block_at_dim(ow, vhead.0, vhead.1, vhead.2), "occupied"),
             Some("false"),
             "kickVillagerOutOfBed clears occupied on the bed"
         );

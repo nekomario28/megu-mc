@@ -34,20 +34,20 @@ pub struct RsSculkSensorState {
 #[cfg(all(test, megu_vanilla_data))]
 pub fn rs_daylight_detector_state(reg: &BReg, state: u32) -> Option<RsDaylightDetectorState> {
     (reg.name_of(state) == "minecraft:daylight_detector").then(|| RsDaylightDetectorState {
-        inverted: reg.get_prop(state, "inverted").as_deref() == Some("true"),
+        inverted: reg.get_prop(state, "inverted") == Some("true"),
     })
 }
 
 pub fn rs_tripwire_cell_from_state(reg: &BReg, state: u32) -> Option<RsTripwireCell> {
     match reg.name_of(state) {
         "minecraft:tripwire" => Some(RsTripwireCell::Wire {
-            powered: reg.get_prop(state, "powered").as_deref() == Some("true"),
-            disarmed: reg.get_prop(state, "disarmed").as_deref() == Some("true"),
+            powered: reg.get_prop(state, "powered") == Some("true"),
+            disarmed: reg.get_prop(state, "disarmed") == Some("true"),
             entity_intersects: false,
         }),
         "minecraft:tripwire_hook" => Some(RsTripwireCell::Hook {
-            facing: RsDir::from_property(&reg.get_prop(state, "facing")?)?,
-            attached: reg.get_prop(state, "attached").as_deref() == Some("true"),
+            facing: RsDir::from_property(reg.get_prop(state, "facing")?)?,
+            attached: reg.get_prop(state, "attached") == Some("true"),
         }),
         _ => Some(RsTripwireCell::Other),
     }
@@ -58,9 +58,9 @@ pub fn rs_tripwire_hook_state(reg: &BReg, state: u32) -> Option<RsTripwireHookSt
         return None;
     }
     Some(RsTripwireHookState {
-        facing: RsDir::from_property(&reg.get_prop(state, "facing")?)?,
-        attached: reg.get_prop(state, "attached").as_deref() == Some("true"),
-        powered: reg.get_prop(state, "powered").as_deref() == Some("true"),
+        facing: RsDir::from_property(reg.get_prop(state, "facing")?)?,
+        attached: reg.get_prop(state, "attached") == Some("true"),
+        powered: reg.get_prop(state, "powered") == Some("true"),
     })
 }
 
@@ -198,19 +198,19 @@ pub fn rs_block_from_state(reg: &BReg, state: u32) -> RsBlock {
                 powered: powered(),
             }),
             "minecraft:bell" => Some(RsBlock::Bell {
-                attachment: RsBellAttachment::from_property(&read("attachment")?)?,
+                attachment: RsBellAttachment::from_property(read("attachment")?)?,
                 facing: facing()?,
                 powered: powered(),
             }),
             "minecraft:powered_rail" | "minecraft:activator_rail" => Some(RsBlock::PoweredRail {
                 activator: reg.name_of(state) == "minecraft:activator_rail",
-                shape: RsRailShape::from_property(&read("shape")?)?,
+                shape: RsRailShape::from_property(read("shape")?)?,
                 powered: powered(),
-                waterlogged: read("waterlogged").as_deref() == Some("true"),
+                waterlogged: read("waterlogged") == Some("true"),
             }),
             _ if reg.in_tag(state, "minecraft:buttons") => Some(RsBlock::Button {
                 block_id: reg.block_id_of(state)? as u32,
-                face: RsMountFace::from_property(&read("face")?)?,
+                face: RsMountFace::from_property(read("face")?)?,
                 facing: facing()?,
                 powered: powered(),
             }),
@@ -245,24 +245,24 @@ pub fn rs_block_from_state(reg: &BReg, state: u32) -> RsBlock {
             _ if reg.in_tag(state, "minecraft:doors") => Some(RsBlock::Door {
                 block_id: reg.block_id_of(state)? as u32,
                 facing: facing()?,
-                half: RsDoorHalf::from_property(&read("half")?)?,
-                hinge: RsDoorHinge::from_property(&read("hinge")?)?,
-                open: read("open").as_deref() == Some("true"),
+                half: RsDoorHalf::from_property(read("half")?)?,
+                hinge: RsDoorHinge::from_property(read("hinge")?)?,
+                open: read("open") == Some("true"),
                 powered: powered(),
             }),
             _ if reg.in_tag(state, "minecraft:trapdoors") => Some(RsBlock::TrapDoor {
                 block_id: reg.block_id_of(state)? as u32,
                 facing: facing()?,
-                half: RsTrapdoorHalf::from_property(&read("half")?)?,
-                open: read("open").as_deref() == Some("true"),
+                half: RsTrapdoorHalf::from_property(read("half")?)?,
+                open: read("open") == Some("true"),
                 powered: powered(),
-                waterlogged: read("waterlogged").as_deref() == Some("true"),
+                waterlogged: read("waterlogged") == Some("true"),
             }),
             _ if reg.in_tag(state, "minecraft:fence_gates") => Some(RsBlock::FenceGate {
                 block_id: reg.block_id_of(state)? as u32,
                 facing: facing()?,
-                in_wall: read("in_wall").as_deref() == Some("true"),
-                open: read("open").as_deref() == Some("true"),
+                in_wall: read("in_wall") == Some("true"),
+                open: read("open") == Some("true"),
                 powered: powered(),
             }),
             // `LightningRodBlock` is a single vanilla block with no tag;
@@ -271,7 +271,7 @@ pub fn rs_block_from_state(reg: &BReg, state: u32) -> RsBlock {
                 Some(RsBlock::LightningRod {
                     powered: powered(),
                     facing: facing()?,
-                    waterlogged: read("waterlogged").as_deref() == Some("true"),
+                    waterlogged: read("waterlogged") == Some("true"),
                 })
             }
             _ => None,

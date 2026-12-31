@@ -453,7 +453,6 @@ fn memory_piston_respects_the_twelve_block_push_cap() {
         world.advance(1, &mut torches);
         let extended = reg
             .get_prop(world.state_at(piston), "extended")
-            .as_deref()
             == Some("true");
         assert_eq!(extended, count == 12, "{count} blocks: vanilla cap is 12");
         if count == 12 {
@@ -558,7 +557,7 @@ fn memory_piston_power_ignores_facing_cell_and_reads_quasi_connectivity() {
     world.drain_updates(&mut torches);
     world.advance(1, &mut torches);
     assert_eq!(
-        reg.get_prop(world.state_at(piston), "extended").as_deref(),
+        reg.get_prop(world.state_at(piston), "extended"),
         Some("false"),
         "power from the facing cell must not extend the piston"
     );
@@ -592,7 +591,7 @@ fn memory_piston_power_ignores_facing_cell_and_reads_quasi_connectivity() {
     world.drain_updates(&mut torches);
     world.advance(1, &mut torches);
     assert_eq!(
-        reg.get_prop(world.state_at(piston), "extended").as_deref(),
+        reg.get_prop(world.state_at(piston), "extended"),
         Some("true"),
         "quasi-connected power must extend the piston"
     );
@@ -624,7 +623,7 @@ fn memory_piston_power_ignores_facing_cell_and_reads_quasi_connectivity() {
     world.drain_updates(&mut torches);
     world.advance(1, &mut torches);
     assert_eq!(
-        reg.get_prop(world.state_at(piston), "extended").as_deref(),
+        reg.get_prop(world.state_at(piston), "extended"),
         Some("true"),
         "a source two cells above must reach the piston through quasi-connectivity"
     );
@@ -693,7 +692,7 @@ fn memory_sticky_piston_one_tick_pulse_drops_the_block() {
     // on (`dsy` finalizes when progress is already >= 1.0 at tick start).
     world.advance(5, &mut torches);
     assert_eq!(
-        reg.get_prop(world.state_at(piston), "extended").as_deref(),
+        reg.get_prop(world.state_at(piston), "extended"),
         Some("false"),
         "the base block entity lands the retracted base"
     );
@@ -764,7 +763,7 @@ fn memory_sticky_piston_pull_writes_moving_piston_flight() {
     world.advance(8, &mut torches);
     assert_eq!(world.state_at(head), stone, "the pull lands at the head cell");
     assert_eq!(
-        reg.get_prop(world.state_at(piston), "extended").as_deref(),
+        reg.get_prop(world.state_at(piston), "extended"),
         Some("false"),
         "the base's own entity lands the retracted base"
     );

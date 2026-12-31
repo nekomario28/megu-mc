@@ -985,17 +985,17 @@ fn multiway_wall_post_and_compatible_fence_pane_connections() {
         reg.state_of("minecraft:cobblestone_wall", None), "waterlogged", "true",
     );
     let north = reg.wall_after_full_neighbor(waterlogged, stone, air, 2).unwrap();
-    assert_eq!(reg.get_prop(north, "north").as_deref(), Some("low"));
-    assert_eq!(reg.get_prop(north, "up").as_deref(), Some("true"));
+    assert_eq!(reg.get_prop(north, "north"), Some("low"));
+    assert_eq!(reg.get_prop(north, "up"), Some("true"));
     let straight = reg.wall_after_full_neighbor(north, stone, air, 3).unwrap();
-    assert_eq!(reg.get_prop(straight, "south").as_deref(), Some("low"));
-    assert_eq!(reg.get_prop(straight, "up").as_deref(), Some("false"));
+    assert_eq!(reg.get_prop(straight, "south"), Some("low"));
+    assert_eq!(reg.get_prop(straight, "up"), Some("false"));
     let tee = reg.wall_after_full_neighbor(straight, stone, air, 5).unwrap();
-    assert_eq!(reg.get_prop(tee, "east").as_deref(), Some("low"));
-    assert_eq!(reg.get_prop(tee, "up").as_deref(), Some("true"));
+    assert_eq!(reg.get_prop(tee, "east"), Some("low"));
+    assert_eq!(reg.get_prop(tee, "up"), Some("true"));
     let straight_again = reg.wall_after_full_neighbor(tee, air, air, 5).unwrap();
     assert_eq!(straight_again, straight, "T junction disconnect restores straight wall");
-    assert_eq!(reg.get_prop(straight_again, "waterlogged").as_deref(), Some("true"));
+    assert_eq!(reg.get_prop(straight_again, "waterlogged"), Some("true"));
     assert_eq!(
         reg.wall_after_full_neighbor(straight_again, air, air, 3).unwrap(),
         north,
@@ -1006,7 +1006,7 @@ fn multiway_wall_post_and_compatible_fence_pane_connections() {
     let spruce = reg.state_of("minecraft:spruce_fence", None);
     let nether = reg.state_of("minecraft:nether_brick_fence", None);
     let joined = reg.connection_after_neighbor(fence, spruce, air, 5).unwrap();
-    assert_eq!(reg.get_prop(joined, "east").as_deref(), Some("true"));
+    assert_eq!(reg.get_prop(joined, "east"), Some("true"));
     assert!(reg.connection_after_neighbor(fence, nether, air, 5).is_none());
     assert_eq!(
         reg.connection_after_neighbor(joined, air, air, 5).unwrap(),
@@ -1016,7 +1016,7 @@ fn multiway_wall_post_and_compatible_fence_pane_connections() {
     let pane = reg.state_of("minecraft:glass_pane", None);
     let bars = reg.state_of("minecraft:iron_bars", None);
     let joined = reg.connection_after_neighbor(pane, bars, air, 4).unwrap();
-    assert_eq!(reg.get_prop(joined, "west").as_deref(), Some("true"));
+    assert_eq!(reg.get_prop(joined, "west"), Some("true"));
     assert_eq!(
         reg.connection_after_neighbor(joined, air, air, 4).unwrap(),
         pane,
@@ -1049,17 +1049,17 @@ fn runtime_connected_shapes_connect_and_disconnect_with_waterlogged_retained() {
         set_block(pos.0, pos.1, pos.2, state);
     }
     set_block(p.0, p.1, p.2, stone);
-    assert_eq!(reg.get_prop(block_at(east.0, east.1, east.2), "west").as_deref(), Some("true"));
-    assert_eq!(reg.get_prop(block_at(west.0, west.1, west.2), "east").as_deref(), Some("true"));
-    assert_eq!(reg.get_prop(block_at(north.0, north.1, north.2), "south").as_deref(), Some("low"));
+    assert_eq!(reg.get_prop(block_at(east.0, east.1, east.2), "west"), Some("true"));
+    assert_eq!(reg.get_prop(block_at(west.0, west.1, west.2), "east"), Some("true"));
+    assert_eq!(reg.get_prop(block_at(north.0, north.1, north.2), "south"), Some("low"));
     set_block(p.0, p.1, p.2, air);
-    assert_eq!(reg.get_prop(block_at(east.0, east.1, east.2), "west").as_deref(), Some("false"));
-    assert_eq!(reg.get_prop(block_at(west.0, west.1, west.2), "east").as_deref(), Some("false"));
-    assert_eq!(reg.get_prop(block_at(north.0, north.1, north.2), "south").as_deref(), Some("none"));
-    assert_eq!(reg.get_prop(block_at(west.0, west.1, west.2), "waterlogged").as_deref(), Some("true"));
+    assert_eq!(reg.get_prop(block_at(east.0, east.1, east.2), "west"), Some("false"));
+    assert_eq!(reg.get_prop(block_at(west.0, west.1, west.2), "east"), Some("false"));
+    assert_eq!(reg.get_prop(block_at(north.0, north.1, north.2), "south"), Some("none"));
+    assert_eq!(reg.get_prop(block_at(west.0, west.1, west.2), "waterlogged"), Some("true"));
     // Re-applying the same state does not start an endless shape cascade.
     set_block(p.0, p.1, p.2, air);
-    assert_eq!(reg.get_prop(block_at(west.0, west.1, west.2), "east").as_deref(), Some("false"));
+    assert_eq!(reg.get_prop(block_at(west.0, west.1, west.2), "east"), Some("false"));
     WATERLOGGED_DEFER.with(|v| v.borrow_mut().clear());
 }
 
@@ -1207,7 +1207,7 @@ fn world_mechanisms_fluid_wash_away_excludes_waterloggable_hosts() {
         assert!(reg.get_prop(state, "waterlogged").is_some(), "{name} is waterloggable in Java 1.21.1");
         assert!(!fluid_washes_away(reg, state), "waterlogging retains the host {name}");
         let wet = reg.with_prop(state, "waterlogged", "true");
-        assert_eq!(reg.get_prop(wet, "waterlogged").as_deref(), Some("true"));
+        assert_eq!(reg.get_prop(wet, "waterlogged"), Some("true"));
         assert!(!fluid_washes_away(reg, wet));
     }
     for name in [
@@ -1538,19 +1538,19 @@ fn leaf_updates_wait_for_an_eligible_chunk_and_propagate() {
     TICK_IDX.store(old_tick + 1, Ordering::Relaxed);
     scheduled_block_tick();
     assert_eq!(
-        reg.get_prop(block_at(1, 220, 0), "distance").as_deref(),
+        reg.get_prop(block_at(1, 220, 0), "distance"),
         Some("7")
     );
     set_test_region(HashSet::from([(0, 0)]), HashSet::from([(0, 0)]));
     scheduled_block_tick();
     assert_eq!(
-        reg.get_prop(block_at(1, 220, 0), "distance").as_deref(),
+        reg.get_prop(block_at(1, 220, 0), "distance"),
         Some("1")
     );
     TICK_IDX.store(old_tick + 2, Ordering::Relaxed);
     scheduled_block_tick();
     assert_eq!(
-        reg.get_prop(block_at(p.0, p.1, p.2), "distance").as_deref(),
+        reg.get_prop(block_at(p.0, p.1, p.2), "distance"),
         Some("2")
     );
     set_block(0, 220, 0, 0);
@@ -1559,11 +1559,11 @@ fn leaf_updates_wait_for_an_eligible_chunk_and_propagate() {
         scheduled_block_tick();
     }
     assert_eq!(
-        reg.get_prop(block_at(1, 220, 0), "distance").as_deref(),
+        reg.get_prop(block_at(1, 220, 0), "distance"),
         Some("7")
     );
     assert_eq!(
-        reg.get_prop(block_at(p.0, p.1, p.2), "distance").as_deref(),
+        reg.get_prop(block_at(p.0, p.1, p.2), "distance"),
         Some("7")
     );
     TICK_IDX.store(old_tick, Ordering::Relaxed);

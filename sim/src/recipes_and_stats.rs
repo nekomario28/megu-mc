@@ -1001,6 +1001,10 @@ impl PlayerStats {
     pub fn len(&self) -> usize {
         self.counts.len()
     }
+
+    pub fn is_empty(&self) -> bool {
+        self.counts.is_empty()
+    }
 }
 
 /// Snapshot codec: a VarInt entry count, then `(category, stat_id,

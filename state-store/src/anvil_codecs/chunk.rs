@@ -147,8 +147,8 @@ where
     }))
 }
 
-/// Decode one chunk record's root compound. `fallback` supplies the position
-/// when the (optional) `xPos`/`zPos` fields are absent.
+// Decode one chunk record's root compound. `fallback` supplies the position
+// when the (optional) `xPos`/`zPos` fields are absent.
 
 /// plus one palette index per cell. Biome cells are data — the live world never
 /// edits them (`anvil_chunk_edits` applies blocks only), so a section an import
@@ -197,12 +197,12 @@ impl AnvilSectionBiomes {
 /// by the chunk NBT budget, so the cap only trims hostile input.
 pub const ANVIL_SOURCE_SECTIONS_PER_CHUNK: usize = 64;
 
-/// The imported biome overlay: `(dim, cx, cz)` -> section `Y` -> the source's
-/// cells. Captured at decode; an export re-emits them for the same section, so a
-/// Vanilla world's biome map survives Megu's save. Without it every section of
-/// every written chunk is answered by `anvil_export_biomes` — this build's
-/// generator, or `minecraft:plains` where no generator covers the dimension — and
-/// the source's biome cells are silently rewritten on the first save.
+// The imported biome overlay: `(dim, cx, cz)` -> section `Y` -> the source's
+// cells. Captured at decode; an export re-emits them for the same section, so a
+// Vanilla world's biome map survives Megu's save. Without it every section of
+// every written chunk is answered by `anvil_export_biomes` — this build's
+// generator, or `minecraft:plains` where no generator covers the dimension — and
+// the source's biome cells are silently rewritten on the first save.
 
 pub fn anvil_pack_section(cells: &[u32; 4096], palette: &mut Vec<u32>) -> Option<Vec<i64>> {
     let mut index_of = HashMap::with_capacity(64);
@@ -338,8 +338,8 @@ where
 // (`heightmap_counts`), the same question vanilla's `Types.isOpaque` and
 // `Types.isOpaqueAfterLeaves` answer.
 
-/// The four persisted heightmap types, keyed by vanilla's compound entry name.
-/// `WORLD_SURFACE_WG`/`OCEAN_FLOOR_WG` are generation scratch and never saved.
+// The four persisted heightmap types, keyed by vanilla's compound entry name.
+// `WORLD_SURFACE_WG`/`OCEAN_FLOOR_WG` are generation scratch and never saved.
 
 /// Each array is indexed `(z << 4) | x` and holds the first free `y` *relative to
 /// the dimension floor*: vanilla's `Heightmap.getFirstAvailable` adds `minY`
@@ -414,6 +414,7 @@ where
 }
 
 /// Assemble one chunk's generated/imported sections with overlay edits applied.
+#[allow(clippy::too_many_arguments)]
 pub fn anvil_export_sections_core(
     base: Vec<(i32, Option<Box<[u32; 4096]>>)>,
     overlay: &HashMap<u32, u32>,

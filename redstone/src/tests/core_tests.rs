@@ -272,16 +272,16 @@ fn registry_states_drive_torch_wire_repeater_lamp_circuit() {
 
     RedstoneWorldAdapter::new(reg, &mut world, &mut torches)
         .propagate(&[torch, wire, repeater, lamp]);
-    assert_eq!(prop(&world, wire, "power").as_deref(), Some("15"));
-    assert_eq!(prop(&world, repeater, "powered").as_deref(), Some("false"));
+    assert_eq!(prop(&world, wire, "power"), Some("15"));
+    assert_eq!(prop(&world, repeater, "powered"), Some("false"));
     assert!(world
         .pending
         .iter()
         .any(|&(due, tick)| due == 2 && tick.pos == repeater));
 
     world.advance(2, &mut torches);
-    assert_eq!(prop(&world, repeater, "powered").as_deref(), Some("true"));
-    assert_eq!(prop(&world, lamp, "lit").as_deref(), Some("true"));
+    assert_eq!(prop(&world, repeater, "powered"), Some("true"));
+    assert_eq!(prop(&world, lamp, "lit"), Some("true"));
 
     world.advance(3, &mut torches);
     let source = RsPos(-1, 0, 0);
@@ -299,13 +299,13 @@ fn registry_states_drive_torch_wire_repeater_lamp_circuit() {
         .iter()
         .any(|&(due, tick)| due == 5 && tick.pos == torch));
     world.advance(5, &mut torches);
-    assert_eq!(prop(&world, torch, "lit").as_deref(), Some("false"));
-    assert_eq!(prop(&world, wire, "power").as_deref(), Some("0"));
+    assert_eq!(prop(&world, torch, "lit"), Some("false"));
+    assert_eq!(prop(&world, wire, "power"), Some("0"));
     world.advance(7, &mut torches);
-    assert_eq!(prop(&world, repeater, "powered").as_deref(), Some("false"));
-    assert_eq!(prop(&world, lamp, "lit").as_deref(), Some("true"));
+    assert_eq!(prop(&world, repeater, "powered"), Some("false"));
+    assert_eq!(prop(&world, lamp, "lit"), Some("true"));
     world.advance(11, &mut torches);
-    assert_eq!(prop(&world, lamp, "lit").as_deref(), Some("false"));
+    assert_eq!(prop(&world, lamp, "lit"), Some("false"));
 }
 
 fn wire() -> RsBlock {

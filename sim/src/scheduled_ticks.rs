@@ -1651,6 +1651,12 @@ fn peek_within(
     }
 }
 
+impl Default for ScheduledTicks {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ScheduledTicks {
     pub fn new() -> Self {
         Self {

@@ -1252,10 +1252,10 @@ mod block_use_parity_tests {
         set_block_dim(dim, pos.0, pos.1, pos.2, lever);
         assert!(try_use_block_family(&me, dim, pos, lever, 0, 1));
         let pressed = block_at_dim(dim, pos.0, pos.1, pos.2);
-        assert_eq!(reg.get_prop(pressed, "powered").as_deref(), Some("true"));
+        assert_eq!(reg.get_prop(pressed, "powered"), Some("true"));
         assert!(try_use_block_family(&me, dim, pos, pressed, 0, 1));
         assert_eq!(
-            reg.get_prop(block_at_dim(dim, pos.0, pos.1, pos.2), "powered").as_deref(),
+            reg.get_prop(block_at_dim(dim, pos.0, pos.1, pos.2), "powered"),
             Some("false")
         );
 
@@ -1263,7 +1263,7 @@ mod block_use_parity_tests {
         set_block_dim(dim, pos.0, pos.1, pos.2, button);
         assert!(try_use_block_family(&me, dim, pos, button, 0, 1));
         let held_down = block_at_dim(dim, pos.0, pos.1, pos.2);
-        assert_eq!(reg.get_prop(held_down, "powered").as_deref(), Some("true"));
+        assert_eq!(reg.get_prop(held_down, "powered"), Some("true"));
         // Vanilla CONSUMEs a second press while powered — no state change.
         assert!(try_use_block_family(&me, dim, pos, held_down, 0, 1));
         assert_eq!(block_at_dim(dim, pos.0, pos.1, pos.2), held_down);
@@ -1333,10 +1333,10 @@ mod block_use_parity_tests {
         // The default light level is 15, so the first cycle wraps to 0.
         assert!(try_use_block_family(&op, dim, pos, light, 0, 1));
         let dimmed = block_at_dim(dim, pos.0, pos.1, pos.2);
-        assert_eq!(reg.get_prop(dimmed, "level").as_deref(), Some("0"));
+        assert_eq!(reg.get_prop(dimmed, "level"), Some("0"));
         assert!(try_use_block_family(&op, dim, pos, dimmed, 0, 1));
         assert_eq!(
-            reg.get_prop(block_at_dim(dim, pos.0, pos.1, pos.2), "level").as_deref(),
+            reg.get_prop(block_at_dim(dim, pos.0, pos.1, pos.2), "level"),
             Some("1"),
             "the level cycles (level + 1) % 16"
         );
@@ -1350,13 +1350,13 @@ mod block_use_parity_tests {
         assert!(try_use_block_family(&me, dim, pos, comparator, 0, 1));
         let cycled = block_at_dim(dim, pos.0, pos.1, pos.2);
         assert_ne!(cycled, comparator);
-        assert_eq!(reg.get_prop(cycled, "mode").as_deref(), Some("subtract"));
+        assert_eq!(reg.get_prop(cycled, "mode"), Some("subtract"));
 
         let repeater = reg.state_of("minecraft:repeater", None);
         set_block_dim(dim, pos.0, pos.1, pos.2, repeater);
         assert!(try_use_block_family(&me, dim, pos, repeater, 0, 1));
         assert_eq!(
-            reg.get_prop(block_at_dim(dim, pos.0, pos.1, pos.2), "delay").as_deref(),
+            reg.get_prop(block_at_dim(dim, pos.0, pos.1, pos.2), "delay"),
             Some("2")
         );
         set_block_dim(dim, pos.0, pos.1, pos.2, 0);
@@ -1379,7 +1379,7 @@ mod block_use_parity_tests {
         set_block_dim(dim, pos.0, pos.1, pos.2, gate);
         assert!(try_use_block_family(&me, dim, pos, gate, 0, 1));
         let opened = block_at_dim(dim, pos.0, pos.1, pos.2);
-        assert_eq!(reg.get_prop(opened, "open").as_deref(), Some("true"));
+        assert_eq!(reg.get_prop(opened, "open"), Some("true"));
 
         let bush = reg.with_prop(
             reg.state_of("minecraft:sweet_berry_bush", None),
@@ -1389,7 +1389,7 @@ mod block_use_parity_tests {
         set_block_dim(dim, pos.0, pos.1, pos.2, bush);
         assert!(try_use_block_family(&me, dim, pos, bush, 0, 1));
         assert_eq!(
-            reg.get_prop(block_at_dim(dim, pos.0, pos.1, pos.2), "age").as_deref(),
+            reg.get_prop(block_at_dim(dim, pos.0, pos.1, pos.2), "age"),
             Some("1")
         );
         set_block_dim(dim, pos.0, pos.1, pos.2, 0);
@@ -1432,7 +1432,7 @@ mod block_use_parity_tests {
         {
             let state = reg.with_prop(base, "facing", facing);
             assert_eq!(
-                reg.get_prop(state, "facing").as_deref(),
+                reg.get_prop(state, "facing"),
                 Some(facing),
                 "{facing} must be a real facing value"
             );
@@ -1547,8 +1547,7 @@ mod block_use_parity_tests {
             assert!((sat - CAKE_SLICE_SATURATION).abs() < 1e-6, "saturation {sat}");
             let advanced = (bites + 1).to_string();
             assert_eq!(
-                reg.get_prop(block_at_dim(dim, pos.0, pos.1, pos.2), "bites")
-                    .as_deref(),
+                reg.get_prop(block_at_dim(dim, pos.0, pos.1, pos.2), "bites"),
                 Some(advanced.as_str()),
                 "bites after slice {bites}"
             );
@@ -1588,7 +1587,7 @@ mod block_use_parity_tests {
         assert_eq!(me.hunger_guard().food, 20);
         let after = block_at_dim(dim, pos.0, pos.1, pos.2);
         assert_eq!(reg.name_of(after), "minecraft:cake");
-        assert_eq!(reg.get_prop(after, "bites").as_deref(), Some("1"));
+        assert_eq!(reg.get_prop(after, "bites"), Some("1"));
         let candle = name_to_item("red_candle").expect("red_candle item");
         let dropped = {
             let mut ds = drops().lock_unpoison();

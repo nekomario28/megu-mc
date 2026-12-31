@@ -873,7 +873,7 @@ pub fn parse_item_comps<C: ItemComponentEnv>(arg: &str, ctx: &C) -> ComponentLis
                 });
                 if potion_id.is_some() || custom_color.is_some() || !custom_effects.is_empty() {
                     let data = ctx.encode_potion_contents_payload(
-                        potion_id.map(|id| id as i64),
+                        potion_id,
                         custom_color,
                         &custom_effects,
                     );

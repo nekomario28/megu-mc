@@ -1608,7 +1608,7 @@ fn sculk_regrow_restores_supported_remembered_faces() {
         assert_eq!(reg.name_of(st), "minecraft:sculk_vein");
         assert_eq!(super::spc_face_mask(reg, st), 1);
         assert_eq!(
-            reg.get_prop(st, "waterlogged").as_deref(),
+            reg.get_prop(st, "waterlogged"),
             Some(if waterlogged { "true" } else { "false" })
         );
         assert_eq!(
@@ -2494,14 +2494,14 @@ fn chorus_plant_matches_native_cells_states_and_rng() {
                         .iter()
                         .enumerate()
                     {
-                        if reg.get_prop(state, name).as_deref() == Some("true") {
+                        if reg.get_prop(state, name) == Some("true") {
                             mask |= 1 << i;
                         }
                     }
                     format!("plant:{mask}")
                 }
                 "minecraft:chorus_flower" => {
-                    assert_eq!(reg.get_prop(state, "age").as_deref(), Some("5"));
+                    assert_eq!(reg.get_prop(state, "age"), Some("5"));
                     "flower:5".to_string()
                 }
                 name => panic!("unexpected chorus state {name}"),
@@ -2802,7 +2802,7 @@ fn monster_room_cells_and_rng_match_native() {
                 chests += 1;
                 reg.get_prop(st, "facing").unwrap()
             } else {
-                "-".into()
+                "-"
             };
             cells.push(format!("{x},{y},{z}:{name}:{facing}\n"));
         }
@@ -2914,11 +2914,11 @@ fn simple_block_places_both_halves_or_neither() {
     );
     assert_eq!(ctx.wr.len(), 2);
     assert_eq!(
-        reg.get_prop(ctx.get(0, 200, 0), "waterlogged").as_deref(),
+        reg.get_prop(ctx.get(0, 200, 0), "waterlogged"),
         Some("true")
     );
     assert_eq!(
-        reg.get_prop(ctx.get(0, 201, 0), "waterlogged").as_deref(),
+        reg.get_prop(ctx.get(0, 201, 0), "waterlogged"),
         Some("false")
     );
     assert!(!reg.is_double_plant(reg.state_of("minecraft:oak_stairs", None)));
@@ -4133,7 +4133,7 @@ fn multiface_cells_and_following_rng_match_native() {
             .iter()
             .enumerate()
             {
-                if reg.get_prop(state, p).as_deref() == Some("true") {
+                if reg.get_prop(state, p) == Some("true") {
                     mask |= 1 << i;
                 }
             }
@@ -5431,7 +5431,7 @@ fn geode_hangs_crystals_only_in_air_or_a_water_source() {
                     reg.name_of(at)
                 );
                 assert_eq!(
-                    reg.get_prop(st, "waterlogged").as_deref(),
+                    reg.get_prop(st, "waterlogged"),
                     Some(if water_source { "true" } else { "false" }),
                     "{name}: WATERLOGGED follows FluidState.isSource"
                 );
@@ -5584,7 +5584,7 @@ fn sea_pickle_places_on_water_over_a_solid_top_face_and_draws_first() {
             "pickles must come from nextInt(4) + 1, got {pickles}"
         );
         assert_eq!(
-            reg.get_prop(*st, "waterlogged").as_deref(),
+            reg.get_prop(*st, "waterlogged"),
             Some("true"),
             "the default sea pickle is waterlogged"
         );
@@ -6281,12 +6281,12 @@ fn dripstone_cluster_pools_lower_the_stalagmite_into_the_water() {
         if reg.name_of(st) == "minecraft:pointed_dripstone" {
             // the pool's cell: the tip replaced the water it had just written
             assert_eq!(
-                reg.get_prop(st, "vertical_direction").as_deref(),
+                reg.get_prop(st, "vertical_direction"),
                 Some("up"),
                 "a lowered tip at {px},{pz} must grow up"
             );
             assert_eq!(
-                reg.get_prop(st, "waterlogged").as_deref(),
+                reg.get_prop(st, "waterlogged"),
                 Some("true"),
                 "the tip standing in the pool at {px},{pz} is waterlogged"
             );

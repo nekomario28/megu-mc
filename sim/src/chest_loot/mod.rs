@@ -557,8 +557,8 @@ pub fn number_i32(j: Option<&J>, rng: &mut Lcg, level: i32) -> i32 {
     }
 }
 
-/// A predicate flag absent from the JSON is not checked; when present the
-/// entity's flag must equal it (including an explicit `false`).
+// A predicate flag absent from the JSON is not checked; when present the
+// entity's flag must equal it (including an explicit `false`).
 
 pub type CustomLootCondition =
     std::sync::Arc<dyn Fn(&J, &LootContext, &mut Lcg) -> bool + Send + Sync>;
@@ -828,11 +828,11 @@ pub fn item_modifier_body(host: &LootHost, id: &str) -> Option<String> {
         .cloned()
 }
 
-/// Bound on nested `reference` resolution. Vanilla's own guard is a visited-set
-/// hash of the condition/function instances it is already evaluating
-/// (`ConditionReference` logs "Detected infinite loop in loot tables"); a name
-/// stack plus a depth cap answers the same question without needing identity
-/// hashes.
+// Bound on nested `reference` resolution. Vanilla's own guard is a visited-set
+// hash of the condition/function instances it is already evaluating
+// (`ConditionReference` logs "Detected infinite loop in loot tables"); a name
+// stack plus a depth cap answers the same question without needing identity
+// hashes.
 
 pub fn loot_id(id: &str) -> String {
     if id.contains(':') {

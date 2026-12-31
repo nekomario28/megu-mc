@@ -559,6 +559,12 @@ pub fn low_memory_mode() -> bool {
 /// plain frame, or only its compressed form once a compressed client asks.
 pub const CHUNK_PACKET_CACHE_CAP: usize = 2048;
 
+impl Default for ChunkPacketCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ChunkPacketCache {
     pub fn new() -> Self {
         let capacity = if low_memory_mode() {
@@ -825,6 +831,12 @@ mod chunk_packet_cache_test_ext {
 pub struct PacketCoalescer {
     buf: Vec<u8>,
     capacity: usize,
+}
+
+impl Default for PacketCoalescer {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl PacketCoalescer {
@@ -1541,6 +1553,12 @@ impl Drop for IpSlot {
     }
 }
 
+impl Default for IpConnections {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl IpConnections {
     pub const fn new() -> Self {
         IpConnections {
@@ -1626,6 +1644,12 @@ impl Drop for LoginGuard {
         {
             h.swap_remove(i);
         }
+    }
+}
+
+impl Default for LoginRegistry {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -1860,6 +1884,12 @@ pub struct AuthThrottle {
 const MAX_LOCKOUT: Duration = Duration::from_secs(15 * 60);
 const FORGET_AFTER: Duration = Duration::from_secs(60 * 60);
 const MAX_TRACKED: usize = 1024;
+
+impl Default for AuthThrottle {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl AuthThrottle {
     pub const fn new() -> Self {

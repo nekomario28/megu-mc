@@ -2314,10 +2314,10 @@ const SHIELD_DISABLE_GT: u32 = 100;
 /// Wall-clock form of the disable window the `shield_cd` timestamp tracks.
 const SHIELD_DISABLE_DUR: Duration = Duration::from_secs(5);
 
-/// eid -> the server tick the Riptide spin attack ends (`startAutoSpinAttack`).
-/// kind==1 (trident) projectile eids already seen on a tick (Riptide resolves
-/// on first observation).
-/// kind==1 projectile eids currently in Loyalty return flight.
+// eid -> the server tick the Riptide spin attack ends (`startAutoSpinAttack`).
+// kind==1 (trident) projectile eids already seen on a tick (Riptide resolves
+// on first observation).
+// kind==1 projectile eids currently in Loyalty return flight.
 
 /// Per-tick state maintenance for this lane: prunes the eid-keyed lane maps
 /// against the live client set.
@@ -2652,10 +2652,10 @@ pub(crate) fn firework_explode(dim: DimId, x: f64, y: f64, z: f64, explosions: i
     }
 }
 
-/// Per-mob age for `wind_charge`/`breeze_wind_charge` projectile entities.
+// Per-mob age for `wind_charge`/`breeze_wind_charge` projectile entities.
 
-/// Optional thrower entity id for thrown `wind_charge` projectiles so they do
-/// not collide with their own thrower on spawn and can credit fall-reset/damage.
+// Optional thrower entity id for thrown `wind_charge` projectiles so they do
+// not collide with their own thrower on spawn and can credit fall-reset/damage.
 
 fn retain_wind_charge_throwers(seen: &HashSet<i32>) {
     wind_charge_throwers().retain(|eid, _| seen.contains(eid));
@@ -9070,7 +9070,7 @@ pub(crate) fn player_on_climbable_dim(c: &Client, x: f64, y: f64, z: f64) -> boo
         return true;
     }
     if !reg.name_of(st).ends_with("_trapdoor")
-        || reg.get_prop(st, "open").as_deref() != Some("true")
+        || reg.get_prop(st, "open") != Some("true")
     {
         return false;
     }
@@ -12675,7 +12675,7 @@ mod vanilla_combat2_tests {
             g.set_block(d, 9509, 200, 0, power);
             let latched = block_at_dim(d, 9508, 200, 0);
             assert_eq!(
-                reg.get_prop(latched, "powered").as_deref(),
+                reg.get_prop(latched, "powered"),
                 Some("true"),
                 "the live pass latches POWERED from the adjacent redstone block"
             );
@@ -12692,7 +12692,7 @@ mod vanilla_combat2_tests {
             assert!(wind_charge_trigger_at(d, 9600, 200, 0));
             let st2 = block_at_dim(d, 9600, 200, 0);
             assert_eq!(
-                breg().unwrap().get_prop(st2, "powered").as_deref(),
+                breg().unwrap().get_prop(st2, "powered"),
                 Some("false")
             );
         }
@@ -12713,7 +12713,7 @@ mod vanilla_combat2_tests {
         // Both halves carry `open=true` after one burst.
         for y in [200, 201] {
             let st = block_at_dim(d, 9600, y, 0);
-            assert_eq!(reg.get_prop(st, "open").as_deref(), Some("true"), "half at y={y}");
+            assert_eq!(reg.get_prop(st, "open"), Some("true"), "half at y={y}");
         }
     }
 
@@ -13497,7 +13497,7 @@ mod vanilla_combat2_tests {
         assert_eq!(mob.fire_ticks.get(), 0,
             "water cauldron quenches a burning entity");
         assert_eq!(
-            reg.get_prop(block_at_dim(DimId::Overworld, 33_010, 81, 33_000), "level").as_deref(),
+            reg.get_prop(block_at_dim(DimId::Overworld, 33_010, 81, 33_000), "level"),
             Some("1"),
             "extinguishing drops one cauldron level",
         );

@@ -1697,7 +1697,7 @@ fn frost_walker_freeze(c: &Client) -> usize {
                 }
                 let st = block_at_dim(dim, cx, cy, cz);
                 if reg.name_of(st) != "minecraft:water"
-                    || reg.get_prop(st, "level").as_deref() != Some("0")
+                    || reg.get_prop(st, "level") != Some("0")
                 {
                     continue;
                 }
@@ -1710,11 +1710,11 @@ fn frost_walker_freeze(c: &Client) -> usize {
     frozen
 }
 
-/// Owner eid -> the Luck of the Sea-adjusted catch weights for the bobber
-/// currently in the water (`gameplay/fishing` pays treasure/junk/fish).
+// Owner eid -> the Luck of the Sea-adjusted catch weights for the bobber
+// currently in the water (`gameplay/fishing` pays treasure/junk/fish).
 
-/// Bobber eids whose Lure wait reduction already landed on `Bobber.age`;
-/// entries are pruned the moment the bobber leaves the store.
+// Bobber eids whose Lure wait reduction already landed on `Bobber.age`;
+// entries are pruned the moment the bobber leaves the store.
 
 /// The vanilla `gameplay/fishing` base weights: 5% treasure, 10% junk, fish
 /// the remainder.
@@ -6613,7 +6613,7 @@ pub(crate) fn clear_copper_on_lightning_strike(
     };
     let struck = block_at_dim(dim, strike_x, strike_y, strike_z);
     let (ox, oy, oz) = if reg.name_of(struck) == "minecraft:lightning_rod" {
-        match reg.get_prop(struck, "facing").as_deref() {
+        match reg.get_prop(struck, "facing") {
             Some("up") => (strike_x, strike_y - 1, strike_z),
             Some("down") => (strike_x, strike_y + 1, strike_z),
             Some("north") => (strike_x, strike_y, strike_z + 1),
@@ -6711,7 +6711,7 @@ fn living_coral_dead_name(block_name: &str) -> Option<String> {
 /// `waterlogged=true`.
 fn coral_cell_is_water(reg: &crate::block_registry::BReg, st: u32) -> bool {
     reg.name_of(st) == "minecraft:water"
-        || reg.get_prop(st, "waterlogged").as_deref() == Some("true")
+        || reg.get_prop(st, "waterlogged") == Some("true")
 }
 
 /// Vanilla `CoralBlock.scanForWater` (6 cardinal neighbors) and

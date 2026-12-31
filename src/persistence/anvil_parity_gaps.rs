@@ -1612,6 +1612,7 @@ fn anvil_primed_entity_tag(primed: &Primed, dim: DimId) -> (DimId, [u8; 16], Anv
     pairs.push(("block_state", state));
     (dim, uuid, anvil_obj(&pairs))
 }
+#[allow(clippy::too_many_arguments)]
 fn anvil_pearl_entity_tag(
     eid: i32,
     owner: i32,
@@ -1685,6 +1686,7 @@ fn anvil_live_nonmob_entities() -> Vec<(DimId, [u8; 16], AnvilNbt)> {
     for entry in primed_snapshot {
         out.push(anvil_primed_entity_tag(&entry, entity_dim_of(entry.eid)));
     }
+    #[allow(clippy::type_complexity)]
     let pearl_snapshot: Vec<(i32, i32, f64, f64, f64, f64, f64, f64)> = pearls()
         .lock_unpoison()
         .iter()
@@ -2170,10 +2172,7 @@ mod anvil_parity_gaps_tests {
     #[test]
     fn vanilla_stats_and_advancement_json_round_trip() {
         let _guard = world_guard(); let old_done = std::mem::take(&mut *adv_done());
-        let old_core = std::mem::replace(
-            &mut *player_advancements(),
-            AdvancementTracker::default(),
-        ); let old_dp = std::mem::take(&mut *adv_prog());
+        let old_core = std::mem::take(&mut *player_advancements()); let old_dp = std::mem::take(&mut *adv_prog());
         let old_stats = std::mem::take(&mut *player_stats().lock_unpoison()); let old_names = anvil_player_names().lock_unpoison().clone();
         let dir = tmp_anvil_dir("aux-json"); let uuid = [0x6bu8; 16];
         anvil_player_names().lock_unpoison().insert(uuid, "AdvTester".to_owned()); let stone_id = rbs_protocol_table()

@@ -241,7 +241,7 @@ use super::*;
         let mut reader = brigadier::StringReader::new("{powered:1b}");
         let tag = execute_read_snbt(&mut reader, 0).expect("the powered byte parses");
         data_entity_extras()
-            .insert("e:960001".to_owned(), tag);
+            .insert("e:960001", tag);
         assert!(creeper_powered(960_001));
 
         let reg = breg().unwrap();

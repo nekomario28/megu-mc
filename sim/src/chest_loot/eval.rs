@@ -330,9 +330,9 @@ pub const CREEPER_DROP_MUSIC_DISCS: &[&str] = &[
     "minecraft:music_disc_wait",
 ];
 
-/// Item-tag resolver for built-in table rolls. A tag an enabled pack defines is
-/// expanded from `data/<ns>/tags/item/`; a packless checkout falls back to the
-/// one pinned tag the 1.21.1 tables name, and an unknown tag expands to
+// Item-tag resolver for built-in table rolls. A tag an enabled pack defines is
+// expanded from `data/<ns>/tags/item/`; a packless checkout falls back to the
+// one pinned tag the 1.21.1 tables name, and an unknown tag expands to
 
 pub fn split_loot_items_for_container(
     items: Vec<LootItem>,

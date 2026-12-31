@@ -1353,7 +1353,7 @@ mod p8a_parity_tests {
     }
 }
 
-//// Lane W3 live-wire coverage: the W-BE registry through the
+/// Lane W3 live-wire coverage: the W-BE registry through the
 /// `block_entities` `game_tick` stage, the live policy into the join fair-play
 /// signal and play frame bound.
 #[cfg(all(test, megu_vanilla_data))]

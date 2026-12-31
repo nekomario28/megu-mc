@@ -185,7 +185,7 @@ fn place_blocks_updates_inside_boundary_shapes_and_schedules_inside_fluids() {
         )
         .unwrap());
     assert_eq!(
-        reg.get_prop(ctx.get(p_fence.0, p_fence.1, p_fence.2), "west").as_deref(),
+        reg.get_prop(ctx.get(p_fence.0, p_fence.1, p_fence.2), "west"),
         Some("true"),
         "placed inside fence must connect to adjacent world full cube"
     );
@@ -237,7 +237,7 @@ fn neighbour_shapes_pass_connects_a_fully_surrounded_written_fence() {
     let placed = ctx.get(8, 72, 8);
     for side in ["north", "south", "west", "east"] {
         assert_eq!(
-            reg.get_prop(placed, side).as_deref(),
+            reg.get_prop(placed, side),
             Some("true"),
             "a written fence inside written cubes connects on {side}"
         );
@@ -342,7 +342,7 @@ fn shared_update_families_finalize_at_template_edges() {
         .place_blocks(&mut ctx, &mut rng, placement((8, 72, 8)), &[], [0, 0, 0, 31, 255, 31])
         .unwrap());
     assert_eq!(
-        reg.get_prop(ctx.get(8, 72, 8), "snowy").as_deref(),
+        reg.get_prop(ctx.get(8, 72, 8), "snowy"),
         Some("true"),
         "grass under an outside snow block must turn snowy"
     );
@@ -1516,12 +1516,12 @@ fn place_blocks_transforms_directional_block_entities_and_stages_them() {
     // (x,y,z) -> (pivot.x + pivot.z - z, y, pivot.z - pivot.x + x); with
     // pivot (0,0,0): (x,y,z) -> (-z, y, x).
     assert_eq!(
-        reg.get_prop(ctx.get(8, 72, 8), "facing").as_deref(),
+        reg.get_prop(ctx.get(8, 72, 8), "facing"),
         Some("west"),
         "chest[facing=north]: mirror flips north->south, CW90 turns it to west"
     );
     assert_eq!(
-        reg.get_prop(ctx.get(8, 72, 9), "rotation").as_deref(),
+        reg.get_prop(ctx.get(8, 72, 9), "rotation"),
         Some("8"),
         "the pinned state-transform table maps sign rotation 4 under LEFT_RIGHT+CW90 to 8"
     );

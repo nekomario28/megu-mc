@@ -1160,7 +1160,7 @@ pub fn rs_push_block_of_state(reg: &BReg, state: u32) -> RsPushBlock {
         name,
         reg.is_air(state),
         reg.hardness_of(state),
-        reg.get_prop(state, "extended").as_deref() == Some("true"),
+        reg.get_prop(state, "extended") == Some("true"),
     );
     // `hasBlockEntity` is a per-state fact: `moving_piston` sits in the piston
     // type's `validBlocks` yet its block never implements `EntityBlock`, so the

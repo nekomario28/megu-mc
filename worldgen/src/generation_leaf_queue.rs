@@ -46,6 +46,12 @@ pub struct LeafQueue {
     nodes: Vec<Node>,
     len: usize,
 }
+impl Default for LeafQueue {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl LeafQueue {
     pub fn new() -> Self {
         Self {

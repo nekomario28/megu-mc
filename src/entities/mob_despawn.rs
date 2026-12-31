@@ -31,8 +31,8 @@ fn should_exempt_from_despawn(flags: MobPersistenceFlags) -> bool {
         || flags.tamed
 }
 
-/// Call from an entity interaction whenever its persistent attributes change.
-/// Entries are keyed by the live entity id, which is unique within a session.
+// Call from an entity interaction whenever its persistent attributes change.
+// Entries are keyed by the live entity id, which is unique within a session.
 
 fn set_mob_persistence_flags(eid: i32, flags: MobPersistenceFlags) {
     let mut known = mob_persistence_flags();
@@ -73,9 +73,9 @@ pub(crate) fn mark_mob_bucket_spawned(eid: i32) {
     update_mob_persistence_flags(eid, |flags| flags.from_bucket = true);
 }
 
-/// Items a live mob picked up off the ground (entity id -> item id). Vanilla
-/// `Mob`/`Fox`/`Allay` pickup implies `PersistenceRequired`: a mob carrying a
-/// found item never despawns.
+// Items a live mob picked up off the ground (entity id -> item id). Vanilla
+// `Mob`/`Fox`/`Allay` pickup implies `PersistenceRequired`: a mob carrying a
+// found item never despawns.
 
 /// Record one picked-up item and set `PersistenceRequired`, matching the
 /// vanilla pickup path (`Mob.setItemSlot` + `canPickUpLoot`).
@@ -127,7 +127,7 @@ pub(crate) fn try_mob_pickup_item(mob: &Mob, item_id: u32) -> bool {
     true
 }
 
-/// Drop every despawn-immunity record for a removed or dead mob.
+// Drop every despawn-immunity record for a removed or dead mob.
 
 /// Vanilla name-tag easter eggs, resolved from the entity type plus the exact
 /// custom name. Every name check is case-sensitive, matching

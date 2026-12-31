@@ -23406,6 +23406,9 @@ impl VanillaBiomes {
     pub fn len(&self) -> usize {
         self.ids().len()
     }
+    pub fn is_empty(&self) -> bool {
+        self.ids().is_empty()
+    }
     /// `true` for a bare dense id (`plains`, not `minecraft:plains`), the spelling the
     /// registry order is addressed by.
     pub fn contains(&self, name: &&str) -> bool {

@@ -283,6 +283,7 @@ pub struct RedstoneSimGrid {
 /// The world/update traits the redstone fixtures drive the engine through.
 /// Production reaches a real world host instead, so these impls are test-only.
 #[cfg(test)]
+#[allow(clippy::items_after_test_module)]
 mod redstone_sim_test_support {
     use super::*;
 

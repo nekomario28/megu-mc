@@ -2064,7 +2064,7 @@ fn shulker_box_can_open(dim: DimId, pos: BlockPos, state: u32) -> bool {
     let Some(facing) = reg.get_prop(state, "facing") else {
         return true;
     };
-    match facing_3d_index(&facing) {
+    match facing_3d_index(facing) {
         Some(index) => shulker_lid_unobstructed(dim, pos, index),
         None => true,
     }
@@ -2131,7 +2131,7 @@ fn try_place_candle_on_cake(
         return false;
     };
     if reg.name_of(clicked) != "minecraft:cake"
-        || reg.get_prop(clicked, "bites").as_deref() != Some("0")
+        || reg.get_prop(clicked, "bites") != Some("0")
     {
         return false;
     }

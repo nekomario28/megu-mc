@@ -426,12 +426,12 @@ pub(crate) fn classify_block_state_path_type(
         || name == "minecraft:magma_block"
         || name == "minecraft:lava_cauldron"
         || (reg.in_tag(state, "minecraft:campfires")
-            && reg.get_prop(state, "lit").as_deref() == Some("true"))
+            && reg.get_prop(state, "lit") == Some("true"))
     {
         return DamageFire;
     }
     if reg.in_tag(state, "minecraft:doors") {
-        return if reg.get_prop(state, "open").as_deref() == Some("true") {
+        return if reg.get_prop(state, "open") == Some("true") {
             DoorOpen
         } else if reg.in_tag(state, "minecraft:mob_interactable_doors") {
             DoorWoodClosed
@@ -448,7 +448,7 @@ pub(crate) fn classify_block_state_path_type(
     if reg.in_tag(state, "minecraft:fences")
         || reg.in_tag(state, "minecraft:walls")
         || (reg.in_tag(state, "minecraft:fence_gates")
-            && reg.get_prop(state, "open").as_deref() == Some("false"))
+            && reg.get_prop(state, "open") == Some("false"))
     {
         return Fence;
     }
@@ -476,7 +476,7 @@ fn land_pathfindable(reg: &crate::block_registry::BReg, state: u32, name: &str) 
     match crate::block_behaviour_facts().and_then(|facts| facts.walk_path_land(name)) {
         Some(WalkPathLand::Constant(answer)) => answer,
         Some(WalkPathLand::Property(property)) => {
-            reg.get_prop(state, property).as_deref() == Some("true")
+            reg.get_prop(state, property) == Some("true")
         }
         Some(WalkPathLand::Below { property, below }) => reg
             .get_prop(state, property)

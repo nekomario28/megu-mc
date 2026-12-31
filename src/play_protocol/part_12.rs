@@ -991,8 +991,8 @@ fn end_portal_ring_cell(
 ) -> bool {
     let st = block_at_dim(dim, x, y, z);
     reg.name_of(st) == "minecraft:end_portal_frame"
-        && reg.get_prop(st, "eye").as_deref() == Some("true")
-        && reg.get_prop(st, "facing").as_deref() == Some(want)
+        && reg.get_prop(st, "eye") == Some("true")
+        && reg.get_prop(st, "facing") == Some(want)
 }
 
 /// The twelve non-corner cells of a 5x5 end-portal ring anchored at `(ox, oz)`, each
@@ -1091,7 +1091,7 @@ fn try_insert_ender_eye(
         return false;
     };
     if reg.name_of(clicked) != "minecraft:end_portal_frame"
-        || reg.get_prop(clicked, "eye").as_deref() != Some("false")
+        || reg.get_prop(clicked, "eye") != Some("false")
     {
         return false;
     }
@@ -1889,7 +1889,7 @@ fn sign_yaw_degrees(st: u32) -> f64 {
     if let Some(rot) = reg.get_prop(st, "rotation") {
         return rot.parse::<f64>().unwrap_or(0.0) * 22.5;
     }
-    match reg.get_prop(st, "facing").as_deref() {
+    match reg.get_prop(st, "facing") {
         Some("south") => 0.0,
         Some("west") => 90.0,
         Some("north") => 180.0,

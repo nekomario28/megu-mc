@@ -2959,13 +2959,13 @@ fn update_tree_edge_outside(
 ) -> Option<u32> {
     if reg.is_double_plant(state) {
         let half = reg.get_prop(state, "half");
-        let is_lower = half.as_deref() == Some("lower");
-        let is_upper = half.as_deref() == Some("upper");
+        let is_lower = half == Some("lower");
+        let is_upper = half == Some("upper");
         if (is_lower && direction == 1) || (is_upper && direction == 0) {
             let want_other = if is_lower { "upper" } else { "lower" };
             let same_block = reg.block_id_of(neighbor) == reg.block_id_of(state);
             let pair_ok =
-                same_block && reg.get_prop(neighbor, "half").as_deref() == Some(want_other);
+                same_block && reg.get_prop(neighbor, "half") == Some(want_other);
             if !pair_ok {
                 return Some(reg.state_of("minecraft:air", None));
             }
@@ -3202,13 +3202,13 @@ fn vine_edge_state(
     let above_state = ctx.get(above.0, above.1, above.2);
     let mut cur = st;
     // `getUpdatedState`'s first step: an already-set `up` flag is re-asked, never added.
-    if reg.get_prop(st, "up").as_deref() == Some("true") {
+    if reg.get_prop(st, "up") == Some("true") {
         let up = reg.supports_multiface(above_state, 0);
         cur = reg.with_prop(cur, "up", if up { "true" } else { "false" });
     }
     for d in [2u8, 3, 4, 5] {
         let prop = VINE_FACES[d as usize];
-        if reg.get_prop(cur, prop).as_deref() != Some("true") {
+        if reg.get_prop(cur, prop) != Some("true") {
             continue;
         }
         let (dx, dy, dz) = dir_off(d);
@@ -3216,14 +3216,14 @@ fn vine_edge_state(
         let mut attached = reg.supports_multiface(neighbour, d);
         if !attached {
             attached = reg.name_of(above_state) == "minecraft:vine"
-                && reg.get_prop(above_state, prop).as_deref() == Some("true");
+                && reg.get_prop(above_state, prop) == Some("true");
         }
         cur = reg.with_prop(cur, prop, if attached { "true" } else { "false" });
     }
     let keeps = [2u8, 3, 4, 5]
         .iter()
-        .any(|&d| reg.get_prop(cur, VINE_FACES[d as usize]).as_deref() == Some("true"))
-        || reg.get_prop(cur, "up").as_deref() == Some("true");
+        .any(|&d| reg.get_prop(cur, VINE_FACES[d as usize]) == Some("true"))
+        || reg.get_prop(cur, "up") == Some("true");
     let tables = tree_tables(reg);
     let out = if keeps { cur } else { tables.air_state };
     if traced {
@@ -3581,13 +3581,13 @@ mod tests {
                 let p = positions(pos, origin)[0];
                 let st = ctx.get(p.0, p.1, p.2);
                 assert_eq!(
-                    reg.get_prop(st, "distance").as_deref(),
+                    reg.get_prop(st, "distance"),
                     Some(&kind[1..]),
                     "native vector {} at {pos}",
                     f[0]
                 );
                 assert_eq!(
-                    reg.get_prop(st, "persistent").as_deref(),
+                    reg.get_prop(st, "persistent"),
                     Some(if kind.starts_with(['P', 'B']) {
                         "true"
                     } else {
@@ -3595,7 +3595,7 @@ mod tests {
                     })
                 );
                 assert_eq!(
-                    reg.get_prop(st, "waterlogged").as_deref(),
+                    reg.get_prop(st, "waterlogged"),
                     Some(if kind.starts_with(['W', 'B']) {
                         "true"
                     } else {
@@ -3680,7 +3680,7 @@ mod tests {
         for ((x, y, z), want) in cells {
             let st = ctx.get(x, y, z);
             assert_eq!(
-                reg.get_prop(st, "distance").as_deref(),
+                reg.get_prop(st, "distance"),
                 Some(want),
                 "native bucket depth at {x},{y},{z}"
             );
@@ -4003,8 +4003,8 @@ mod tests {
         ctx.test_default_air = true;
         apply_edge_shape_updates(&mut ctx, &shape);
         let after = ctx.get(1, 72, 1);
-        assert_eq!(reg.get_prop(after, "east").as_deref(), Some("tall"));
-        assert_eq!(reg.get_prop(after, "north").as_deref(), Some("tall"));
+        assert_eq!(reg.get_prop(after, "east"), Some("tall"));
+        assert_eq!(reg.get_prop(after, "north"), Some("tall"));
     }
 
     #[test]
@@ -4688,7 +4688,7 @@ mod tests {
         assert!(leaf_write(&mut ctx, &mut rng, &fsp, cell));
         let written = ctx.get(cell.0, cell.1, cell.2);
         assert_eq!(
-            reg.get_prop(written, "waterlogged").as_deref(),
+            reg.get_prop(written, "waterlogged"),
             Some("true"),
             "the WATERLOGGED rewrite reads the fluid at the written cell"
         );
@@ -4698,7 +4698,7 @@ mod tests {
         let mut rng = Xor::seed(4);
         assert!(leaf_write(&mut ctx, &mut rng, &fsp, cell));
         assert_eq!(
-            reg.get_prop(ctx.get(cell.0, cell.1, cell.2), "waterlogged").as_deref(),
+            reg.get_prop(ctx.get(cell.0, cell.1, cell.2), "waterlogged"),
             Some("false")
         );
     }
@@ -5210,11 +5210,11 @@ mod tests {
         assert!(leaf_write(&mut ctx, &mut rng, &fsp, (4, 64, 4)));
         assert!(leaf_write(&mut ctx, &mut rng, &fsp, (5, 64, 4)));
         assert_eq!(
-            reg.get_prop(ctx.get(4, 64, 4), "waterlogged").as_deref(),
+            reg.get_prop(ctx.get(4, 64, 4), "waterlogged"),
             Some("true")
         );
         assert_eq!(
-            reg.get_prop(ctx.get(5, 64, 4), "waterlogged").as_deref(),
+            reg.get_prop(ctx.get(5, 64, 4), "waterlogged"),
             Some("false")
         );
     }

@@ -170,6 +170,12 @@ pub struct TickQueue {
     cursor: usize,
 }
 
+impl Default for TickQueue {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl TickQueue {
     pub fn new() -> Self {
         Self {

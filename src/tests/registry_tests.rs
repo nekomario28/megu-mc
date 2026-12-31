@@ -1,4 +1,5 @@
 use megu_core::MutexExt;
+use megu_proto::lod_v1::{LOD_V1_CELL_BYTES, LOD_V1_HEADER};
 use super::*;
 use crate::block_registry::breg;
 use std::collections::BTreeMap;
@@ -1041,7 +1042,7 @@ fn setting_a_property_lower_than_its_current_value_stays_inside_the_block() {
                 reg.name_of(moved)
             );
             assert_eq!(
-                reg.get_prop(moved, "age").as_deref(),
+                reg.get_prop(moved, "age"),
                 Some(to.as_str()),
                 "age {from} -> {to} did not take"
             );
@@ -1067,9 +1068,9 @@ fn setting_a_property_lower_than_its_current_value_stays_inside_the_block() {
                 s = reg.with_prop(s, "half", half);
                 s = reg.with_prop(s, "shape", shape);
                 assert_eq!(reg.name_of(s), "minecraft:oak_stairs", "{f}/{half}/{shape}");
-                assert_eq!(reg.get_prop(s, "facing").as_deref(), Some(f));
-                assert_eq!(reg.get_prop(s, "half").as_deref(), Some(half));
-                assert_eq!(reg.get_prop(s, "shape").as_deref(), Some(shape));
+                assert_eq!(reg.get_prop(s, "facing"), Some(f));
+                assert_eq!(reg.get_prop(s, "half"), Some(half));
+                assert_eq!(reg.get_prop(s, "shape"), Some(shape));
             }
         }
     }
@@ -1078,7 +1079,7 @@ fn setting_a_property_lower_than_its_current_value_stays_inside_the_block() {
         let s = reg.with_prop(stairs, "facing", f);
         let back = reg.with_prop(s, "facing", "north");
         assert_eq!(reg.name_of(back), "minecraft:oak_stairs", "{f} -> north");
-        assert_eq!(reg.get_prop(back, "facing").as_deref(), Some("north"));
+        assert_eq!(reg.get_prop(back, "facing"), Some("north"));
     }
 }
 
@@ -4084,13 +4085,13 @@ fn lod_v1_wire_matches_client_app_codec_and_vanilla_unaffected() {
         );
     }
     // The flat dimension's top is its layer stack, not the Overworld's hills:
-    // bedrock + 10 stone over min_y -32 puts the first air at -21.
+    // bedrock + 10 stone over min_y -32 puts the top at column-local 10.
     let flat = lod_protocol_test_support::decode_lod_v1_frame(
         &encode_lod_v1_column(custom, 0, 0, LOD_RES_FINE).expect("flat column"),
     )
     .unwrap();
     assert!(
-        flat.cells.iter().all(|c| c.top_y == -22),
+        flat.cells.iter().all(|c| c.top_y == 10),
         "flat dimension tops sit at the layer stack top"
     );
     worldgen::reset_dimension_registry();

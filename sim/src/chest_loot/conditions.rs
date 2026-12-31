@@ -722,8 +722,8 @@ fn context_number_i32(j: Option<&J>, ctx: &LootContext, rng: &mut Lcg, level: i3
 // `_ => false` / `_ => {}`.
 // ---------------------------------------------------------------------------
 
-/// A loot condition a mod defines (`mymod:is_cursed`): the parsed condition, the
-/// evaluation context and the roll's RNG. `true` keeps the entry.
+// A loot condition a mod defines (`mymod:is_cursed`): the parsed condition, the
+// evaluation context and the roll's RNG. `true` keeps the entry.
 
 const MAX_REFERENCE_DEPTH: usize = 16;
 

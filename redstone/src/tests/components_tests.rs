@@ -1167,8 +1167,7 @@ fn registry_batch_settles_dust_and_delivers_queued_ticks_after_power_falls() {
     world.states.insert(ORIGIN, target);
     RedstoneWorldAdapter::new(reg, &mut world, &mut torches).propagate(&[ORIGIN]);
     assert_eq!(
-        reg.get_prop(world.state_at(RsPos(11, 0, 0)), "power")
-            .as_deref(),
+        reg.get_prop(world.state_at(RsPos(11, 0, 0)), "power"),
         Some("5")
     );
     assert_eq!(
@@ -1181,8 +1180,7 @@ fn registry_batch_settles_dust_and_delivers_queued_ticks_after_power_falls() {
     RedstoneWorldAdapter::new(reg, &mut world, &mut torches).propagate(&[ORIGIN]);
     for x in 1..12 {
         assert_eq!(
-            reg.get_prop(world.state_at(RsPos(x, 0, 0)), "power")
-                .as_deref(),
+            reg.get_prop(world.state_at(RsPos(x, 0, 0)), "power"),
             Some("0")
         );
     }
@@ -1761,12 +1759,12 @@ fn a_spectator_vibration_never_reaches_a_sculk_sensor() {
     );
     RedstoneWorldAdapter::new(reg, &mut world, &mut torches).propagate(&[sensor]);
     assert_eq!(
-        prop(&world, sensor, "sculk_sensor_phase").as_deref(),
+        prop(&world, sensor, "sculk_sensor_phase"),
         Some("inactive")
     );
-    assert_eq!(prop(&world, sensor, "power").as_deref(), Some("0"));
+    assert_eq!(prop(&world, sensor, "power"), Some("0"));
     world.drain_updates(&mut torches);
-    assert_eq!(prop(&world, dust, "power").as_deref(), Some("0"));
+    assert_eq!(prop(&world, dust, "power"), Some("0"));
 
     // The same vibration from a physical emitter does power it, so the test
     // is about the flag and not about a sensor that cannot work at all.
@@ -1776,7 +1774,7 @@ fn a_spectator_vibration_never_reaches_a_sculk_sensor() {
     );
     RedstoneWorldAdapter::new(reg, &mut world, &mut torches).propagate(&[sensor]);
     assert_eq!(
-        prop(&world, sensor, "sculk_sensor_phase").as_deref(),
+        prop(&world, sensor, "sculk_sensor_phase"),
         Some("active")
     );
 }
@@ -2176,13 +2174,13 @@ fn redstone_sensors_daylight_tripwire_sculk_live_wire() {
         .insert(dust, registered(reg, "redstone_wire", &[("power", "0")]));
     RedstoneWorldAdapter::new(reg, &mut world, &mut torches).propagate(&[detector]);
     world.drain_updates(&mut torches);
-    assert_eq!(prop(&world, dust, "power").as_deref(), Some("0"));
+    assert_eq!(prop(&world, dust, "power"), Some("0"));
 
     world.daylight.insert(detector, (15, 6_000, false, false));
     RedstoneWorldAdapter::new(reg, &mut world, &mut torches).propagate(&[detector]);
-    assert_eq!(prop(&world, detector, "power").as_deref(), Some("15"));
+    assert_eq!(prop(&world, detector, "power"), Some("15"));
     world.drain_updates(&mut torches);
-    assert_eq!(prop(&world, dust, "power").as_deref(), Some("15"));
+    assert_eq!(prop(&world, dust, "power"), Some("15"));
 
     // Inverted: dark at noon, lit at midnight (11 = 15 - max(0, 15 - 11)).
     world.apply_redstone_change(
@@ -2196,13 +2194,13 @@ fn redstone_sensors_daylight_tripwire_sculk_live_wire() {
     );
     RedstoneWorldAdapter::new(reg, &mut world, &mut torches).propagate(&[detector]);
     world.drain_updates(&mut torches);
-    assert_eq!(prop(&world, detector, "power").as_deref(), Some("0"));
-    assert_eq!(prop(&world, dust, "power").as_deref(), Some("0"));
+    assert_eq!(prop(&world, detector, "power"), Some("0"));
+    assert_eq!(prop(&world, dust, "power"), Some("0"));
     world.daylight.insert(detector, (15, 18_000, false, false));
     RedstoneWorldAdapter::new(reg, &mut world, &mut torches).propagate(&[detector]);
-    assert_eq!(prop(&world, detector, "power").as_deref(), Some("11"));
+    assert_eq!(prop(&world, detector, "power"), Some("11"));
     world.drain_updates(&mut torches);
-    assert_eq!(prop(&world, dust, "power").as_deref(), Some("11"));
+    assert_eq!(prop(&world, dust, "power"), Some("11"));
 
     // --- Tripwire hook: entity on the line powers the hook, the wire cells
     // and the dust beside the hook; clearing the entity shuts it off.
@@ -2241,26 +2239,26 @@ fn redstone_sensors_daylight_tripwire_sculk_live_wire() {
     ]);
     RedstoneWorldAdapter::new(reg, &mut world, &mut torches).propagate(&[hook]);
     world.drain_updates(&mut torches);
-    assert_eq!(prop(&world, hook, "powered").as_deref(), Some("false"));
-    assert_eq!(prop(&world, dust, "power").as_deref(), Some("0"));
+    assert_eq!(prop(&world, hook, "powered"), Some("false"));
+    assert_eq!(prop(&world, dust, "power"), Some("0"));
 
     world.entities.push(RsContactEntity::physical(RsAabb {
         min: [11.25, 0.0, 0.25],
         max: [11.75, 1.0, 0.75],
     }));
     RedstoneWorldAdapter::new(reg, &mut world, &mut torches).propagate(&[hook]);
-    assert_eq!(prop(&world, hook, "attached").as_deref(), Some("true"));
-    assert_eq!(prop(&world, hook, "powered").as_deref(), Some("true"));
-    assert_eq!(prop(&world, cell, "attached").as_deref(), Some("true"));
-    assert_eq!(prop(&world, cell, "powered").as_deref(), Some("true"));
+    assert_eq!(prop(&world, hook, "attached"), Some("true"));
+    assert_eq!(prop(&world, hook, "powered"), Some("true"));
+    assert_eq!(prop(&world, cell, "attached"), Some("true"));
+    assert_eq!(prop(&world, cell, "powered"), Some("true"));
     world.drain_updates(&mut torches);
-    assert_eq!(prop(&world, dust, "power").as_deref(), Some("15"));
+    assert_eq!(prop(&world, dust, "power"), Some("15"));
 
     world.entities.clear();
     RedstoneWorldAdapter::new(reg, &mut world, &mut torches).propagate(&[hook]);
     world.drain_updates(&mut torches);
-    assert_eq!(prop(&world, hook, "powered").as_deref(), Some("false"));
-    assert_eq!(prop(&world, dust, "power").as_deref(), Some("0"));
+    assert_eq!(prop(&world, hook, "powered"), Some("false"));
+    assert_eq!(prop(&world, dust, "power"), Some("0"));
 
     // --- Sculk sensor: a block_place vibration powers the dust for the
     // vanilla 30-tick pulse, then cools down and re-arms.
@@ -2282,23 +2280,23 @@ fn redstone_sensors_daylight_tripwire_sculk_live_wire() {
     );
     RedstoneWorldAdapter::new(reg, &mut world, &mut torches).propagate(&[sensor]);
     assert_eq!(
-        prop(&world, sensor, "sculk_sensor_phase").as_deref(),
+        prop(&world, sensor, "sculk_sensor_phase"),
         Some("active")
     );
-    assert_eq!(prop(&world, sensor, "power").as_deref(), Some("12"));
+    assert_eq!(prop(&world, sensor, "power"), Some("12"));
     world.drain_updates(&mut torches);
-    assert_eq!(prop(&world, dust, "power").as_deref(), Some("12"));
+    assert_eq!(prop(&world, dust, "power"), Some("12"));
 
     world.advance(30, &mut torches);
     assert_eq!(
-        prop(&world, sensor, "sculk_sensor_phase").as_deref(),
+        prop(&world, sensor, "sculk_sensor_phase"),
         Some("cooldown")
     );
     world.drain_updates(&mut torches);
-    assert_eq!(prop(&world, dust, "power").as_deref(), Some("0"));
+    assert_eq!(prop(&world, dust, "power"), Some("0"));
     world.advance(40, &mut torches);
     assert_eq!(
-        prop(&world, sensor, "sculk_sensor_phase").as_deref(),
+        prop(&world, sensor, "sculk_sensor_phase"),
         Some("inactive")
     );
 
@@ -2347,13 +2345,13 @@ fn redstone_sensors_daylight_tripwire_sculk_live_wire() {
     );
     RedstoneWorldAdapter::new(reg, &mut world, &mut torches).propagate(&[sensor]);
     assert_eq!(
-        prop(&world, sensor, "sculk_sensor_phase").as_deref(),
+        prop(&world, sensor, "sculk_sensor_phase"),
         Some("active")
     );
-    assert_eq!(prop(&world, sensor, "power").as_deref(), Some("14"));
+    assert_eq!(prop(&world, sensor, "power"), Some("14"));
     world.drain_updates(&mut torches);
-    assert_eq!(prop(&world, loud, "power").as_deref(), Some("14"));
-    assert_eq!(prop(&world, front_out, "power").as_deref(), Some("14"));
+    assert_eq!(prop(&world, loud, "power"), Some("14"));
+    assert_eq!(prop(&world, front_out, "power"), Some("14"));
     // Output toward the amethyst back face (`facing.opposite()`) is always 0.
     let active_sensor = RsBlock::SculkSensor {
         calibrated: true,
@@ -2377,15 +2375,15 @@ fn redstone_sensors_daylight_tripwire_sculk_live_wire() {
     );
     world.advance(20, &mut torches);
     assert_eq!(
-        prop(&world, sensor, "sculk_sensor_phase").as_deref(),
+        prop(&world, sensor, "sculk_sensor_phase"),
         Some("inactive")
     );
     world.vibrations.remove(&sensor);
     RedstoneWorldAdapter::new(reg, &mut world, &mut torches).propagate(&[sensor]);
     world.drain_updates(&mut torches);
     assert_eq!(
-        prop(&world, sensor, "sculk_sensor_phase").as_deref(),
+        prop(&world, sensor, "sculk_sensor_phase"),
         Some("inactive")
     );
-    assert_eq!(prop(&world, loud, "power").as_deref(), Some("0"));
+    assert_eq!(prop(&world, loud, "power"), Some("0"));
 }

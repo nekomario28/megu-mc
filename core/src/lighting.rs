@@ -1331,6 +1331,41 @@ impl<'a> IntoIterator for &'a mut ChunkSlab {
     }
 }
 
+/// Edge cells in surviving neighbors bordering a removed column. Shared by
+/// both engine flavors so unloading settles the same 14-step border patch
+/// before the chunk leaves the window.
+fn removal_border_cells(
+    min_y: i32,
+    height: i32,
+    is_loaded: impl Fn(Chunk) -> bool,
+    removed: &[Chunk],
+) -> Vec<Position> {
+    let mut changed: Vec<Position> = Vec::new();
+    for &(cx, cz) in removed {
+        if !is_loaded((cx, cz)) {
+            continue;
+        }
+        for (dx, dz) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+            let neighbor @ (nx, nz) = (cx + dx, cz + dz);
+            if !is_loaded(neighbor) || removed.contains(&neighbor) {
+                continue;
+            }
+            for edge in 0..16i32 {
+                let (lx, lz) = match (dx, dz) {
+                    (1, 0) => (0, edge),
+                    (-1, 0) => (15, edge),
+                    (0, 1) => (edge, 0),
+                    _ => (edge, 15),
+                };
+                for dy in 0..height {
+                    changed.push(Position::new(nx * 16 + lx, min_y + dy, nz * 16 + lz));
+                }
+            }
+        }
+    }
+    changed
+}
+
 impl IncrementalLighting {
     pub fn new(min_y: i32, height: i32) -> Self {
         Self::from_chunks(min_y, height, true, [])
@@ -1683,33 +1718,9 @@ impl IncrementalLighting {
     /// Manhattan steps of the hole — the same radius `relight_patch` already
     /// invalidates. Cells beyond it hold values no hole path could produce.
     pub fn remove_chunks(&mut self, removed: &[Chunk]) {
-        let mut changed: Vec<Position> = Vec::new();
-        for &(cx, cz) in removed {
-            if !self.chunks.contains_key(&(cx, cz)) {
-                continue;
-            }
-            for (dx, dz) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
-                let neighbor @ (nx, nz) = (cx + dx, cz + dz);
-                if !self.chunks.contains_key(&neighbor) || removed.contains(&neighbor) {
-                    continue;
-                }
-                for edge in 0..16i32 {
-                    let (lx, lz) = match (dx, dz) {
-                        (1, 0) => (0, edge),
-                        (-1, 0) => (15, edge),
-                        (0, 1) => (edge, 0),
-                        _ => (edge, 15),
-                    };
-                    for dy in 0..self.height {
-                        changed.push(Position::new(
-                            nx * 16 + lx,
-                            self.min_y + dy,
-                            nz * 16 + lz,
-                        ));
-                    }
-                }
-            }
-        }
+        let changed = removal_border_cells(self.min_y, self.height, |key| {
+            self.chunks.contains_key(&key)
+        }, removed);
         self.chunks.retain(|key, _| !removed.contains(key));
         if changed.is_empty() {
             return;
@@ -2129,6 +2140,11 @@ impl IncrementalLighting {
             .map(|s| s.chunk.heap_bytes())
             .sum()
     }
+
+    /// Number of chunk columns currently held by the engine.
+    pub fn loaded_chunk_count(&self) -> usize {
+        self.chunks.slots.iter().flatten().count()
+    }
 }
 
 impl IncrementalLighting {
@@ -2294,11 +2310,16 @@ impl TallLighting {
         self.chunks.values().map(LightingChunk::heap_bytes).sum()
     }
 
+    /// Number of chunk columns currently held by the engine.
+    pub fn loaded_chunk_count(&self) -> usize {
+        self.chunks.len()
+    }
+
     fn flat(min_y: i32, height: i32, p: Position) -> Option<usize> {
         let dy = p.y - min_y;
         (0..height)
             .contains(&dy)
-            .then(|| (dy as usize) << 8 | ((p.z & 15) as usize) << 4 | (p.x & 15) as usize)
+            .then_some((dy as usize) << 8 | ((p.z & 15) as usize) << 4 | (p.x & 15) as usize)
     }
 
     fn index(&self, p: Position) -> Option<usize> {
@@ -2530,6 +2551,23 @@ impl TallLighting {
             LightingChunk::new(self.min_y, self.height, blocks),
         );
         self.rebuild();
+    }
+
+    /// Unload columns from a tall window and settle the surviving border
+    /// ring — the `TallLighting` counterpart of
+    /// [`IncrementalLighting::remove_chunks`].
+    pub fn remove_chunks(&mut self, removed: &[Chunk]) {
+        let changed = removal_border_cells(self.min_y, self.height, |key| {
+            self.chunks.contains_key(&key)
+        }, removed);
+        self.chunks.retain(|key, _| !removed.contains(key));
+        if changed.is_empty() {
+            return;
+        }
+        self.relight_patch(LightKind::Block, &changed);
+        if self.has_skylight {
+            self.relight_patch(LightKind::Sky, &changed);
+        }
     }
 
     /// `sections` for one index without materializing every section:
@@ -3823,5 +3861,47 @@ mod incremental_lighting_tests {
             }
         }
         assert_matches_full_rebuild(&engine);
+    }
+
+    /// Task 1A: unload from the tall engine drops the chunk's stored planes
+    /// and settles the surviving border ring, so both column count and heap
+    /// shrink and a surviving neighbor stops seeing the removed column's light.
+    #[test]
+    fn tall_remove_chunks_releases_columns_and_settles_border() {
+        let height = 1024; // 64 payload sections + 2 guards > u64 cap
+        let cells = |emitter: bool| {
+            let mut blocks = vec![AIR; height as usize * 256];
+            if emitter {
+                // Place at local x=0 (world x=16, y=8, z=8) so border cell
+                // (15, 8, 8) in chunk (0, 0) receives light level 14.
+                blocks[8 * 256 + 8 * 16] = LANTERN;
+            }
+            blocks
+        };
+        let mut engine = TallLighting::from_chunks(
+            0,
+            height,
+            false,
+            [((0, 0), cells(false)), ((1, 0), cells(true))],
+        );
+        assert_eq!(engine.loaded_chunk_count(), 2);
+        let heap_before = engine.heap_bytes();
+        assert!(heap_before > 0);
+        assert_eq!(engine.level(LightKind::Block, p(15, 8, 8)), 14);
+
+        engine.remove_chunks(&[(1, 0)]);
+
+        assert_eq!(engine.loaded_chunk_count(), 1);
+        assert!(engine.heap_bytes() < heap_before);
+        assert!(!engine.is_loaded((1, 0)));
+        assert_eq!(engine.level(LightKind::Block, p(15, 8, 8)), 0);
+        assert_eq!(
+            engine.section_packed((1, 0), LightKind::Block, 1),
+            [0u8; 2048],
+            "unloaded column has no packed light section"
+        );
+        // Idempotent for absent columns.
+        engine.remove_chunks(&[(1, 0)]);
+        assert_eq!(engine.loaded_chunk_count(), 1);
     }
 }

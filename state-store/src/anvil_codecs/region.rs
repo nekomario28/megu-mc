@@ -77,14 +77,14 @@ pub fn anvil_region_coords(path: &std::path::Path) -> Result<(i32, i32), String>
     Ok((rx, rz))
 }
 
-/// `RegionFile.getTimestamp()`: the unix epoch second a 1.21.1 server stamps into
-/// a slot's timestamp entry — on a write and on `RegionFile.clear` alike.
-///
-/// `border_now_ms` is the *world-border* clock: milliseconds elapsed since a
-/// process-local `Instant` epoch. Dividing it by 1000 gives 0 for the first
-/// second of uptime and process-relative seconds after that, so as a region
-/// timestamp it was both non-vanilla and indistinguishable from an empty slot
-/// (whose timestamp entry is all zeroes) whenever a save ran early.
+// `RegionFile.getTimestamp()`: the unix epoch second a 1.21.1 server stamps into
+// a slot's timestamp entry — on a write and on `RegionFile.clear` alike.
+//
+// `border_now_ms` is the *world-border* clock: milliseconds elapsed since a
+// process-local `Instant` epoch. Dividing it by 1000 gives 0 for the first
+// second of uptime and process-relative seconds after that, so as a region
+// timestamp it was both non-vanilla and indistinguishable from an empty slot
+// (whose timestamp entry is all zeroes) whenever a save ran early.
 
 /// Decompress one `LZ4Block`-framed (type 4) chunk payload, failing closed.
 ///
@@ -283,12 +283,12 @@ pub fn anvil_writable_compression(compression: u8) -> u8 {
     }
 }
 
-/// Read one `r.<rx>.<rz>.mca`: the 4 KiB location table, the 4 KiB timestamp
-/// table, then each live slot's `len | compression | payload` record. Strict:
-/// the first corrupt slot aborts the read — the merge-write path depends on
-/// never rewriting a file it could not fully parse. The slot loop lives in
-/// `src/region.rs` (`read_region_file_impl`), shared with the tolerant import
-/// reader.
+// Read one `r.<rx>.<rz>.mca`: the 4 KiB location table, the 4 KiB timestamp
+// table, then each live slot's `len | compression | payload` record. Strict:
+// the first corrupt slot aborts the read — the merge-write path depends on
+// never rewriting a file it could not fully parse. The slot loop lives in
+// `src/region.rs` (`read_region_file_impl`), shared with the tolerant import
+// reader.
 
 /// Drop a staged sibling file, reporting instead of swallowing a failure: a
 /// stranded `*.tmp`/`*_new` is recoverable on its own, but only if the operator

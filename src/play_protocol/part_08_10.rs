@@ -963,9 +963,9 @@ fn beacon_effect_from_wire(id: i64) -> Option<BeaconEffect> {
         .map(|&(effect, _)| effect)
 }
 
-/// The beacon block a player last used without sneaking, keyed by entity id —
-/// the slot a real beacon menu would own. Eids are never reused, so entries
-/// are simply dropped with the client's own teardown.
+// The beacon block a player last used without sneaking, keyed by entity id —
+// the slot a real beacon menu would own. Eids are never reused, so entries
+// are simply dropped with the client's own teardown.
 
 /// The beacon a `set_beacon_effect` refers to. The anchor recorded when the
 /// beacon was used wins (a real client sends this packet while its beacon menu
@@ -1403,6 +1403,7 @@ fn warm_chunk_frames(
     // — the same insert the send loop performs — while `Cached` also carries the
     // framed wire bytes, so `select_batch` can deliver them without blocking if a
     // live tick bumps `chunk_versions_3x3`.
+    #[allow(clippy::type_complexity)]
     let resolved: Vec<((i32, i32), Option<Arc<FrameOutcome>>)> = warm_state
         .iter()
         .filter_map(|(c, e)| {
@@ -1539,7 +1540,7 @@ fn warm_chunk_frames(
                 if ensure_gen_in_flight(warm_state, &mut gen_in_flight, cx, cz) {
                     continue;
                 }
-            } else if !chunk_light_settled(dim, cx, cz, &gen, allow_generate) {
+            } else if !chunk_light_settled(dim, cx, cz, gen, allow_generate) {
                 let mut waiting_on_gen = false;
                 for dx in -1..=1 {
                     for dz in -1..=1 {
@@ -1585,7 +1586,7 @@ fn warm_chunk_frames(
                 let revision = plan.revision;
                 let job = FrameJob {
                     plan: *plan,
-                    gen: gen_neighborhood(&gen, cx, cz),
+                    gen: gen_neighborhood(gen, cx, cz),
                     compression,
                     gen_ticket,
                 };

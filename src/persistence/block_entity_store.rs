@@ -814,7 +814,7 @@ impl BlockEntity {
                 }
             }
             LiveBlockEntityFamily::Vault => {
-                let phase = match reg.get_prop(state, "vault_state").as_deref() {
+                let phase = match reg.get_prop(state, "vault_state") {
                     Some("active") => VaultPhase::Active,
                     Some("unlocking") => VaultPhase::Unlocking,
                     Some("ejecting") => VaultPhase::Ejecting,
@@ -822,7 +822,7 @@ impl BlockEntity {
                 };
                 let mut vault = Vault::from_nbt(tag, phase);
                 if tag.get("config").is_none()
-                    && reg.get_prop(state, "ominous").as_deref() == Some("true")
+                    && reg.get_prop(state, "ominous") == Some("true")
                 {
                     vault.config.key_item = BlockEntityItem::new("ominous_trial_key", 1);
                     if let Ok(loot_table) =
@@ -2095,24 +2095,34 @@ mod block_entity_store_tests {
         brewing_slots[3] = stack("nether_wart", 5);
         brewing_slots[4] = stack("blaze_powder", 2);
 
-        let mut banner = Banner::default();
-        banner.custom_name = Some("Megu Banner".to_string());
+        let banner = Banner {
+            custom_name: Some("Megu Banner".to_string()),
+            ..Banner::default()
+        };
 
-        let mut skull = Skull::default();
-        skull.custom_name = Some("Megu Skull".to_string());
+        let skull = Skull {
+            custom_name: Some("Megu Skull".to_string()),
+            ..Skull::default()
+        };
 
-        let mut brushable = Brushable::default();
-        brushable.item = BlockEntityItem::new("minecraft:diamond", 1);
+        let brushable = Brushable {
+            item: BlockEntityItem::new("minecraft:diamond", 1),
+            ..Brushable::default()
+        };
 
-        let mut jigsaw = JigsawBlock::default();
-        jigsaw.name = "minecraft:test".to_string();
-        jigsaw.target = "minecraft:test_target".to_string();
+        let jigsaw = JigsawBlock {
+            name: "minecraft:test".to_string(),
+            target: "minecraft:test_target".to_string(),
+            ..JigsawBlock::default()
+        };
 
-        let mut structure = StructureBlock::default();
-        structure.name = "test:structure".to_string();
-        structure.author = "megu".to_string();
-        structure.size = (3, 4, 5);
-        structure.seed = 99;
+        let structure = StructureBlock {
+            name: "test:structure".to_string(),
+            author: "megu".to_string(),
+            size: (3, 4, 5),
+            seed: 99,
+            ..StructureBlock::default()
+        };
 
         vec![
             BlockEntity::Container(UnifiedContainerBe {

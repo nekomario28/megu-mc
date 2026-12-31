@@ -25,6 +25,7 @@ pub(crate) fn crop_has_same_diagonal(
 /// count as water sources for water, `canConvertToSource` promotes a cell with
 /// two source neighbours and a solid/source support below, and an incoming
 /// column from above forces the falling level 8.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn recompute_fluid_flowing_level(
     reg: &BReg,
     kind: flowing_fluid::Kind,
@@ -539,7 +540,7 @@ fn fire_level_is_raining(dim: DimId) -> bool {
 /// `FireBlock.getIgniteOdds(BlockState)` from the pinned behaviour facts;
 /// waterlogged hosts never ignite.
 pub(crate) fn fire_ignite_odds(reg: &BReg, state: u32) -> u32 {
-    if reg.get_prop(state, "waterlogged").as_deref() == Some("true") {
+    if reg.get_prop(state, "waterlogged") == Some("true") {
         return 0;
     }
     crate::block_registry::block_behaviour_facts()
@@ -550,7 +551,7 @@ pub(crate) fn fire_ignite_odds(reg: &BReg, state: u32) -> u32 {
 /// `FireBlock.getBurnOdds(BlockState)` from the pinned behaviour facts;
 /// waterlogged hosts never burn.
 pub(crate) fn fire_burn_odds(reg: &BReg, state: u32) -> u32 {
-    if reg.get_prop(state, "waterlogged").as_deref() == Some("true") {
+    if reg.get_prop(state, "waterlogged") == Some("true") {
         return 0;
     }
     crate::block_registry::block_behaviour_facts()
@@ -876,7 +877,7 @@ pub(crate) fn bubble_column_rule(
     if reg.name_of(state) != "minecraft:bubble_column" {
         return None;
     }
-    let drag_down = reg.get_prop(state, "drag").as_deref() == Some("true");
+    let drag_down = reg.get_prop(state, "drag") == Some("true");
     let above_is_air = block_at_loaded_dim(dim, bx, by + 1, bz)
         .is_none_or(|above| reg.is_air(above));
     Some((drag_down, above_is_air))
@@ -1195,7 +1196,7 @@ mod fluid_fire_parity_world_tests {
         world_rng::seed(seed);
         crop_random_tick(reg, dim, x, y, z, wheat3);
         let grown = block_at_dim(dim, x, y, z);
-        assert_eq!(reg.get_prop(grown, "age").as_deref(), Some("4"));
+        assert_eq!(reg.get_prop(grown, "age"), Some("4"));
 
         // A single diagonal same crop halves the speed to 5, bound 6 -> the
         // same production roll does not grow.
@@ -1204,7 +1205,7 @@ mod fluid_fire_parity_world_tests {
         world_rng::seed(seed);
         crop_random_tick(reg, dim, x, y, z, wheat3);
         assert_eq!(
-            reg.get_prop(block_at_dim(dim, x, y, z), "age").as_deref(),
+            reg.get_prop(block_at_dim(dim, x, y, z), "age"),
             Some("3"),
             "a diagonal same-crop neighbour must halve production crop growth"
         );
@@ -1319,7 +1320,7 @@ mod fluid_fire_parity_world_tests {
         let east = block_at_dim(DimId::Overworld, x + 1, y, z);
         assert_eq!(reg.name_of(east), "minecraft:lava");
         assert_eq!(
-            reg.get_prop(east, "level").as_deref(),
+            reg.get_prop(east, "level"),
             Some("2"),
             "Overworld lava drop-off is 2"
         );

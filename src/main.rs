@@ -518,8 +518,8 @@ fn mob_calculate_fall_damage(eid: i32, etype: i64, distance: f32, support: u32) 
     let (scale, offset, multiplier) = match name {
         "minecraft:hay_block" | "minecraft:honey_block" => (1.0, 0.0, 0.2),
         "minecraft:pointed_dripstone"
-            if reg.get_prop(support, "vertical_direction").as_deref() == Some("up")
-                && reg.get_prop(support, "thickness").as_deref() == Some("tip") =>
+            if reg.get_prop(support, "vertical_direction") == Some("up")
+                && reg.get_prop(support, "thickness") == Some("tip") =>
         {
             (1.0, 2.0, 2.0)
         }
@@ -1396,7 +1396,7 @@ mod plate_test_helpers {
     pub(super) fn plate_unpowered(st: u32) -> bool {
         breg().is_some_and(|reg| {
             reg.in_tag(st, "minecraft:pressure_plates")
-                && reg.get_prop(st, "powered").as_deref() == Some("false")
+                && reg.get_prop(st, "powered") == Some("false")
         })
     }
 
@@ -1477,7 +1477,7 @@ fn plate_is_powered(reg: &crate::block_registry::BReg, st: u32) -> bool {
     if let Some(power) = reg.get_prop(st, "power").and_then(|p| p.parse::<u32>().ok()) {
         return power > 0;
     }
-    reg.get_prop(st, "powered").as_deref() == Some("true")
+    reg.get_prop(st, "powered") == Some("true")
 }
 
 /// Emit `BasePressurePlateBlock.checkPressed` (`dfm.a`) sound via
@@ -1576,7 +1576,7 @@ fn pressure_plate_tick() {
                             pw_updates.push((pos, active));
                         } else if reg.name_of(st) == "minecraft:tripwire" {
                             tw_inserts.push(pos);
-                            if reg.get_prop(st, "powered").as_deref() != Some("true") { tripwire_wakes.push((dim, RsPos(x, y, z))); }
+                            if reg.get_prop(st, "powered") != Some("true") { tripwire_wakes.push((dim, RsPos(x, y, z))); }
                         }
                     }
                 }
@@ -1626,7 +1626,7 @@ fn pressure_plate_tick() {
         };
         for (dim, x, y, z) in tw_off {
             let st = overlay_block_dim(dim, x, y, z).unwrap_or(0);
-            if reg.is_some_and(|r| r.name_of(st) == "minecraft:tripwire" && r.get_prop(st, "powered").as_deref() == Some("true")) {
+            if reg.is_some_and(|r| r.name_of(st) == "minecraft:tripwire" && r.get_prop(st, "powered") == Some("true")) {
                 tripwire_wakes.push((dim, RsPos(x, y, z)));
             }
         }
@@ -1801,9 +1801,9 @@ fn weather_command_apply(mode: &str, duration: i32) {
     note_world_persist_dirty();
 }
 
-/// Lightning-rod positions, registered on the block write paths so
-/// `findLightningTargetAround` (a rod within 128 blocks takes the bolt) does not
-/// have to scan a 257³ box per strike.
+// Lightning-rod positions, registered on the block write paths so
+// `findLightningTargetAround` (a rod within 128 blocks takes the bolt) does not
+// have to scan a 257³ box per strike.
 
 /// Track one block write's lightning-rod identity change.
 fn note_lightning_rod_dim(dim: DimId, x: i32, y: i32, z: i32, old: u32, new: u32) {
@@ -2525,7 +2525,7 @@ fn tick_environment_players(
             sync_equip_attribute_rows(c);
             frost_walker_freeze(c);
             if let Some(reg) = breg() {
-                bubble_column_player_tick(c, &reg);
+                bubble_column_player_tick(c, reg);
             }
             // Vanilla `ServerPlayer.doTick` decrements `spawnInvulnerableTime`
             // every tick regardless of game mode (Creative/Spectator included).
@@ -2696,12 +2696,10 @@ fn tick_environment_players(
                     } else if !is_creative
                         && t.is_multiple_of(server_ticks(20))
                         && GR_DROWNING_DAMAGE.load(Ordering::Relaxed) != 0
-                    {
-                        if live_env_damage(c, 2.0, "drown").is_some() {
+                        && live_env_damage(c, 2.0, "drown").is_some() {
                             lethal_damage_type = Some("drown");
                             dirty = true;
                         }
-                    }
                 }
                 let cur_air = c.air.get();
                 if cur_air != prev_air {
@@ -2715,12 +2713,11 @@ fn tick_environment_players(
                     && !is_creative
                     && GR_FIRE_DAMAGE.load(Ordering::Relaxed) != 0
                     && raw_in_lava;
-                if in_lava && t.is_multiple_of(server_ticks(10)) {
-                    if live_env_damage(c, 4.0, "lava").is_some() {
+                if in_lava && t.is_multiple_of(server_ticks(10))
+                    && live_env_damage(c, 4.0, "lava").is_some() {
                         lethal_damage_type = Some("lava");
                         dirty = true;
                     }
-                }
                 // standing in fire / soul_fire: 1hp/s (fire) or 2hp/s (soul_fire),
                 // fire_resist immune, matches all fire blockstate variants
                 let in_soul_fire = block_name_is(feet_st, "minecraft:soul_fire");
@@ -2781,12 +2778,10 @@ fn tick_environment_players(
                         sync_entity_fire_flag(c.eid, is_burning);
                     }
                     if fire_dmg_tick && !is_creative && GR_FIRE_DAMAGE.load(Ordering::Relaxed) != 0
-                    {
-                        if live_env_damage(c, 1.0, "on_fire").is_some() {
+                        && live_env_damage(c, 1.0, "on_fire").is_some() {
                             lethal_damage_type = Some("on_fire");
                             dirty = true;
                         }
-                    }
                 }
                 // powder snow: vanilla LivingEntity freezes for 7s, thaws at -2/tick
                 // when outside, and any piece of leather armor grants freeze immunity.
@@ -2827,27 +2822,23 @@ fn tick_environment_players(
                         && frozen >= max_frozen
                         && t.is_multiple_of(server_ticks(40))
                         && gr_freeze_damage()
-                    {
-                        if live_env_damage(c, 1.0, "freeze").is_some() {
+                        && live_env_damage(c, 1.0, "freeze").is_some() {
                             lethal_damage_type = Some("freeze");
                             dirty = true;
                         }
-                    }
                 }
                 // void: 4hp per 0.5s below `dim.min_y() - 64` (vanilla -128 in Overworld).
-                if py < f64::from(player_dim.min_y() - 64) && t.is_multiple_of(server_ticks(10)) {
-                    if live_env_damage(c, 4.0, "out_of_world").is_some() {
+                if py < f64::from(player_dim.min_y() - 64) && t.is_multiple_of(server_ticks(10))
+                    && live_env_damage(c, 4.0, "out_of_world").is_some() {
                         lethal_damage_type = Some("out_of_world");
                         dirty = true;
                     }
-                }
                 // suffocation: Vanilla `Entity.isInWall` (`bsr.bF`: 0.48×1e-6×0.48 eye AABB).
-                if !is_creative && t.is_multiple_of(server_ticks(10)) && head_st != u32::MAX && [(-0.24, -0.24), (0.24, -0.24), (-0.24, 0.24), (0.24, 0.24)].iter().any(|&(ox, oz)| mob_cell_solid_dim(player_dim, px + ox, py + 1.62, pz + oz)) {
-                    if live_env_damage(c, 1.0, "in_wall").is_some() {
+                if !is_creative && t.is_multiple_of(server_ticks(10)) && head_st != u32::MAX && [(-0.24, -0.24), (0.24, -0.24), (-0.24, 0.24), (0.24, 0.24)].iter().any(|&(ox, oz)| mob_cell_solid_dim(player_dim, px + ox, py + 1.62, pz + oz))
+                    && live_env_damage(c, 1.0, "in_wall").is_some() {
                         lethal_damage_type = Some("in_wall");
                         dirty = true;
                     }
-                }
                 // contact damage: cactus AABB overlap, magma underfoot, berry bush
                 if !is_creative && t.is_multiple_of(server_ticks(10)) {
                     let near_cactus = t.is_multiple_of(server_ticks(20))
@@ -2861,12 +2852,11 @@ fn tick_environment_players(
                             let (min_z, max_z) = (f64::from(cz) + 0.0625, f64::from(cz) + 0.9375);
                             (px + 0.305) > min_x && (px - 0.305) < max_x && (pz + 0.305) > min_z && (pz - 0.305) < max_z
                         });
-                    if near_cactus {
-                        if live_env_damage(c, 1.0, "cactus").is_some() {
+                    if near_cactus
+                        && live_env_damage(c, 1.0, "cactus").is_some() {
                             lethal_damage_type = Some("cactus");
                             dirty = true;
                         }
-                    }
                     let has_frost_walker = {
                         let iv = c.inv_guard();
                         iv.get(&8i16).is_some_and(|v| enchant_level(&v.2, 14) > 0)
@@ -2877,31 +2867,28 @@ fn tick_environment_players(
                         && !sneaking
                         && !has_frost_walker
                         && block_name_is(underfoot_st, "minecraft:magma_block");
-                    if on_magma {
-                        if live_env_damage(c, 1.0, "hot_floor").is_some() {
+                    if on_magma
+                        && live_env_damage(c, 1.0, "hot_floor").is_some() {
                             lethal_damage_type = Some("hot_floor");
                             dirty = true;
                         }
-                    }
                     // Vanilla `SweetBerryBushBlock.entityInside` (`doc.a`): age > 0 and horizontal movement >= 0.003.
-                    if horiz_moved && block_name_is(feet_st, "minecraft:sweet_berry_bush") && breg().and_then(|r| r.get_prop(feet_st, "age")).is_some_and(|a| a != "0") {
-                        if live_env_damage(c, 1.0, "sweet_berry_bush").is_some() {
+                    if horiz_moved && block_name_is(feet_st, "minecraft:sweet_berry_bush") && breg().and_then(|r| r.get_prop(feet_st, "age")).is_some_and(|a| a != "0")
+                        && live_env_damage(c, 1.0, "sweet_berry_bush").is_some() {
                             lethal_damage_type = Some("sweet_berry_bush");
                             dirty = true;
                         }
-                    }
                     // Vanilla 1.21.1 `LivingEntity.baseTick` world-border damage:
                     // survival/adventure players outside `border + damage_safe_zone`
                     // take `max(1, floor((dist - safe_zone) * damage_per_block))`
                     // `outside_border` damage gated by hurt invulnerability.
                     let wb_dmg = world_border()
                         .border_damage_for_pos(px, pz, border_now_ms());
-                    if wb_dmg > 0.0 {
-                        if live_env_damage(c, wb_dmg, "outside_border").is_some() {
+                    if wb_dmg > 0.0
+                        && live_env_damage(c, wb_dmg, "outside_border").is_some() {
                             lethal_damage_type = Some("outside_border");
                             dirty = true;
                         }
-                    }
                 }
             }
             if dirty {
@@ -4592,9 +4579,9 @@ fn spawn_end_natural(tick: u64) {
     spawn_natural_category_scratch(&clients, DimId::End, MobCategory::Monster, tick);
 }
 
-/// Chunks whose first-visit creature herd already ran, per dimension. Vanilla
-/// attaches the pass to chunk creation; the live server marks each chunk the
-/// pass has seen, so a re-entered chunk never spawns a second herd.
+// Chunks whose first-visit creature herd already ran, per dimension. Vanilla
+// attaches the pass to chunk creation; the live server marks each chunk the
+// pass has seen, so a re-entered chunk never spawns a second herd.
 
 /// The live `ChunkGenerationWorld` adapter for
 /// `spawn_mobs_for_chunk_generation`: surface placement against generated or
@@ -5219,9 +5206,9 @@ impl LiveMobState {
 
 // `live_mob_states()` now lives in `EntitySideStore` (`src/entity_side_store.rs`).
 
-/// Vanilla `AgeableMob.age`: negative while the mob is a baby counting up to
-/// adult (`setBaby` writes -24000, `ageUp` adds 1 per tick). Only mobs that
-/// can be young carry an entry; adults have none.
+// Vanilla `AgeableMob.age`: negative while the mob is a baby counting up to
+// adult (`setBaby` writes -24000, `ageUp` adds 1 per tick). Only mobs that
+// can be young carry an entry; adults have none.
 
 /// `AgeableMob.DATA_BABY_ID`: the `EntityDataSerializers.BOOLEAN` accessor every
 /// `AgeableMob` descendant shares — index 16 (Entity's 8 defines +
@@ -5542,9 +5529,9 @@ struct EntityTether {
     break_on_stretch: bool,
     drop_item_on_break: Option<i32>,
 }
-/// Custom names applied by `name_tag`, keyed by the mob's entity id. Metadata
-/// slot 2/3 broadcasts keep the viewers in sync; the entry dies with the mob.
-/// Live `leash_knot` entities: knot eid -> (dimension, fence block position).
+// Custom names applied by `name_tag`, keyed by the mob's entity id. Metadata
+// slot 2/3 broadcasts keep the viewers in sync; the entry dies with the mob.
+// Live `leash_knot` entities: knot eid -> (dimension, fence block position).
 
 /// Protocol 767 S2C `set_entity_link` (`0x59`): the attached entity id then the
 /// holding entity id, both as big-endian `i32`. A holding id of `-1` detaches
@@ -7402,7 +7389,7 @@ fn live_mob_projectile_impact(
                         if (matches!(name, "minecraft:campfire" | "minecraft:soul_campfire")
                             || name.ends_with("candle")
                             || name.ends_with("candle_cake"))
-                            && reg.get_prop(st, "lit").as_deref() != Some("true")
+                            && reg.get_prop(st, "lit") != Some("true")
                         {
                             let lit = reg.with_prop(st, "lit", "true");
                             if lit != st {
@@ -8390,12 +8377,12 @@ fn w1_live_mob_ai_for(etype: i64) -> W1LiveMobAi {
     }
 }
 
-/// Evoker fangs the live dispatch spawned: `(eid, ticks_left)`. Vanilla
-/// EvokerFangs lives ~22 ticks; the damage lands on the cast tick.
+// Evoker fangs the live dispatch spawned: `(eid, ticks_left)`. Vanilla
+// EvokerFangs lives ~22 ticks; the damage lands on the cast tick.
 
-/// Wool colors the live wololo wrote: mob eid -> dye index. Sheep colors are
-/// not instanced at spawn yet, so an unrecorded sheep still counts as a blue
-/// candidate for the easter-egg spell.
+// Wool colors the live wololo wrote: mob eid -> dye index. Sheep colors are
+// not instanced at spawn yet, so an unrecorded sheep still counts as a blue
+// candidate for the easter-egg spell.
 
 const MAX_PLAYER_FIRE_TICKS: usize = 4096;
 
@@ -8746,8 +8733,8 @@ fn ignite_block_from_burning_projectile(
     if (reg.in_tag(st, "minecraft:campfires")
         || reg.in_tag(st, "minecraft:candles")
         || reg.in_tag(st, "minecraft:candle_cakes"))
-        && reg.get_prop(st, "lit").as_deref() == Some("false")
-        && reg.get_prop(st, "waterlogged").as_deref() != Some("true")
+        && reg.get_prop(st, "lit") == Some("false")
+        && reg.get_prop(st, "waterlogged") != Some("true")
     {
         let lit = reg.with_prop(st, "lit", "true");
         if lit != st && set_block_if_dim(dim, x, y, z, lit, Some(st)) {
@@ -8759,12 +8746,12 @@ fn ignite_block_from_burning_projectile(
 }
 
 fn button_plate_aabb(reg: &BReg, st: u32) -> ([f64; 3], [f64; 3]) {
-    let pressed = reg.get_prop(st, "powered").as_deref() == Some("true");
+    let pressed = reg.get_prop(st, "powered") == Some("true");
     let face = reg.get_prop(st, "face");
     let facing = reg.get_prop(st, "facing");
     let d = if pressed { 1.0 / 16.0 } else { 2.0 / 16.0 };
-    let axis_x = matches!(facing.as_deref(), Some("east" | "west"));
-    match face.as_deref() {
+    let axis_x = matches!(facing, Some("east" | "west"));
+    match face {
         Some("floor") => {
             if axis_x {
                 ([6.0 / 16.0, 0.0, 5.0 / 16.0], [10.0 / 16.0, d, 11.0 / 16.0])
@@ -8779,7 +8766,7 @@ fn button_plate_aabb(reg: &BReg, st: u32) -> ([f64; 3], [f64; 3]) {
                 ([5.0 / 16.0, 1.0 - d, 6.0 / 16.0], [11.0 / 16.0, 1.0, 10.0 / 16.0])
             }
         }
-        _ => match facing.as_deref() {
+        _ => match facing {
             Some("east") => ([0.0, 6.0 / 16.0, 5.0 / 16.0], [d, 10.0 / 16.0, 11.0 / 16.0]),
             Some("west") => ([1.0 - d, 6.0 / 16.0, 5.0 / 16.0], [1.0, 10.0 / 16.0, 11.0 / 16.0]),
             Some("south") => ([5.0 / 16.0, 6.0 / 16.0, 0.0], [11.0 / 16.0, 10.0 / 16.0, d]),
@@ -8793,6 +8780,7 @@ fn w1_arrow_tick_inner(before: &mut HashMap<i32, ([f64; 6], bool)>) {
     let Some(reg) = breg() else { return };
     let mut burning_cells: Vec<(DimId, [i32; 3])> = Vec::new();
     let mut wooden_button_hits: Vec<(DimId, [i32; 3])> = Vec::new();
+    #[allow(clippy::type_complexity)]
     let mut landed_hits: Vec<(DimId, [f64; 3], [f64; 3], Option<i32>)> = Vec::new();
     let mut broken_cells: Vec<(DimId, [i32; 3])> = Vec::new();
     {
@@ -8815,7 +8803,7 @@ fn w1_arrow_tick_inner(before: &mut HashMap<i32, ([f64; 6], bool)>) {
                     for cz in z0..=z1 {
                         let st = block_at_dim(dim, cx, cy, cz);
                         if !reg.in_tag(st, "minecraft:wooden_buttons")
-                            || reg.get_prop(st, "powered").as_deref() == Some("true")
+                            || reg.get_prop(st, "powered") == Some("true")
                         {
                             continue;
                         }
@@ -8921,7 +8909,7 @@ fn w1_arrow_tick_inner(before: &mut HashMap<i32, ([f64; 6], bool)>) {
     for (dim, cell) in wooden_button_hits {
         let st = block_at_dim(dim, cell[0], cell[1], cell[2]);
         if reg.in_tag(st, "minecraft:wooden_buttons")
-            && reg.get_prop(st, "powered").as_deref() != Some("true")
+            && reg.get_prop(st, "powered") != Some("true")
         {
             let next = reg.with_prop(st, "powered", "true");
             if next != st && set_block_if_dim(dim, cell[0], cell[1], cell[2], next, Some(st)) {
@@ -8943,9 +8931,9 @@ struct W1VehiclePhys {
 }
 
 
-/// Detector-rail cells a live minecart currently occupies: the `powered`
-/// property is written while a cart sits on the rail and cleared when the
-/// last cart leaves, so the cell emits 15 for exactly the occupied window.
+// Detector-rail cells a live minecart currently occupies: the `powered`
+// property is written while a cart sits on the rail and cleared when the
+// last cart leaves, so the cell emits 15 for exactly the occupied window.
 
 /// Write `powered` on a detector rail through the normal block-edit path so
 /// the change fans out to the live redstone pass like any other edit.
@@ -9376,8 +9364,8 @@ fn w1_vehicle_tick() {
                 if let Some((ry, st)) = rail {
                     let name = reg.name_of(st);
                     if is_powered_rail_name(name) {
-                        if reg.get_prop(st, "powered").as_deref() == Some("true") {
-                            let shape = match reg.get_prop(st, "shape").as_deref() {
+                        if reg.get_prop(st, "powered") == Some("true") {
+                            let shape = match reg.get_prop(st, "shape") {
                                 Some("east_west") => WmRailShape::EastWest,
                                 Some("north_south") => WmRailShape::NorthSouth,
                                 _ => WmRailShape::Other,
@@ -9414,7 +9402,7 @@ fn w1_vehicle_tick() {
                     if etype_is(mob.etype, "furnace_minecart") {
                         if let Some(&(raw_xp, raw_zp)) = furnace_pushes.get(&mob.eid) {
                             fueled_furnace_carts.push(mob.eid);
-                            let (xp, zp) = match reg.get_prop(st, "shape").as_deref() {
+                            let (xp, zp) = match reg.get_prop(st, "shape") {
                                 Some("east_west" | "ascending_east" | "ascending_west") => (raw_xp, 0.0),
                                 Some("north_south" | "ascending_north" | "ascending_south") => (0.0, raw_zp),
                                 _ => (raw_xp, raw_zp),
@@ -9457,7 +9445,7 @@ fn w1_vehicle_tick() {
                     // Vanilla `Minecart.activateMinecart`: a powered `activator_rail`
                     // ejects every seated passenger.
                     if is_activator_rail_name(name)
-                        && reg.get_prop(st, "powered").as_deref() == Some("true")
+                        && reg.get_prop(st, "powered") == Some("true")
                         && has_passenger
                     {
                         activator_eject_vehicles.push(mob.eid);
@@ -11482,7 +11470,7 @@ fn commit_live_mob_dimension(
                     damage += 4.0;
                 }
                 if reg.in_tag(feet_state, "minecraft:campfires")
-                    && reg.get_prop(feet_state, "lit").as_deref() == Some("true")
+                    && reg.get_prop(feet_state, "lit") == Some("true")
                 {
                     campfire_hit = true;
                     damage += if reg.name_of(feet_state) == "minecraft:soul_campfire" {
@@ -11951,12 +11939,11 @@ fn commit_live_mob_dimension(
         if is_no_ai {
             if etype_is(m.etype, "creeper") && is_creeper_ignited(m.eid) {
                 sync_creeper_swell(m.eid, true);
-                if m.fuse.update_val(|v| v + 1) >= creeper_fuse_limit_ticks(m.eid) {
-                    if remove_live_mob(m.eid).is_some() {
+                if m.fuse.update_val(|v| v + 1) >= creeper_fuse_limit_ticks(m.eid)
+                    && remove_live_mob(m.eid).is_some() {
                         explode_creeper(dim, pos, m.eid);
                         broadcast_seen_destroy(m.eid);
                     }
-                }
             }
             continue;
         }
@@ -14367,7 +14354,7 @@ impl crate::minecart::World for CartRuntimeWorld {
         let st = block_at_dim(self.dim, at.0, at.1, at.2);
         let name = reg.name_of(st);
         let powered = if is_powered_rail_name(name) {
-            Some(reg.get_prop(st, "powered").as_deref() == Some("true"))
+            Some(reg.get_prop(st, "powered") == Some("true"))
         } else if is_rail_name(name) {
             None
         } else {
@@ -14409,7 +14396,7 @@ fn hopper_cart_disabled_by_rail(dim: DimId, pos: [f64; 3]) -> bool {
     [by, by - 1].into_iter().any(|ry| {
         let st = block_at_dim(dim, bx, ry, bz);
         is_activator_rail_name(reg.name_of(st))
-            && reg.get_prop(st, "powered").as_deref() == Some("true")
+            && reg.get_prop(st, "powered") == Some("true")
     })
 }
 
@@ -16413,7 +16400,7 @@ fn schedule_leaf_neighbors(x: i32, y: i32, z: i32, changed_state: u32) {
         let Some(block) = leaf_block(reg, st) else {
             continue;
         };
-        if distance == 1 && reg.get_prop(st, "distance").as_deref() == Some("1") {
+        if distance == 1 && reg.get_prop(st, "distance") == Some("1") {
             continue;
         }
         let due = TICK_IDX.load(Ordering::Relaxed) as i64 + 1;
@@ -16727,7 +16714,7 @@ fn scheduled_block_tick_inner(prelude: Option<ScheduledBlockReadPrelude>) {
         // still be the same button — replacing it cancels the callback.
         if reg.name_of(tick.block).ends_with("_button") {
             if reg.name_of(st) == reg.name_of(tick.block)
-                && reg.get_prop(st, "powered").as_deref() == Some("true")
+                && reg.get_prop(st, "powered") == Some("true")
             {
                 let released = reg.with_prop(st, "powered", "false");
                 if released != st && set_block_if(x, y, z, released, Some(st)) {
@@ -16755,7 +16742,7 @@ fn scheduled_block_tick_inner(prelude: Option<ScheduledBlockReadPrelude>) {
         // level 8 (ready to harvest) 20 game ticks after reaching level 7.
         if reg.name_of(tick.block) == "minecraft:composter" {
             if reg.name_of(st) == "minecraft:composter"
-                && reg.get_prop(st, "level").as_deref() == Some("7")
+                && reg.get_prop(st, "level") == Some("7")
             {
                 let matured = reg.with_prop(st, "level", "8");
                 if matured != st && set_block_if(x, y, z, matured, Some(st)) {
@@ -16788,7 +16775,7 @@ fn scheduled_block_tick_inner(prelude: Option<ScheduledBlockReadPrelude>) {
                         }
                     }
                 } else if let Some((next_tilt, delay)) =
-                    crate::landing::big_dripleaf_next_tilt(&cur_tilt, false)
+                    crate::landing::big_dripleaf_next_tilt(cur_tilt, false)
                 {
                     let next = reg.with_prop(st, "tilt", next_tilt);
                     if next != st && set_block_if(x, y, z, next, Some(st)) {
@@ -16804,7 +16791,7 @@ fn scheduled_block_tick_inner(prelude: Option<ScheduledBlockReadPrelude>) {
         // `SculkShriekerBlock.tick`: clears `shrieking=true` after 90 game ticks.
         if reg.name_of(tick.block) == "minecraft:sculk_shrieker" {
             if reg.name_of(st) == "minecraft:sculk_shrieker"
-                && reg.get_prop(st, "shrieking").as_deref() == Some("true")
+                && reg.get_prop(st, "shrieking") == Some("true")
             {
                 let reset = reg.with_prop(st, "shrieking", "false");
                 if reset != st && set_block_if(x, y, z, reset, Some(st)) {
@@ -17350,7 +17337,7 @@ fn waterlogged_source(st: u32) -> bool {
     };
     reg.has_water(st)
         && reg.fluid_name(st) == "minecraft:water"
-        && (reg.get_prop(st, "waterlogged").as_deref() == Some("true")
+        && (reg.get_prop(st, "waterlogged") == Some("true")
             || matches!(
                 reg.name_of(st),
                 "minecraft:kelp"
@@ -18551,7 +18538,7 @@ fn crop_random_tick(
         }
     }
     let same_crop = |dx: i32, dz: i32| reg.name_of(block_at_dim(dim, x + dx, y, z + dz)) == name;
-    let diagonal_same_crop = crop_has_same_diagonal(&same_crop);
+    let diagonal_same_crop = crop_has_same_diagonal(same_crop);
     let input = CropTickInput {
         kind,
         age,
@@ -18625,7 +18612,7 @@ fn leaf_random_tick(
     z: i32,
     st: u32,
 ) {
-    let persistent = reg.get_prop(st, "persistent").as_deref() == Some("true");
+    let persistent = reg.get_prop(st, "persistent") == Some("true");
     let distance: u8 = reg
         .get_prop(st, "distance")
         .and_then(|d| d.parse().ok())
@@ -20060,7 +20047,7 @@ fn block_break_drop_state(
 ) -> Option<u32> {
     // Only a block state with the vanilla `cracked` property has a break hook
     // that mutates it (the decorated pot); the registry supplies that fact.
-    if reg.get_prop(st, "cracked").as_deref() != Some("false") {
+    if reg.get_prop(st, "cracked") != Some("false") {
         return None;
     }
     let (item, _, comps) = held?;
@@ -21584,7 +21571,7 @@ fn dispatch_sculk_sensor_vibration(dim: DimId, origin: (f64, f64, f64), event: &
                     "minecraft:calibrated_sculk_sensor" => 16.0,
                     _ => continue,
                 };
-                if reg.get_prop(st, "sculk_sensor_phase").as_deref() != Some("inactive") {
+                if reg.get_prop(st, "sculk_sensor_phase") != Some("inactive") {
                     continue;
                 }
                 let sx = (cx << 4) + (idx & 15) as i32;
@@ -21634,7 +21621,7 @@ fn dispatch_sculk_sensor_vibration(dim: DimId, origin: (f64, f64, f64), event: &
         }
         let after = block_at_dim(dim, sx, sy, sz);
         if after != before {
-            if reg.get_prop(after, "sculk_sensor_phase").as_deref() == Some("active") {
+            if reg.get_prop(after, "sculk_sensor_phase") == Some("active") {
                 let mut freqs = sculk_sensor_frequencies();
                 if freqs.len() >= MAX_SCULK_SENSOR_FREQUENCIES
                     && !freqs.contains_key(&(dim, sx, sy, sz))
@@ -21645,7 +21632,7 @@ fn dispatch_sculk_sensor_vibration(dim: DimId, origin: (f64, f64, f64), event: &
             }
             // Re-settle neighbors now that the sensor's active power is committed.
             run_redstone_pass(dim, sensor_pos, None);
-            if reg.get_prop(after, "waterlogged").as_deref() != Some("true") {
+            if reg.get_prop(after, "waterlogged") != Some("true") {
                 play_world_sound(
                     dim,
                     "block.sculk_sensor.clicking",
@@ -21929,8 +21916,8 @@ fn tripwire_break_notify(dim: DimId, (x, y, z): BlockPos, old: u32, broken_with_
         return;
     }
     let was_disarmed =
-        broken_with_shears || reg.get_prop(old, "disarmed").as_deref() == Some("true");
-    let wire_was_attached = reg.get_prop(old, "attached").as_deref() == Some("true");
+        broken_with_shears || reg.get_prop(old, "disarmed") == Some("true");
+    let wire_was_attached = reg.get_prop(old, "attached") == Some("true");
     let origin = RsPos(x, y, z);
     let mut hooks: Vec<(RsPos, u32)> = Vec::new();
     for dir in RsDir::HORIZONTAL {
@@ -21941,7 +21928,7 @@ fn tripwire_break_notify(dim: DimId, (x, y, z): BlockPos, old: u32, broken_with_
             match reg.name_of(st) {
                 "minecraft:tripwire" => continue,
                 "minecraft:tripwire_hook" => {
-                    if reg.get_prop(st, "facing").as_deref() == Some(dir.opposite().property()) {
+                    if reg.get_prop(st, "facing") == Some(dir.opposite().property()) {
                         hooks.push((cursor, st));
                     }
                     break;
@@ -21956,7 +21943,7 @@ fn tripwire_break_notify(dim: DimId, (x, y, z): BlockPos, old: u32, broken_with_
     let now = TICK_IDX.load(Ordering::Relaxed);
     for (hpos, hstate) in hooks {
         let was_attached =
-            wire_was_attached || reg.get_prop(hstate, "attached").as_deref() == Some("true");
+            wire_was_attached || reg.get_prop(hstate, "attached") == Some("true");
         if !was_disarmed && was_attached {
             let mut pulsed = reg.with_prop(hstate, "attached", "false");
             pulsed = reg.with_prop(pulsed, "powered", "true");
@@ -22035,7 +22022,7 @@ fn drain_piston_pass_outputs(
                 bell_ring_dim(dim, (x, y, z));
             }
             let block_id = if reg.name_of(cell) == "minecraft:moving_piston" {
-                let piston_name = match reg.get_prop(cell, "type").as_deref() {
+                let piston_name = match reg.get_prop(cell, "type") {
                     Some("sticky") => "minecraft:sticky_piston",
                     _ => "minecraft:piston",
                 };
@@ -22241,7 +22228,7 @@ fn live_redstone_tick() {
                 // an unpowered observer pushed/pulled into a new cell schedules
                 // its 2-game-tick arrival pulse.
                 if reg.name_of(landed_state) == "minecraft:observer"
-                    && reg.get_prop(landed_state, "powered").as_deref() != Some("true")
+                    && reg.get_prop(landed_state, "powered") != Some("true")
                 {
                     if let Some(block_id) = reg.block_id_of(landed_state) {
                         let mut dimensions =
@@ -22912,11 +22899,11 @@ fn is_bell_name(name: &str) -> bool {
 /// identical slab item (`SlabBlock.canBeReplaced`).
 fn slab_absorbs(reg: &BReg, clicked_state: u32, block_name: &str, ctx: &PlacementCtx) -> bool {
     if reg.name_of(clicked_state) != crate::block_registry::ns_name(block_name)
-        || reg.get_prop(clicked_state, "type").as_deref() == Some("double")
+        || reg.get_prop(clicked_state, "type") == Some("double")
     {
         return false;
     }
-    let bottom = reg.get_prop(clicked_state, "type").as_deref() == Some("bottom");
+    let bottom = reg.get_prop(clicked_state, "type") == Some("bottom");
     let horizontal = ctx.face >= 2;
     let above_mid = ctx.cursor.1 > 0.5;
     if bottom {
@@ -23076,7 +23063,7 @@ fn placement_can_survive(reg: &BReg, dim: DimId, ctx: &PlacementCtx, st: u32) ->
     let below = block_at_dim(dim, tx, ty - 1, tz);
     let up_sturdy = |state: u32| reg.is_face_sturdy(state, 1, Support::Full);
     if name.ends_with("_lantern") || name == "minecraft:lantern" {
-        return if reg.get_prop(st, "hanging").as_deref() == Some("true") {
+        return if reg.get_prop(st, "hanging") == Some("true") {
             reg.is_face_sturdy(block_at_dim(dim, tx, ty + 1, tz), 0, Support::Center)
         } else {
             up_sturdy(below)
@@ -23194,9 +23181,9 @@ fn placement_door_hinge(
         reg.name_of(s) == door_name
             && reg
                 .get_prop(s, "facing")
-                .and_then(|v| RsDir::from_property(&v))
+                .and_then(RsDir::from_property)
                 == Some(facing)
-            && reg.get_prop(s, "half").as_deref() == Some("lower")
+            && reg.get_prop(s, "half") == Some("lower")
     };
     let ccw_door = same_door(at(facing.left(), 0));
     let cw_door = same_door(at(facing.right(), 0));
@@ -23312,7 +23299,7 @@ fn rail_update_at(reg: &BReg, dim: DimId, pos: (i32, i32, i32)) {
     let conns = rail_connections(reg, &|p| block_at_dim(dim, p.0, p.1, p.2), pos);
     if conns.is_empty()
         && matches!(
-            reg.get_prop(st, "shape").as_deref(),
+            reg.get_prop(st, "shape"),
             Some("north_south" | "east_west")
         )
     {
@@ -23469,7 +23456,7 @@ fn placement_states(reg: &BReg, item_name: &str, ctx: &PlacementCtx) -> Option<P
                 || reg.is_face_sturdy(nst, dir.opposite() as u8, Support::Full);
             st = reg.with_prop(st, dir.property(), if connect { "low" } else { "none" });
         }
-        let v = |d: RsDir| reg.get_prop(st, d.property()).as_deref() == Some("low");
+        let v = |d: RsDir| reg.get_prop(st, d.property()) == Some("low");
         let straight = (v(RsDir::North) && v(RsDir::South) && !v(RsDir::East) && !v(RsDir::West))
             || (v(RsDir::East) && v(RsDir::West) && !v(RsDir::North) && !v(RsDir::South));
         let covered = reg.is_face_sturdy(get((tx, ty + 1, tz)), 0, Support::Full);
@@ -24283,7 +24270,7 @@ fn anvil_damage_state(reg: &crate::block_registry::BReg, state: u32) -> Option<O
     };
     let mut next = reg.state_of(next_name, None);
     if let Some(facing) = reg.get_prop(state, "facing") {
-        next = reg.with_prop(next, "facing", &facing);
+        next = reg.with_prop(next, "facing", facing);
     }
     Some(Some(next))
 }
@@ -24679,7 +24666,7 @@ fn apply_placed_fluid_hooks(dim: DimId, wx: i32, wy: i32, wz: i32, st: u32) {
             let new_dist = scaffolding_distance(reg, dim, wx, wy, wz);
             if new_dist >= 7 {
                 let waterlogged =
-                    reg.get_prop(cur_state, "waterlogged").as_deref() == Some("true");
+                    reg.get_prop(cur_state, "waterlogged") == Some("true");
                 let repl = if waterlogged {
                     reg.state_of("minecraft:water", None)
                 } else {
@@ -25076,9 +25063,9 @@ fn falling_tick() {
 /// block (`FaceAttachedHorizontalDirectionalBlock.getConnectedDirection().getOpposite()`):
 /// floor -> 0 (down), ceiling -> 1 (up), wall -> opposite of `facing`.
 fn attach_face_toward(reg: &BReg, state: u32) -> u8 {
-    match reg.get_prop(state, "face").as_deref() {
+    match reg.get_prop(state, "face") {
         Some("ceiling") => 1,
-        Some("wall") => match reg.get_prop(state, "facing").as_deref() {
+        Some("wall") => match reg.get_prop(state, "facing") {
             Some("north") => 3,
             Some("south") => 2,
             Some("west") => 5,
@@ -25095,7 +25082,7 @@ fn attach_face_toward(reg: &BReg, state: u32) -> u8 {
 /// `LadderBlock` and the wall torch family share. `None` for a state without a
 /// horizontal `facing` value, which those families never carry.
 fn facing_support_dir(reg: &BReg, state: u32) -> Option<u8> {
-    RsDir::from_property(&reg.get_prop(state, "facing")?).map(|dir| dir.opposite() as u8)
+    RsDir::from_property(reg.get_prop(state, "facing")?).map(|dir| dir.opposite() as u8)
 }
 
 /// `#minecraft:banners` carries both halves of the banner family, and the two
@@ -25127,7 +25114,7 @@ fn wall_mount_can_survive(reg: &BReg, dim: DimId, pos: (i32, i32, i32), state: u
 fn wall_hanging_sign_can_survive(reg: &BReg, dim: DimId, pos: (i32, i32, i32), state: u32) -> bool {
     let Some(facing) = reg
         .get_prop(state, "facing")
-        .and_then(|value| RsDir::from_property(&value))
+        .and_then(RsDir::from_property)
     else {
         return false;
     };
@@ -25138,7 +25125,7 @@ fn wall_hanging_sign_can_survive(reg: &BReg, dim: DimId, pos: (i32, i32, i32), s
             || (reg.in_tag(neighbour, "minecraft:wall_hanging_signs")
                 && reg
                     .get_prop(neighbour, "facing")
-                    .and_then(|value| RsDir::from_property(&value))
+                    .and_then(RsDir::from_property)
                     .is_some_and(|other| other.axis() == side.axis()))
     })
 }
@@ -25165,9 +25152,9 @@ fn neighbor_loses_support(reg: &BReg, state: u32, toward: u8, support: u32) -> b
         // `DoorBlock.updateShape`: lower half pops off when the cell below loses full sturdy support;
         // upper half pops off when the cell below is no longer the same door's lower half.
         _ if reg.in_tag(state, "minecraft:doors") && toward == 0 => {
-            if reg.get_prop(state, "half").as_deref() == Some("upper") {
+            if reg.get_prop(state, "half") == Some("upper") {
                 reg.name_of(support) != name
-                    || reg.get_prop(support, "half").as_deref() != Some("lower")
+                    || reg.get_prop(support, "half") != Some("lower")
             } else {
                 !below_sturdy(support)
             }
@@ -25251,7 +25238,7 @@ fn sugar_cane_can_survive(reg: &BReg, dim: DimId, x: i32, y: i32, z: i32) -> boo
     [(1, 0), (-1, 0), (0, 1), (0, -1)].iter().any(|&(dx, dz)| {
         let adj = block_at_dim(dim, x + dx, y - 1, z + dz);
         matches!(reg.name_of(adj), "minecraft:water" | "minecraft:frosted_ice")
-            || reg.get_prop(adj, "waterlogged").as_deref() == Some("true")
+            || reg.get_prop(adj, "waterlogged") == Some("true")
     })
 }
 
@@ -25331,20 +25318,20 @@ fn note_fragile_supports_dim(dim: DimId, x: i32, y: i32, z: i32) {
         let toward = (dir as u8) ^ 1;
         if qname == "minecraft:pointed_dripstone"
             && toward == 1
-            && reg.get_prop(state, "vertical_direction").as_deref() == Some("down")
+            && reg.get_prop(state, "vertical_direction") == Some("down")
         {
             // `PointedDripstoneBlock.spawnFallingStalactite`: when the ceiling
             // block above a hanging stalactite breaks or becomes non-sturdy,
             // detach the entire hanging stalactite column as falling blocks.
             let above_supports = (reg.name_of(support) == "minecraft:pointed_dripstone"
-                && reg.get_prop(support, "vertical_direction").as_deref() == Some("down"))
+                && reg.get_prop(support, "vertical_direction") == Some("down"))
                 || reg.is_face_sturdy(support, 0, crate::block_registry::Support::Full);
             if !above_supports {
                 let mut cy = q.1;
                 while cy >= MIN_Y {
                     let cur = block_at_dim(dim, q.0, cy, q.2);
                     if reg.name_of(cur) != "minecraft:pointed_dripstone"
-                        || reg.get_prop(cur, "vertical_direction").as_deref() != Some("down")
+                        || reg.get_prop(cur, "vertical_direction") != Some("down")
                     {
                         break;
                     }
@@ -25370,7 +25357,7 @@ fn note_fragile_supports_dim(dim: DimId, x: i32, y: i32, z: i32) {
                 let new_dist = scaffolding_distance(reg, dim, cur_pos.0, cur_pos.1, cur_pos.2);
                 let changed = if new_dist >= 7 {
                     let waterlogged =
-                        reg.get_prop(cur_state, "waterlogged").as_deref() == Some("true");
+                        reg.get_prop(cur_state, "waterlogged") == Some("true");
                     let repl = if waterlogged {
                         reg.state_of("minecraft:water", None)
                     } else {
@@ -25465,7 +25452,7 @@ fn note_fragile_supports_dim(dim: DimId, x: i32, y: i32, z: i32) {
                     let below = block_at_dim(dim, q.0, q.1 - 1, q.2);
                     let below_name = reg.name_of(below);
                     let upper_pitcher = qname == "minecraft:pitcher_crop"
-                        && reg.get_prop(state, "half").as_deref() == Some("upper")
+                        && reg.get_prop(state, "half") == Some("upper")
                         && below_name == "minecraft:pitcher_crop";
                     below_name != "minecraft:farmland" && !upper_pitcher
                 });
@@ -25579,14 +25566,14 @@ fn note_doors_dim(dim: DimId, x: i32, y: i32, z: i32) {
         } else {
             ("lower", "upper")
         };
-        if reg.get_prop(st, "half").as_deref() != Some(mine) {
+        if reg.get_prop(st, "half") != Some(mine) {
             continue;
         }
-        if reg.name_of(changed) == name && reg.get_prop(changed, "half").as_deref() == Some(want) {
+        if reg.name_of(changed) == name && reg.get_prop(changed, "half") == Some(want) {
             let mut next = st;
             for p in ["facing", "open", "hinge", "powered"] {
                 if let Some(v) = reg.get_prop(changed, p) {
-                    next = reg.with_prop(next, p, &v);
+                    next = reg.with_prop(next, p, v);
                 }
             }
             if next != st && set_block_if_dim(dim, qx, qy, qz, next, Some(st)) {
@@ -25653,7 +25640,7 @@ fn note_beds_dim(dim: DimId, x: i32, y: i32, z: i32) {
             continue;
         }
         let name = reg.name_of(st);
-        let intact = changed_name == name && changed_part.as_deref() == Some(want_part);
+        let intact = changed_name == name && changed_part == Some(want_part);
         if !intact && set_block_if_dim(dim, qx, y, qz, 0, Some(st)) {
             note_block_update_dim(dim, qx, y, qz, 0);
             if part == "head" {
@@ -25734,7 +25721,7 @@ fn block_updated_inner_dim(dim: DimId, x: i32, y: i32, z: i32) {
             let fire_block = reg.state_of("minecraft:fire", None);
             schedule_block_tick_gt(dim, x, y, z, fire_block, u64::from(30 + world_rng::next_below(10)));
         } else if reg.name_of(here_st) == "minecraft:composter"
-            && reg.get_prop(here_st, "level").as_deref() == Some("7")
+            && reg.get_prop(here_st, "level") == Some("7")
         {
             schedule_composter_ready(dim, x, y, z, reg.state_of("minecraft:composter", None));
         }
@@ -25744,7 +25731,7 @@ fn block_updated_inner_dim(dim: DimId, x: i32, y: i32, z: i32) {
             let (nx, ny, nz) = (x.wrapping_add(dx), y.wrapping_add(dy), z.wrapping_add(dz));
             let nst = block_at_dim(dim, nx, ny, nz);
             if reg.name_of(nst) == "minecraft:big_dripleaf"
-                && reg.get_prop(nst, "tilt").as_deref() != Some("none")
+                && reg.get_prop(nst, "tilt") != Some("none")
                 && placement_powered(&placement_world(reg, dim), (nx, ny, nz))
             {
                 let reset = reg.with_prop(nst, "tilt", "none");
@@ -25850,13 +25837,13 @@ fn update_adjacent_copper_bulbs(dim: DimId, x: i32, y: i32, z: i32) {
                 RsPos(bx, by, bz),
                 true,
             ) != 0;
-            let was = reg.get_prop(st, "powered").as_deref() == Some("true");
+            let was = reg.get_prop(st, "powered") == Some("true");
             if powered != was {
                 let mut next =
                     reg.with_prop(st, "powered", if powered { "true" } else { "false" });
                 let mut toggled_to_lit: Option<bool> = None;
                 if powered {
-                    let lit = reg.get_prop(st, "lit").as_deref() == Some("true");
+                    let lit = reg.get_prop(st, "lit") == Some("true");
                     let new_lit = !lit;
                     next = reg.with_prop(next, "lit", if new_lit { "true" } else { "false" });
                     toggled_to_lit = Some(new_lit);
@@ -29696,6 +29683,7 @@ fn map_chunk_lane(cx: i32, cz: i32, dim: DimId, gen: &mut GenSources, occluded: 
     let payload = build_map_chunk_lane(cx, cz, dim, gen, occluded);
     if chunk_versions_3x3(dim, cx, cz) == versions {
         let sig = map_chunk_sig(dim, cx, cz, gen);
+        #[allow(clippy::type_complexity)]
         let own_emitters: Arc<[((i32, i32, i32), u8)]> = match gen.get(&(cx, cz)) {
             Some(list) => Arc::from(list.as_slice()),
             None => Arc::from([]),
@@ -30561,20 +30549,20 @@ fn light_properties(reg: &BReg, state: u32) -> LightBlock {
     };
     let shape = if name.ends_with("_slab") {
         let kind = reg.get_prop(state, "type");
-        if kind.as_deref() == Some("double") {
+        if kind == Some("double") {
             FaceOcclusion::FULL
         } else {
             half(kind).map_or(FaceOcclusion::EMPTY, FaceOcclusion::slab)
         }
     } else if name.ends_with("_stairs") {
-        let facing = match reg.get_prop(state, "facing").as_deref() {
+        let facing = match reg.get_prop(state, "facing") {
             Some("north") => Facing::North,
             Some("east") => Facing::East,
             Some("south") => Facing::South,
             Some("west") => Facing::West,
             _ => return LightBlock::new(opacity, emission),
         };
-        let shape = match reg.get_prop(state, "shape").as_deref() {
+        let shape = match reg.get_prop(state, "shape") {
             Some("inner_left") => StairShape::InnerLeft,
             Some("inner_right") => StairShape::InnerRight,
             Some("outer_left") => StairShape::OuterLeft,

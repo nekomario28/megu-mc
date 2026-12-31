@@ -99,6 +99,12 @@ pub struct ShardedChunks<V> {
     shards: Box<[Shard<ChunkShardMap<V>>; MAP_SHARDS]>,
 }
 
+impl<V> Default for ShardedChunks<V> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl<V> ShardedChunks<V> {
     pub fn new() -> Self {
         Self {
@@ -149,6 +155,10 @@ impl<V> ShardedChunks<V> {
             .iter()
             .map(|s| s.lock.read_unpoison().len())
             .sum()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 
     /// `HashMap::get` on one key, cloning the value out under a read lock.
@@ -227,6 +237,10 @@ impl WorldOverlay {
     /// Total number of chunks currently carrying overlay edits.
     pub fn len(&self) -> usize {
         self.chunks.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.chunks.is_empty()
     }
 
     /// Clone one chunk's overlay map under a read lock.
@@ -407,6 +421,10 @@ mod test_impl {
 
         pub fn len(&self) -> usize {
             self.guards.iter().map(|g| g.len()).sum()
+        }
+
+        pub fn is_empty(&self) -> bool {
+            self.len() == 0
         }
 
         pub fn drain_into(&mut self, out: &mut HashMap<DimChunkKey, V>) {

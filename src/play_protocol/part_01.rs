@@ -1479,10 +1479,10 @@ fn play_content_revision_sync() {
     broadcast_packet(-1, 0x78, &payload);
 }
 
-/// Entity ids whose connection handler should run the mid-play
-/// `start_configuration` exchange: marked by `play_content_revision_sync` when
-/// a content revision carries registry content, consumed at the head of the
-/// per-connection play loop.
+// Entity ids whose connection handler should run the mid-play
+// `start_configuration` exchange: marked by `play_content_revision_sync` when
+// a content revision carries registry content, consumed at the head of the
+// per-connection play loop.
 
 /// Whether the enabled datapacks contribute any synced-registry entries — the
 /// content only the configuration phase can deliver to a client.

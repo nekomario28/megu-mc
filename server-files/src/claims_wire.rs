@@ -107,7 +107,7 @@ pub fn decode_custom_payload_frame(
     bytes: &[u8],
 ) -> Result<(String, ClaimsWireBatch), ClaimsWireError> {
     let (channel, payload) = megu_proto::claims_wire::decode_custom_payload_frame(bytes)?;
-    let batch = decode_claims_batch(&payload)?;
+    let batch = decode_claims_batch(payload)?;
     Ok((channel, batch))
 }
 

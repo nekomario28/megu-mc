@@ -136,6 +136,7 @@ impl NetherSpawnRulesCore {
 
     /// `SpawnPlacements.checkSpawnRules` for `MobSpawnType.NATURAL`, using raw
     /// `(x, y, z)` positions and host-supplied light evaluation.
+    #[allow(clippy::too_many_arguments)]
     pub fn allows_raw<Q>(
         &self,
         mob: NetherSpawnMobKind,

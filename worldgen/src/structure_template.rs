@@ -937,7 +937,7 @@ fn apply_single_processor(
                 let mut next = reg.state_of(replacement, None);
                 for prop in ["facing", "half", "type"] {
                     if let Some(val) = reg.get_prop(current.state, prop) {
-                        next = reg.with_prop(next, prop, &val);
+                        next = reg.with_prop(next, prop, val);
                     }
                 }
                 current.state = next;
@@ -1478,7 +1478,7 @@ fn template_edge_shape(ctx: &mut crate::generation_context::FC, reg: &BReg, air:
     // already owns the corresponding air/full-cube transition rules.
     let slab_type = reg.name_of(neighbor).ends_with("_slab")
         .then(|| reg.get_prop(neighbor, "type")).flatten();
-    let connecting_neighbor = match slab_type.as_deref() {
+    let connecting_neighbor = match slab_type {
         Some("top" | "bottom") => air,
         Some("double") => reg.state_of("minecraft:bone_block", None),
         _ if reg.is_liquid_block(neighbor) => air,

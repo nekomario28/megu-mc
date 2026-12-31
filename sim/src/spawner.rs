@@ -99,6 +99,7 @@ fn choose_creature<'a>(
 /// An omitted biome probability uses `MobSpawnSettings`' default of 0.1.
 /// The callbacks supply the biome's `creature` category and `SpawnPlacements`
 /// family without coupling `megu-sim` to host-only registries.
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_mobs_for_chunk_generation_with(
     chunk_x: i32,
     chunk_z: i32,

@@ -970,8 +970,8 @@ fn set_book_pages(item: &mut LootItem, function: &J, writable: bool) {
         .insert(COMPONENT.to_string(), render_json_text(&J::Obj(fields)));
 }
 
-/// Normalize a resource id the way the loot JSON codec does: a bare path is
-/// `minecraft:`. Datapack holders may spell either form.
+// Normalize a resource id the way the loot JSON codec does: a bare path is
+// `minecraft:`. Datapack holders may spell either form.
 
 pub fn expand_item_tag_members(host: &LootHost, members: &[String]) -> Vec<String> {
     let mut out = Vec::new();
@@ -995,10 +995,10 @@ pub fn expand_enchantment_tag_members(host: &LootHost, members: &[String]) -> Ve
     out
 }
 
-/// Production enchantment fact resolver. A datapack `/reload` bumps the
-/// content revision, so the cache follows the published registry instead of
-/// pinning the first pack set. Misses are not cached: a bare test tree that
-/// loads its pack later must be able to resolve the same id.
+// Production enchantment fact resolver. A datapack `/reload` bumps the
+// content revision, so the cache follows the published registry instead of
+// pinning the first pack set. Misses are not cached: a bare test tree that
+// loads its pack later must be able to resolve the same id.
 
 pub fn loot_enchantment_options(options: Option<&J>, res: &LootResolvers<'_>) -> Vec<String> {
     let Some(options) = options else {
@@ -1301,12 +1301,12 @@ pub fn enchant_with_levels(
     }
 }
 
-/// The resolver set every producer rolls with: datapack/mount item tags,
-/// recipe-backed smelting, item-facts durability, and the enchantment registry.
-///
-/// `pub(crate)` so the container fill and the mod GLM table roller reuse this
-/// exact set instead of assembling their own tag/smelt callbacks — two resolvers
-/// for one document is how a producer silently disagrees with the evaluator.
+// The resolver set every producer rolls with: datapack/mount item tags,
+// recipe-backed smelting, item-facts durability, and the enchantment registry.
+//
+// `pub(crate)` so the container fill and the mod GLM table roller reuse this
+// exact set instead of assembling their own tag/smelt callbacks — two resolvers
+// for one document is how a producer silently disagrees with the evaluator.
 
 pub fn apply_functions(
     host: &LootHost,

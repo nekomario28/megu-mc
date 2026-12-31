@@ -1593,7 +1593,7 @@ fn play_c2s_world_interaction_inner(
                 let mut toggle_sound: Option<&'static str> = None;
                 if let Some(reg) = block_registry::breg() {
                     let clicked = block_at_dim(dim, x, y, z);
-                    let was_open = reg.get_prop(clicked, "open").as_deref() == Some("true");
+                    let was_open = reg.get_prop(clicked, "open") == Some("true");
                     let to = if was_open { "false" } else { "true" };
                     let now_open = !was_open;
                     opened = Some(now_open);
@@ -1621,7 +1621,7 @@ fn play_c2s_world_interaction_inner(
             }
             if default_block_use && trapdoor_state(clicked) {
                 if let Some(reg) = block_registry::breg() {
-                    let was_open = reg.get_prop(clicked, "open").as_deref() == Some("true");
+                    let was_open = reg.get_prop(clicked, "open") == Some("true");
                     if try_toggle_trapdoor(dim, x, y, z) {
                         let now_open = !was_open;
                         if let Some(snd) = block_behaviour_facts()
@@ -1767,8 +1767,8 @@ fn play_c2s_world_interaction_inner(
                             || candle_cake_named(cname)
                             || cname == "minecraft:campfire"
                             || cname == "minecraft:soul_campfire")
-                            && reg.get_prop(clicked, "lit").as_deref() == Some("false")
-                            && reg.get_prop(clicked, "waterlogged").as_deref() != Some("true");
+                            && reg.get_prop(clicked, "lit") == Some("false")
+                            && reg.get_prop(clicked, "waterlogged") != Some("true");
                         if lightable {
                             if can_player_modify_block(
                                 dim,

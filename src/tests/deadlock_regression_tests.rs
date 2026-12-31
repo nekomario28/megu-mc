@@ -194,12 +194,12 @@ fn arrow_target_to_dispenser_does_not_deadlock() {
     let target_after = block_at_dim(DimId::Overworld, target_pos.0, target_pos.1, target_pos.2);
     let disp_after = block_at_dim(DimId::Overworld, disp_pos.0, disp_pos.1, disp_pos.2);
     assert_ne!(
-        reg.get_prop(target_after, "power").as_deref(),
+        reg.get_prop(target_after, "power"),
         Some("0"),
         "hit target should output non-zero redstone power"
     );
     assert_eq!(
-        reg.get_prop(disp_after, "triggered").as_deref(),
+        reg.get_prop(disp_after, "triggered"),
         Some("true"),
         "dispenser adjacent to hit target should be triggered"
     );
@@ -245,7 +245,7 @@ fn mob_hurt_window_cauldron_quench_does_not_deadlock() {
     assert_eq!(zombie.fire_ticks.get(), 0, "water cauldron should extinguish burning mob");
     let after = block_at_dim(DimId::Overworld, pos.0, pos.1, pos.2);
     assert_eq!(
-        reg.get_prop(after, "level").as_deref(),
+        reg.get_prop(after, "level"),
         Some("2"),
         "water cauldron level should drop 3 -> 2 on extinguish"
     );

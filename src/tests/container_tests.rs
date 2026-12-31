@@ -1708,8 +1708,7 @@ mod block_entity_helpers {
         assert!(click_block(&client, shelf));
         assert_eq!(client.inv_guard()[&36].1, 1);
         assert_eq!(
-            reg.get_prop(block_at_dim(dim, x, y, z), "slot_1_occupied")
-                .as_deref(),
+            reg.get_prop(block_at_dim(dim, x, y, z), "slot_1_occupied"),
             Some("true")
         );
         let shelf_tag = reload_at(shelf);
@@ -1747,8 +1746,7 @@ mod block_entity_helpers {
         assert_eq!(block_entity_int(&reload_at(lectern), "Page"), -1);
         with_save_guard(|| live_enchant_button(&client, i32::from(window), 3));
         assert_eq!(
-            reg.get_prop(block_at_dim(dim, x + 2, y, z), "has_book")
-                .as_deref(),
+            reg.get_prop(block_at_dim(dim, x + 2, y, z), "has_book"),
             Some("false")
         );
         assert!(reload_at(lectern).get("Book").is_none());
@@ -1881,8 +1879,7 @@ mod block_entity_helpers {
             .iter()
             .any(|drop| item_to_name(drop.item) == Some("oak_planks") && drop.cnt == 4));
         assert_eq!(
-            reg.get_prop(block_at_dim(dim, x + 2, y, z), "crafting")
-                .as_deref(),
+            reg.get_prop(block_at_dim(dim, x + 2, y, z), "crafting"),
             Some("false")
         );
 
@@ -1891,14 +1888,12 @@ mod block_entity_helpers {
         put_hand(&client, "brush", 1);
         assert!(click_block(&client, brushable));
         assert_eq!(
-            reg.get_prop(block_at_dim(dim, x, y, z + 2), "dusted")
-                .as_deref(),
+            reg.get_prop(block_at_dim(dim, x, y, z + 2), "dusted"),
             Some("1")
         );
         world.tick_at(680);
         assert_eq!(
-            reg.get_prop(block_at_dim(dim, x, y, z + 2), "dusted")
-                .as_deref(),
+            reg.get_prop(block_at_dim(dim, x, y, z + 2), "dusted"),
             Some("0")
         );
 
@@ -1919,8 +1914,7 @@ mod block_entity_helpers {
         world.place(vault, "vault");
         world.tick_at(700);
         assert_eq!(
-            reg.get_prop(block_at_dim(dim, x, y, z + 1), "trial_spawner_state")
-                .as_deref(),
+            reg.get_prop(block_at_dim(dim, x, y, z + 1), "trial_spawner_state"),
             Some("active")
         );
         assert_eq!(
@@ -1928,8 +1922,7 @@ mod block_entity_helpers {
             1
         );
         assert_eq!(
-            reg.get_prop(block_at_dim(dim, x + 1, y, z + 1), "vault_state")
-                .as_deref(),
+            reg.get_prop(block_at_dim(dim, x + 1, y, z + 1), "vault_state"),
             Some("active")
         );
         assert_eq!(

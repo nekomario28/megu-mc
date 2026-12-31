@@ -93,6 +93,7 @@ impl WorldTx {
 
     /// Single-cell mirrored overlay + published-section write transaction.
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn write_cell_mirrored(
         self,
         x: i32,
@@ -144,6 +145,7 @@ impl WorldTx {
 
 /// Single-cell mirrored overlay + published-section write transaction.
 #[inline]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn write_world_cell_mirrored(
     dim: DimId,
     x: i32,

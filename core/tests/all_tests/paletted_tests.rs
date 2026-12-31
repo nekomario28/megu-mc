@@ -391,7 +391,7 @@ fn map_cells_direct_expands_mixed_cells_and_collapses_uniform_results() {
         panic!("a mixed direct section must stay dense");
     };
     for (i, &mapped) in mapped_cells.iter().enumerate() {
-        assert_eq!(mapped, cells[i] % 2 == 0, "cell {i}");
+        assert_eq!(mapped, cells[i].is_multiple_of(2), "cell {i}");
     }
 
     // Every cell in `mixed(257)` is `((i * 7) % 257) * 3`, a multiple of 3, so

@@ -85,6 +85,7 @@ pub(crate) struct ServerStoresRoot {
     pub(crate) anvil_autosave_at: Mutex<Option<Instant>>,
     pub(crate) mob_ticks_frozen: Mutex<EntityIntMap<u32>>,
     pub(crate) monster_light_rules: Mutex<HashMap<u32, Option<MonsterLightRules>>>,
+    #[allow(clippy::type_complexity)]
     pub(crate) ticked_chunks_cache: Mutex<(Vec<(i32, i32)>, Vec<(i32, i32)>, Vec<(i32, i32)>)>,
     pub(crate) tui_saved_stty: Mutex<Option<String>>,
     pub(crate) dim_fluid_owners: Mutex<HashMap<DimId, GeneratedFluidOwner>>,

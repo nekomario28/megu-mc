@@ -118,7 +118,7 @@ fn template_container_items_match_native_placement() {
             for property in props.split(',').filter(|p| !p.is_empty()) {
                 let (key, value) = property.split_once('=').unwrap();
                 assert_eq!(
-                    reg.get_prop(placed, key).as_deref(),
+                    reg.get_prop(placed, key),
                     Some(value),
                     "{case} {} property {key}",
                     field[2]
@@ -731,7 +731,7 @@ fn fence_full_cube_edge_changes_only_the_facing_connection() {
         let updated = reg
             .fence_after_full_neighbor(fence, bone, direction)
             .expect("full bone-block face must connect an oak fence");
-        assert_eq!(reg.get_prop(updated, property).as_deref(), Some("true"));
+        assert_eq!(reg.get_prop(updated, property), Some("true"));
         for other in ["north", "south", "west", "east"] {
             if other != property {
                 assert_eq!(
@@ -815,7 +815,7 @@ fn solid_template_edges_update_fences_and_reserve_native_leaf_ticks() {
     );
     assert_eq!(ctx.get(center.0, center.1, center.2), bone);
     let updated_fence = ctx.get(east.0, east.1, east.2);
-    assert_eq!(reg.get_prop(updated_fence, "west").as_deref(), Some("true"));
+    assert_eq!(reg.get_prop(updated_fence, "west"), Some("true"));
     assert_eq!(
         ctx.g.generated_leaf_ticks(),
         vec![(north, reg.state_of("minecraft:oak_leaves", None))],
@@ -873,12 +873,12 @@ fn pane_wall_and_waterlogged_connections_preserve_unrelated_properties() {
         },
         &[], [8, 72, 8, 8, 72, 8],
     ).unwrap());
-    assert_eq!(reg.get_prop(ctx.get(north.0, north.1, north.2), "south").as_deref(), Some("low"));
-    assert_eq!(reg.get_prop(ctx.get(north.0, north.1, north.2), "up").as_deref(), Some("true"));
-    assert_eq!(reg.get_prop(ctx.get(east.0, east.1, east.2), "west").as_deref(), Some("true"));
-    assert_eq!(reg.get_prop(ctx.get(west.0, west.1, west.2), "east").as_deref(), Some("true"));
+    assert_eq!(reg.get_prop(ctx.get(north.0, north.1, north.2), "south"), Some("low"));
+    assert_eq!(reg.get_prop(ctx.get(north.0, north.1, north.2), "up"), Some("true"));
+    assert_eq!(reg.get_prop(ctx.get(east.0, east.1, east.2), "west"), Some("true"));
+    assert_eq!(reg.get_prop(ctx.get(west.0, west.1, west.2), "east"), Some("true"));
     assert_eq!(
-        reg.get_prop(ctx.get(west.0, west.1, west.2), "waterlogged").as_deref(),
+        reg.get_prop(ctx.get(west.0, west.1, west.2), "waterlogged"),
         Some("true"),
         "shape updates must not lose the waterlogged state"
     );
@@ -960,11 +960,11 @@ fn template_air_and_water_edges_detach_connectors_and_break_fragile_supports() {
         ).unwrap());
 
         assert_eq!(ctx.get(center.0, center.1, center.2), replacement);
-        assert_eq!(reg.get_prop(ctx.get(north.0, north.1, north.2), "south").as_deref(), Some("none"));
-        assert_eq!(reg.get_prop(ctx.get(south.0, south.1, south.2), "north").as_deref(), Some("false"));
-        assert_eq!(reg.get_prop(ctx.get(east.0, east.1, east.2), "west").as_deref(), Some("false"));
-        assert_eq!(reg.get_prop(ctx.get(east.0, east.1, east.2), "waterlogged").as_deref(), Some("true"));
-        assert_eq!(reg.get_prop(ctx.get(west.0, west.1, west.2), "east").as_deref(), Some("false"));
+        assert_eq!(reg.get_prop(ctx.get(north.0, north.1, north.2), "south"), Some("none"));
+        assert_eq!(reg.get_prop(ctx.get(south.0, south.1, south.2), "north"), Some("false"));
+        assert_eq!(reg.get_prop(ctx.get(east.0, east.1, east.2), "west"), Some("false"));
+        assert_eq!(reg.get_prop(ctx.get(east.0, east.1, east.2), "waterlogged"), Some("true"));
+        assert_eq!(reg.get_prop(ctx.get(west.0, west.1, west.2), "east"), Some("false"));
         assert_eq!(ctx.get(above.0, above.1, above.2), air);
         assert_eq!(ctx.get(below.0, below.1, below.2), air);
         assert_eq!(ctx.test_writes.as_ref().unwrap().len(), 7,
@@ -1046,15 +1046,15 @@ fn template_slab_edges_follow_native_center_support_and_connection_faces() {
 
         assert_eq!(ctx.get(center.0, center.1, center.2), slab);
         let connected = slab_type == "double";
-        assert_eq!(reg.get_prop(ctx.get(north.0, north.1, north.2), "south").as_deref(),
+        assert_eq!(reg.get_prop(ctx.get(north.0, north.1, north.2), "south"),
             Some(if connected { "low" } else { "none" }), "{slab_type}");
-        assert_eq!(reg.get_prop(ctx.get(south.0, south.1, south.2), "north").as_deref(),
+        assert_eq!(reg.get_prop(ctx.get(south.0, south.1, south.2), "north"),
             Some(if connected { "true" } else { "false" }), "{slab_type}");
-        assert_eq!(reg.get_prop(ctx.get(east.0, east.1, east.2), "west").as_deref(),
+        assert_eq!(reg.get_prop(ctx.get(east.0, east.1, east.2), "west"),
             Some(if connected { "true" } else { "false" }), "{slab_type}");
-        assert_eq!(reg.get_prop(ctx.get(east.0, east.1, east.2), "waterlogged").as_deref(),
+        assert_eq!(reg.get_prop(ctx.get(east.0, east.1, east.2), "waterlogged"),
             Some("true"), "{slab_type}");
-        assert_eq!(reg.get_prop(ctx.get(west.0, west.1, west.2), "east").as_deref(),
+        assert_eq!(reg.get_prop(ctx.get(west.0, west.1, west.2), "east"),
             Some(if connected { "true" } else { "false" }), "{slab_type}");
         assert_eq!(ctx.get(above.0, above.1, above.2),
             if torch_survives { torch } else { air }, "{slab_type}");
@@ -1117,12 +1117,12 @@ fn template_double_slab_connects_disconnected_neighbors() {
     ).unwrap());
 
     let wall_after = ctx.get(north.0, north.1, north.2);
-    assert_eq!(reg.get_prop(wall_after, "south").as_deref(), Some("low"));
-    assert_eq!(reg.get_prop(wall_after, "up").as_deref(), Some("false"));
-    assert_eq!(reg.get_prop(ctx.get(south.0, south.1, south.2), "north").as_deref(), Some("true"));
-    assert_eq!(reg.get_prop(ctx.get(east.0, east.1, east.2), "west").as_deref(), Some("true"));
-    assert_eq!(reg.get_prop(ctx.get(east.0, east.1, east.2), "waterlogged").as_deref(), Some("true"));
-    assert_eq!(reg.get_prop(ctx.get(west.0, west.1, west.2), "east").as_deref(), Some("true"));
+    assert_eq!(reg.get_prop(wall_after, "south"), Some("low"));
+    assert_eq!(reg.get_prop(wall_after, "up"), Some("false"));
+    assert_eq!(reg.get_prop(ctx.get(south.0, south.1, south.2), "north"), Some("true"));
+    assert_eq!(reg.get_prop(ctx.get(east.0, east.1, east.2), "west"), Some("true"));
+    assert_eq!(reg.get_prop(ctx.get(east.0, east.1, east.2), "waterlogged"), Some("true"));
+    assert_eq!(reg.get_prop(ctx.get(west.0, west.1, west.2), "east"), Some("true"));
     assert_eq!(ctx.test_writes.as_ref().unwrap().len(), 5);
     assert_eq!(ctx.g.generated_fluid_ticks(), vec![(east, 0)]);
 }
@@ -1143,11 +1143,11 @@ fn stairs_recompute_outer_inner_and_preserve_waterlogged_on_neighbor_changes() {
     };
     let outer = eval(HashMap::from([((0, 70, -1), west_stair)]))
         .expect("front turn");
-    assert_eq!(reg.get_prop(outer, "shape").as_deref(), Some("outer_left"));
-    assert_eq!(reg.get_prop(outer, "waterlogged").as_deref(), Some("true"));
+    assert_eq!(reg.get_prop(outer, "shape"), Some("outer_left"));
+    assert_eq!(reg.get_prop(outer, "waterlogged"), Some("true"));
     let inner = eval(HashMap::from([((0, 70, 1), west_stair)]))
         .expect("rear turn");
-    assert_eq!(reg.get_prop(inner, "shape").as_deref(), Some("inner_left"));
+    assert_eq!(reg.get_prop(inner, "shape"), Some("inner_left"));
     assert!(eval(HashMap::from([((0, 70, -1), top_stair)])).is_none(),
         "different stair halves do not make a corner");
     assert!(eval(HashMap::from([
@@ -1516,9 +1516,9 @@ fn blackstone_replace_processor_preserves_facing_half_type_and_drops_unrelated_p
         reg.name_of(processed[1].state),
         "minecraft:polished_blackstone_brick_slab"
     );
-    assert_eq!(reg.get_prop(processed[1].state, "type").as_deref(), Some("top"));
+    assert_eq!(reg.get_prop(processed[1].state, "type"), Some("top"));
     assert_eq!(
-        reg.get_prop(processed[1].state, "waterlogged").as_deref(),
+        reg.get_prop(processed[1].state, "waterlogged"),
         Some("false"),
         "BlackstoneReplace starts from defaultBlockState and only copies facing/half/type"
     );
@@ -1526,9 +1526,9 @@ fn blackstone_replace_processor_preserves_facing_half_type_and_drops_unrelated_p
         reg.name_of(processed[2].state),
         "minecraft:polished_blackstone_brick_stairs"
     );
-    assert_eq!(reg.get_prop(processed[2].state, "facing").as_deref(), Some("east"));
-    assert_eq!(reg.get_prop(processed[2].state, "half").as_deref(), Some("top"));
-    assert_eq!(reg.get_prop(processed[2].state, "shape").as_deref(), Some("straight"));
+    assert_eq!(reg.get_prop(processed[2].state, "facing"), Some("east"));
+    assert_eq!(reg.get_prop(processed[2].state, "half"), Some("top"));
+    assert_eq!(reg.get_prop(processed[2].state, "shape"), Some("straight"));
     assert_eq!(reg.name_of(processed[3].state), "minecraft:chain");
     assert_eq!(reg.name_of(processed[4].state), "minecraft:gold_block");
 }

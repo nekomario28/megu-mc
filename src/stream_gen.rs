@@ -1247,7 +1247,9 @@ mod tests {
         committed: Mutex<Vec<(GenKey, std::thread::ThreadId)>>,
         fail_prepare: HashSet<GenKey>,
         gate: Option<Arc<(Mutex<bool>, Condvar)>>,
+        #[allow(clippy::type_complexity)]
         prepare_gate: Option<(GenKey, Arc<(Mutex<bool>, Condvar)>)>,
+        #[allow(clippy::type_complexity)]
         commit_gate: Option<(GenKey, Arc<(Mutex<bool>, Condvar)>)>,
     }
 

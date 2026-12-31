@@ -61,7 +61,7 @@ fn try_use_block_family(
     let cx = f64::from(x) + 0.5;
     let cy = f64::from(y) + 0.5;
     let cz = f64::from(z) + 0.5;
-    let powered = |st: u32| reg.get_prop(st, "powered").as_deref() == Some("true");
+    let powered = |st: u32| reg.get_prop(st, "powered") == Some("true");
     // `LeverBlock.useWithoutItem`: flip `powered` and click; the signal update
     // itself belongs to the redstone lane.
     if name == "minecraft:lever" {
@@ -120,7 +120,7 @@ fn try_use_block_family(
         if me.is_spectator() {
             return false;
         }
-        let inverted = reg.get_prop(clicked, "inverted").as_deref() == Some("true");
+        let inverted = reg.get_prop(clicked, "inverted") == Some("true");
         let next = reg.with_prop(clicked, "inverted", if inverted { "false" } else { "true" });
         if next != clicked && set_block_if_dim(dim, x, y, z, next, Some(clicked)) {
             note_block_update_dim(dim, x, y, z, block_at_dim(dim, x, y, z));
@@ -184,7 +184,7 @@ fn try_use_block_family(
     // `FenceGateBlock.useWithoutItem`: toggles `open`; when opening from
     // behind, swings `facing` to match `player.getDirection()`.
     if name.ends_with("_fence_gate") {
-        let is_open = reg.get_prop(clicked, "open").as_deref() == Some("true");
+        let is_open = reg.get_prop(clicked, "open") == Some("true");
         let facing = reg.get_prop(clicked, "facing").unwrap_or_default();
         let mut next = clicked;
         if is_open {
@@ -203,7 +203,7 @@ fn try_use_block_family(
             }
             next = reg.with_prop(next, "open", "true");
         }
-        let now_open = reg.get_prop(next, "open").as_deref() == Some("true");
+        let now_open = reg.get_prop(next, "open") == Some("true");
         if next != clicked && set_block_if_dim(dim, x, y, z, next, Some(clicked)) {
             note_block_update_dim(dim, x, y, z, next);
         }
@@ -454,7 +454,7 @@ fn try_use_block_family(
         if block_item {
             return false;
         }
-        if reg.get_prop(clicked, "lit").as_deref() != Some("true") {
+        if reg.get_prop(clicked, "lit") != Some("true") {
             let lit = reg.with_prop(clicked, "lit", "true");
             if lit != clicked && set_block_if_dim(dim, x, y, z, lit, Some(clicked)) {
                 note_block_update_dim(dim, x, y, z, lit);
@@ -468,7 +468,7 @@ fn try_use_block_family(
     if candle_like
         && held_item == 0
         && (!name.ends_with("candle_cake") || face == 1)
-        && reg.get_prop(clicked, "lit").as_deref() == Some("true")
+        && reg.get_prop(clicked, "lit") == Some("true")
     {
         let next = reg.with_prop(clicked, "lit", "false");
         if next != clicked && set_block_if_dim(dim, x, y, z, next, Some(clicked)) {
@@ -480,7 +480,7 @@ fn try_use_block_family(
     // `CaveVines.use`: a vine carrying `berries` drops glow berries and clears
     // the prop.
     if name == "minecraft:cave_vines" || name == "minecraft:cave_vines_plant" {
-        if reg.get_prop(clicked, "berries").as_deref() != Some("true") {
+        if reg.get_prop(clicked, "berries") != Some("true") {
             return false;
         }
         if let Some(berries) = cached_item_id!("glow_berries") {
@@ -517,10 +517,10 @@ fn try_use_block_family(
         let sides = ["north", "south", "east", "west"];
         let is_dot = sides
             .iter()
-            .all(|side| reg.get_prop(clicked, side).as_deref() == Some("none"));
+            .all(|side| reg.get_prop(clicked, side) == Some("none"));
         let is_cross = sides
             .iter()
-            .all(|side| reg.get_prop(clicked, side).as_deref() == Some("side"));
+            .all(|side| reg.get_prop(clicked, side) == Some("side"));
         if !is_dot && !is_cross {
             return false;
         }
@@ -672,7 +672,7 @@ fn bell_hit_is_proper(state: u32, face: usize, y_offset: f64) -> bool {
     }
     let Some(facing) = reg
         .get_prop(state, "facing")
-        .and_then(|value| facing_3d_index(&value))
+        .and_then(facing_3d_index)
     else {
         return false;
     };

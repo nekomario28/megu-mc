@@ -283,7 +283,7 @@ impl<V> SlotGrid<V> {
     pub fn into_values(self) -> impl Iterator<Item = V> {
         self.inline
             .into_iter()
-            .chain(self.overflow.into_iter())
+            .chain(self.overflow)
             .map(|(_, v)| v)
     }
 
@@ -292,7 +292,7 @@ impl<V> SlotGrid<V> {
     pub fn into_keys(self) -> impl Iterator<Item = i16> {
         self.inline
             .into_iter()
-            .chain(self.overflow.into_iter())
+            .chain(self.overflow)
             .map(|(k, _)| k)
     }
 
@@ -492,13 +492,15 @@ impl<V> IntoIterator for SlotGrid<V> {
 
     #[inline]
     fn into_iter(self) -> Self::IntoIter {
-        self.inline.into_iter().chain(self.overflow.into_iter())
+        self.inline.into_iter().chain(self.overflow)
     }
 }
 
 /// Borrowing iterator over `(&i16, &V)` pairs in a [`SlotGrid`].
+type EntrySliceIter<'a, V> = std::slice::Iter<'a, (i16, V)>;
+
 pub struct Iter<'a, V> {
-    inner: std::iter::Chain<std::slice::Iter<'a, (i16, V)>, std::slice::Iter<'a, (i16, V)>>,
+    inner: std::iter::Chain<EntrySliceIter<'a, V>, EntrySliceIter<'a, V>>,
 }
 
 impl<'a, V> Iterator for Iter<'a, V> {
@@ -528,8 +530,10 @@ impl<'a, V> IntoIterator for &'a SlotGrid<V> {
 }
 
 /// Mutably borrowing iterator over `(&i16, &mut V)` pairs in a [`SlotGrid`].
+type EntrySliceIterMut<'a, V> = std::slice::IterMut<'a, (i16, V)>;
+
 pub struct IterMut<'a, V> {
-    inner: std::iter::Chain<std::slice::IterMut<'a, (i16, V)>, std::slice::IterMut<'a, (i16, V)>>,
+    inner: std::iter::Chain<EntrySliceIterMut<'a, V>, EntrySliceIterMut<'a, V>>,
 }
 
 impl<'a, V> Iterator for IterMut<'a, V> {

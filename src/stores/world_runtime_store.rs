@@ -357,7 +357,7 @@ pub(crate) struct DimTickQueues {
 impl DimTickQueues {
     #[inline]
     pub(crate) fn queue_mut(&mut self, dim: DimId) -> &mut tick_queue::TickQueue {
-        self.by_dim.entry(dim).or_insert_with(tick_queue::TickQueue::new)
+        self.by_dim.entry(dim).or_default()
     }
 
     #[inline]
@@ -398,7 +398,7 @@ mod dim_tick_queues_test_ext {
         pub(crate) fn take_dim(&mut self, dim: DimId) -> tick_queue::TickQueue {
             self.by_dim
                 .remove(&dim)
-                .unwrap_or_else(tick_queue::TickQueue::new)
+                .unwrap_or_default()
         }
 
         pub(crate) fn restore_dim(&mut self, dim: DimId, q: tick_queue::TickQueue) {

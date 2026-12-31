@@ -255,7 +255,7 @@ fn resolve_respawn_stand_for(target: &SpawnTarget, player_eid: i32) -> Option<Re
     } else if is_bed_state(state) && crate::worldgen::dim_bed_works(dim) {
         let facing = registry
             .get_prop(state, "facing")
-            .and_then(|facing| horizontal_step(&facing))?;
+            .and_then(horizontal_step)?;
         let position = bed_stand_position(dim, block, facing, target.angle)?;
         return Some(stand(RespawnRole::Bed, position, 0));
     }
@@ -286,7 +286,7 @@ fn mod_respawn_block_facing(state: u32) -> megu_core::world_cycle::HorizontalFac
     use megu_core::world_cycle::HorizontalFacing;
     let step = block_registry::breg()
         .and_then(|registry| registry.get_prop(state, "facing"))
-        .and_then(|facing| horizontal_step(&facing));
+        .and_then(horizontal_step);
     match step {
         Some((0, 1)) => HorizontalFacing::South,
         Some((-1, 0)) => HorizontalFacing::West,
@@ -1187,9 +1187,9 @@ fn dig_progress_tick(cls: &[Arc<Client>]) {
     }
 }
 
-/// Per-player `CombatTracker` mirrors — `(first damage, last damage)` keyed by
-/// player eid. Vanilla opens the combat window on the first accepted hit and
-/// closes it 100 ticks (5 seconds) after the most recent one.
+// Per-player `CombatTracker` mirrors — `(first damage, last damage)` keyed by
+// player eid. Vanilla opens the combat window on the first accepted hit and
+// closes it 100 ticks (5 seconds) after the most recent one.
 
 /// `CombatTracker.recordDamage`: the first hit opens the victim's combat
 /// window (`player_combat_enter` to the victim); every accepted hit refreshes
@@ -1211,10 +1211,10 @@ fn combat_note_damage(victim: &Client) {
     }
 }
 
-/// `ServerGamePacketListenerImpl`'s `floatingTicks` ledger: consecutive
-/// airborne, non-falling ticks per player eid, plus the last sampled `y` so
-/// the per-tick `dy` is the same measurement Vanilla takes per move packet.
-/// Entries are swept with the client list so a disconnect frees its row.
+// `ServerGamePacketListenerImpl`'s `floatingTicks` ledger: consecutive
+// airborne, non-falling ticks per player eid, plus the last sampled `y` so
+// the per-tick `dy` is the same measurement Vanilla takes per move packet.
+// Entries are swept with the client list so a disconnect frees its row.
 
 /// `allow-flight` (`MEGU_ALLOW_FLIGHT`, Vanilla `allow-flight`): `false`
 /// kicks a survival/adventure player who reports airborne for 80 straight
@@ -1511,7 +1511,7 @@ fn prop_value_cmp(
     let sb = reg.with_prop(base, prop, b);
     // `with_prop` answers the input state unchanged for a name or value it does
     // not know, so reading the property back is what proves both sides landed.
-    if reg.get_prop(sa, prop).as_deref() != Some(a) || reg.get_prop(sb, prop).as_deref() != Some(b) {
+    if reg.get_prop(sa, prop) != Some(a) || reg.get_prop(sb, prop) != Some(b) {
         return None;
     }
     Some(sa.cmp(&sb))
@@ -1592,12 +1592,12 @@ fn adventure_predicate_match(
             let ok = match kind {
                 0 => {
                     let want = read_string_bounded(b, 32767).ok_or(())?;
-                    value.as_deref() == Some(want.as_str())
+                    value == Some(want.as_str())
                 }
                 1 => {
                     let min = read_string_bounded(b, 32767).ok_or(())?;
                     let max = read_string_bounded(b, 32767).ok_or(())?;
-                    value.is_some_and(|v| prop_value_in_range(reg, st, &name, &v, &min, &max))
+                    value.is_some_and(|v| prop_value_in_range(reg, st, &name, v, &min, &max))
                 }
                 _ => return Err(()),
             };

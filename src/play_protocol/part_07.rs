@@ -252,6 +252,7 @@ fn chunk_frame_entities(dim: DimId, cx: i32, cz: i32, occluded: bool) -> Vec<Chu
 /// Probe the shared cache for `(generation, key, revision, compression)`. A
 /// cached plain frame is deflated outside the cache mutex, then re-inserted so
 /// every later compressed reader shares the stored `Arc`.
+#[allow(clippy::type_complexity)]
 fn lookup_cached_frame(
     generation: u64,
     key: ChunkFrameKey,
@@ -1265,9 +1266,9 @@ impl<'a> C2sReader<'a> {
     }
 }
 
-/// `ServerboundChatAckPacket` bookkeeping: the offset count the client has
-/// acknowledged on top of its last-seen window. A monotone counter, never a
-/// trusted index into a buffer, so a hostile offset cannot rewind it.
+// `ServerboundChatAckPacket` bookkeeping: the offset count the client has
+// acknowledged on top of its last-seen window. A monotone counter, never a
+// trusted index into a buffer, so a hostile offset cannot rewind it.
 
 /// `ServerboundCookieResponsePacket` payloads per connection, keyed by cookie
 /// identifier. `ClientboundStoreCookiePacket` state lives here until the
@@ -1281,9 +1282,9 @@ fn client_cookies() -> &'static Mutex<ClientCookies> {
     &server_stores_root().client_cookies
 }
 
-/// Pending `cookie_request` keys issued by the server per connection (`eid`).
-/// Unsolicited `cookie_response` (`0x11`) packets are dropped without allocating
-/// into `client_cookies()`.
+// Pending `cookie_request` keys issued by the server per connection (`eid`).
+// Unsolicited `cookie_response` (`0x11`) packets are dropped without allocating
+// into `client_cookies()`.
 
 fn note_pending_cookie_request(eid: i32, key: &str) {
     if key.is_empty() || key.len() > COOKIE_KEY_MAX {
@@ -1308,8 +1309,8 @@ fn take_pending_cookie_request(eid: i32, key: &str) -> bool {
     removed
 }
 
-/// Last observed XP level per player `eid` for emitting vanilla
-/// `entity.player.levelup` every 5 levels.
+// Last observed XP level per player `eid` for emitting vanilla
+// `entity.player.levelup` every 5 levels.
 
 fn maybe_play_player_levelup_sound(me: &Client, old_level: i32, new_level: i32) {
     player_last_xp_levels()
@@ -1370,15 +1371,15 @@ fn player_levelup_sound_tick(cls: &[Arc<Client>]) {
     }
 }
 
-/// `ServerboundDebugSampleSubscriptionPacket` subscribers: entity id -> sample
-/// type (`0 = TICK_TIME`, the only `DebugSubscription` vanilla 1.21.1 defines).
-/// OP>=2 gated at packet intake.
+// `ServerboundDebugSampleSubscriptionPacket` subscribers: entity id -> sample
+// type (`0 = TICK_TIME`, the only `DebugSubscription` vanilla 1.21.1 defines).
+// OP>=2 gated at packet intake.
 
-/// `ServerboundPongPacket` ids — the latest `ClientboundPingPacket` round-trip
-/// each connection answered, kept for the latency ledger.
+// `ServerboundPongPacket` ids — the latest `ClientboundPingPacket` round-trip
+// each connection answered, kept for the latency ledger.
 
-/// The flying bit `ServerboundPlayerAbilitiesPacket` last set on a connection
-/// that holds `mayfly`. Survival requests are refused before they reach it.
+// The flying bit `ServerboundPlayerAbilitiesPacket` last set on a connection
+// that holds `mayfly`. Survival requests are refused before they reach it.
 
 /// `ServerboundSeenAdvancementsPacket` state: `(action, opened tab)` where
 /// action `0 = OpenedTab` carries the tab identifier, `1 = ClosedScreen` none.
@@ -1388,8 +1389,8 @@ fn seen_advancement_state() -> &'static Mutex<SeenAdvancementState> {
     &server_stores_root().seen_advancement_state
 }
 
-/// `ServerboundConfigurationAcknowledgedPacket` arrivals — the client finished
-/// the optional mid-play reconfigure exchange.
+// `ServerboundConfigurationAcknowledgedPacket` arrivals — the client finished
+// the optional mid-play reconfigure exchange.
 
 /// `JigsawBlockEntity.JointType` ordinals and their wire spelling. The enum is
 /// `ROLLABLE("rollable") = 0`, `ALIGNED("aligned") = 1` in the pinned 1.21.1

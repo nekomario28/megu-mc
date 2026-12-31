@@ -95,6 +95,12 @@ pub struct MovementFloodGuard {
     count: u8,
 }
 
+impl Default for MovementFloodGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl MovementFloodGuard {
     pub const fn new() -> Self {
         Self { tick: u64::MAX, count: 0 }

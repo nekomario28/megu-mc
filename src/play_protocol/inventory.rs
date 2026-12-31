@@ -1617,7 +1617,7 @@ fn play_c2s_window_click_mode6(
             if !(0..=45).contains(&slot) {
                 true
             } else if slot == 0 {
-                craft3_result(&grid9).is_some()
+                craft3_result(grid9).is_some()
             } else if (1..=9).contains(&slot) {
                 grid9.get(&slot).is_some_and(|st| st.1 > 0)
             } else {
@@ -1625,7 +1625,7 @@ fn play_c2s_window_click_mode6(
             }
         } else {
             if slot == 0 {
-                craft_result(&grid).is_some()
+                craft_result(grid).is_some()
             } else if (1..=4).contains(&slot) {
                 grid.get(&slot).is_some_and(|st| st.1 > 0)
             } else if (5..=8).contains(&slot) || (9..=44).contains(&slot) || slot == 45 {

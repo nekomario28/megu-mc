@@ -339,7 +339,7 @@ fn record_tag_order_set(key: &str, new_list: Vec<String>) {
     if new_list.is_empty() {
         orders.remove(key);
     } else {
-        orders.insert(key.to_owned(), new_list);
+        orders.insert(key, new_list);
     }
 }
 fn ordered_entity_tags(key: &str) -> Vec<String> {
@@ -7453,7 +7453,7 @@ fn setblock_update_from_neighbour_shapes(
             if let Some(mut head_st) = name_to_state(head_name.trim_start_matches("minecraft:")) {
                 if copy_berries {
                     if let Some(berries) = reg.get_prop(st, "berries") {
-                        head_st = reg.with_prop(head_st, "berries", &berries);
+                        head_st = reg.with_prop(head_st, "berries", berries);
                     }
                 }
                 return head_st;
@@ -7610,7 +7610,7 @@ fn setblock_update_from_neighbour_shapes(
     if matches!(
         name,
         "minecraft:sculk_sensor" | "minecraft:calibrated_sculk_sensor"
-    ) && reg.get_prop(adjusted, "power").as_deref() != Some("0")
+    ) && reg.get_prop(adjusted, "power") != Some("0")
     {
         adjusted = reg.with_prop(adjusted, "power", "0");
     }
@@ -7635,7 +7635,7 @@ fn setblock_update_from_neighbour_shapes(
                 "tip"
             } else {
                 let tip_thick = reg.get_prop(tip_nb, "thickness");
-                if matches!(tip_thick.as_deref(), Some("tip" | "tip_merge")) {
+                if matches!(tip_thick, Some("tip" | "tip_merge")) {
                     "frustum"
                 } else if !is_same(base_nb) {
                     "base"
@@ -22842,7 +22842,7 @@ mod w26_player_commands_tests {
         let gate_facing_north = reg.with_prop(gate, "facing", "north");
         let updated_gate =
             setblock_update_from_neighbour_shapes(DimId::Overworld, 126, 80, 120, gate_facing_north);
-        assert_eq!(reg.get_prop(updated_gate, "in_wall").as_deref(), Some("true"));
+        assert_eq!(reg.get_prop(updated_gate, "in_wall"), Some("true"));
 
         // Unsupported tripwire_hook in midair collapses to air.
         set_block_dim(DimId::Overworld, 128, 80, 121, COMMAND_AIR_STATE);
@@ -22859,7 +22859,7 @@ mod w26_player_commands_tests {
         set_block_dim(DimId::Overworld, 130, 80, 119, tripwire);
         let updated_wire =
             setblock_update_from_neighbour_shapes(DimId::Overworld, 130, 80, 120, tripwire);
-        assert_eq!(reg.get_prop(updated_wire, "north").as_deref(), Some("true"));
+        assert_eq!(reg.get_prop(updated_wire, "north"), Some("true"));
 
         for (x, z) in [(125, 120), (126, 120), (128, 120), (130, 119), (130, 120)] {
             set_block_dim(DimId::Overworld, x, 80, z, COMMAND_AIR_STATE);

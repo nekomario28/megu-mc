@@ -1604,9 +1604,9 @@ fn effective_biome_name(dim: DimId, qx: i32, qy: i32, qz: i32) -> Option<String>
 // /spectate + /place command stores.
 // ---------------------------------------------------------------------------
 
-/// `ServerPlayer.camera`: the entity each spectator client renders through.
-/// `/spectate <target>` writes the target's eid; `/spectate` alone resets the
-/// entry to the viewer's own eid.
+// `ServerPlayer.camera`: the entity each spectator client renders through.
+// `/spectate <target>` writes the target's eid; `/spectate` alone resets the
+// entry to the viewer's own eid.
 
 /// A `/place` request the command layer accepted: validated id, dimension and
 /// anchor position. Templates are stamped into the live world before being

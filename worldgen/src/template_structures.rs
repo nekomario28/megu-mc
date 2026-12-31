@@ -1049,13 +1049,13 @@ fn waterlog<W: TemplateWorld>(world: &mut W, pos: Pos, state: u32) -> u32 {
         Some(reg) => reg,
         None => return state,
     };
-    if reg.get_prop(state, "waterlogged").as_deref() != Some("false") {
+    if reg.get_prop(state, "waterlogged") != Some("false") {
         return state;
     }
     // `SlabBlock.placeLiquid` refuses a DOUBLE slab; every other simple
     // waterlogged block accepts source water.
     if reg.name_of(state).ends_with("_slab")
-        && reg.get_prop(state, "type").as_deref() == Some("double")
+        && reg.get_prop(state, "type") == Some("double")
     {
         return state;
     }
@@ -1359,7 +1359,7 @@ fn update_shape<W: TemplateWorld>(
     // over gravel before the water fluid tick restores the emptied cell.
     if bare == "tall_seagrass" {
         let half = reg.get_prop(state, "half");
-        let partner_direction = match half.as_deref() {
+        let partner_direction = match half {
             Some("upper") => Some(0),
             Some("lower") => Some(1),
             _ => None,
@@ -1372,7 +1372,7 @@ fn update_shape<W: TemplateWorld>(
         // `SeagrassBlock.canSurvive` (`dnc.a`) for the lower half: the block
         // below must offer a FULL sturdy UP face, with magma explicitly
         // excluded.
-        if half.as_deref() == Some("lower")
+        if half == Some("lower")
             && direction == 0
             && (!is_face_sturdy(reg, neighbor, 1) || reg.name_of(neighbor) == "minecraft:magma_block")
         {
@@ -1385,7 +1385,7 @@ fn update_shape<W: TemplateWorld>(
     // a bottom slab or a fence also drops it, not only air or liquid.
     if bare.ends_with("_door") {
         let half = reg.get_prop(state, "half");
-        let lower = half.as_deref() == Some("lower");
+        let lower = half == Some("lower");
         let partner = (direction == 1 && lower) || (direction == 0 && !lower);
         if !partner {
             if lower && direction == 0 && !is_face_sturdy(reg, neighbor, 1) {
@@ -1425,13 +1425,13 @@ fn update_shape<W: TemplateWorld>(
             if reg.name_of(neighbor) == name {
                 if ctype == "single" {
                     if let (Some(nf), Some(nt)) = (reg.get_prop(neighbor, "facing"), reg.get_prop(neighbor, "type")) {
-                        if nt != "single" && nf == facing && chest_dir(&nf, &nt) == Some(direction ^ 1) {
+                        if nt != "single" && nf == facing && chest_dir(nf, nt) == Some(direction ^ 1) {
                             let opposite_type = if nt == "left" { "right" } else { "left" };
                             return reg.with_prop(state, "type", opposite_type);
                         }
                     }
                 }
-            } else if ctype != "single" && chest_dir(&facing, &ctype) == Some(direction) {
+            } else if ctype != "single" && chest_dir(facing, ctype) == Some(direction) {
                 return reg.with_prop(state, "type", "single");
             }
         }
@@ -1484,7 +1484,7 @@ fn update_shape<W: TemplateWorld>(
             return air;
         }
         let key = direction_property(direction);
-        if reg.get_prop(state, key).as_deref() == Some("true")
+        if reg.get_prop(state, key) == Some("true")
             && !reg.supports_multiface(neighbor, direction)
         {
             let next = reg.with_prop(state, key, "false");
@@ -1522,7 +1522,7 @@ fn update_shape<W: TemplateWorld>(
     // half.
     if bare.ends_with("_bed") {
         let part = reg.get_prop(state, "part");
-        let pair = match (part.as_deref(), facing_dir(reg, state)) {
+        let pair = match (part, facing_dir(reg, state)) {
             (Some("foot"), Some(f)) => Some(f),
             (Some("head"), Some(f)) => Some(f ^ 1),
             _ => None,
@@ -1538,7 +1538,7 @@ fn update_shape<W: TemplateWorld>(
     // stone, not a south one).
     if bare == "bell" {
         let facing = facing_dir(reg, state).unwrap_or(2);
-        let sides: [u8; 2] = match reg.get_prop(state, "attachment").as_deref() {
+        let sides: [u8; 2] = match reg.get_prop(state, "attachment") {
             Some("floor") => [0, 7],
             Some("ceiling") => [1, 7],
             Some("single_wall") => [facing, 7],
@@ -1662,7 +1662,7 @@ fn update_shape<W: TemplateWorld>(
     if matches!(bare, "bamboo" | "bamboo_sapling") {
         if direction == 1 && matches!(reg.name_of(neighbor), "minecraft:bamboo" | "minecraft:bamboo_sapling") {
             if let Some(leaves) = reg.get_prop(neighbor, "leaves") {
-                return reg.with_prop(state, "leaves", &leaves);
+                return reg.with_prop(state, "leaves", leaves);
             }
         }
         let below = if direction == 0 {
@@ -1714,14 +1714,14 @@ fn update_shape<W: TemplateWorld>(
             if family(neighbor) {
                 let mut body = reg.state_of(&format!("minecraft:{partner}"), None);
                 if let Some(berries) = reg.get_prop(state, "berries") {
-                    body = reg.with_prop(body, "berries", &berries);
+                    body = reg.with_prop(body, "berries", berries);
                 }
                 return body;
             }
         } else if direction == growth && !family(neighbor) {
             let mut head_st = reg.state_of(&format!("minecraft:{partner}"), None);
             if let Some(berries) = reg.get_prop(state, "berries") {
-                head_st = reg.with_prop(head_st, "berries", &berries);
+                head_st = reg.with_prop(head_st, "berries", berries);
             }
             return head_st;
         }
@@ -1734,7 +1734,7 @@ fn update_shape<W: TemplateWorld>(
     if bare == "vine" && direction != 0 {
         let mut next = state;
         let above = world.get(pos.0, pos.1.wrapping_add(1), pos.2);
-        if reg.get_prop(next, "up").as_deref() == Some("true")
+        if reg.get_prop(next, "up") == Some("true")
             && !is_face_sturdy(reg, above, 0)
         {
             next = reg.with_prop(next, "up", "false");
@@ -1746,7 +1746,7 @@ fn update_shape<W: TemplateWorld>(
                 4 => "west",
                 _ => "east",
             };
-            if reg.get_prop(next, key).as_deref() == Some("true") {
+            if reg.get_prop(next, key) == Some("true") {
                 let side = if direction == d {
                     neighbor
                 } else {
@@ -1759,7 +1759,7 @@ fn update_shape<W: TemplateWorld>(
                     world.get(pos.0 + dx, pos.1, pos.2 + dz)
                 };
                 let hangs = reg.name_of(above) == name
-                    && reg.get_prop(above, key).as_deref() == Some("true");
+                    && reg.get_prop(above, key) == Some("true");
                 if !is_face_sturdy(reg, side, d ^ 1) && !hangs {
                     next = reg.with_prop(next, key, "false");
                 }
@@ -1767,7 +1767,7 @@ fn update_shape<W: TemplateWorld>(
         }
         let has_face = ["up", "north", "south", "west", "east"]
             .iter()
-            .any(|k| reg.get_prop(next, k).as_deref() == Some("true"));
+            .any(|k| reg.get_prop(next, k) == Some("true"));
         return if has_face { next } else { air };
     }
     // `ChorusPlantBlock`/`ChorusFlowerBlock.updateShape` (`ddf.a`/`ddg.a`): a
@@ -1874,7 +1874,7 @@ fn update_neighbor_survival_shapes<W: TemplateWorld>(
             world.get(pos.0, pos.1.wrapping_sub(1), pos.2)
         };
         let full_snow_below = reg.name_of(below) == "minecraft:snow"
-            && reg.get_prop(below, "layers").as_deref() == Some("8");
+            && reg.get_prop(below, "layers") == Some("8");
         if !reg.in_tag(below, "minecraft:snow_layer_can_survive_on")
             && !full_snow_below
             && (!is_face_sturdy(reg, below, 1)
@@ -2043,7 +2043,7 @@ fn update_neighbor_survival_shapes<W: TemplateWorld>(
     // (`tip_direction.getOpposite()`) `canSurvive` accepts a FULL sturdy face on
     // `tip_direction` or another pointed dripstone with the same tip direction.
     if bare == "pointed_dripstone" {
-        let tip = match reg.get_prop(state, "tip_direction").as_deref() {
+        let tip = match reg.get_prop(state, "tip_direction") {
             Some("up") => 1u8,
             _ => 0u8,
         };
@@ -2075,7 +2075,7 @@ fn update_neighbor_survival_shapes<W: TemplateWorld>(
             || (neighbor_name.ends_with("tripwire_hook")
                 && facing_dir(reg, neighbor) == Some(direction ^ 1));
         let want = if connect { "true" } else { "false" };
-        if reg.get_prop(state, key).as_deref() != Some(want) {
+        if reg.get_prop(state, key) != Some(want) {
             return Some(reg.with_prop(state, key, want));
         }
     }
@@ -2114,7 +2114,7 @@ fn update_connection_shapes<W: TemplateWorld>(
         let key = direction_property(direction);
         let connected = fence_connects(reg, state, neighbor, direction);
         let want = if connected { "true" } else { "false" };
-        if reg.get_prop(state, key).as_deref() != Some(want) {
+        if reg.get_prop(state, key) != Some(want) {
             return Some(reg.with_prop(state, key, want));
         }
     }
@@ -2127,7 +2127,7 @@ fn update_connection_shapes<W: TemplateWorld>(
             || same
             || reg.in_tag(neighbor, "minecraft:walls");
         let want = if connected { "true" } else { "false" };
-        if reg.get_prop(state, key).as_deref() != Some(want) {
+        if reg.get_prop(state, key) != Some(want) {
             return Some(reg.with_prop(state, key, want));
         }
     }
@@ -2135,7 +2135,7 @@ fn update_connection_shapes<W: TemplateWorld>(
 }
 
 fn facing_dir(reg: &BReg, state: u32) -> Option<u8> {
-    match reg.get_prop(state, "facing").as_deref() {
+    match reg.get_prop(state, "facing") {
         Some("down") => Some(0),
         Some("up") => Some(1),
         Some("north") => Some(2),
@@ -2150,7 +2150,7 @@ fn facing_dir(reg: &BReg, state: u32) -> Option<u8> {
 /// the direction from the block toward its support - DOWN for `face=floor`,
 /// UP for `face=ceiling`, `facing.getOpposite()` for `face=wall`.
 fn attach_face_direction(reg: &BReg, state: u32) -> Option<u8> {
-    match reg.get_prop(state, "face").as_deref() {
+    match reg.get_prop(state, "face") {
         Some("floor") => Some(0),
         Some("ceiling") => Some(1),
         Some("wall") => facing_dir(reg, state).map(|f| f ^ 1),
@@ -2162,7 +2162,7 @@ fn attach_face_direction(reg: &BReg, state: u32) -> Option<u8> {
 fn multiface_has_face(reg: &BReg, state: u32) -> bool {
     ["down", "up", "north", "south", "west", "east"]
         .iter()
-        .any(|key| reg.get_prop(state, key).as_deref() == Some("true"))
+        .any(|key| reg.get_prop(state, key) == Some("true"))
 }
 
 /// `Block.isExceptionForConnection`.
@@ -2196,7 +2196,7 @@ fn fence_connects(reg: &BReg, state: u32, neighbor: u32, direction: u8) -> bool 
         .strip_prefix("minecraft:")
         .unwrap_or(neighbor_name);
     let fence_gate = neighbor_bare.ends_with("_fence_gate")
-        && match reg.get_prop(neighbor, "facing").as_deref() {
+        && match reg.get_prop(neighbor, "facing") {
             Some("north" | "south") => matches!(direction, 4 | 5),
             Some("west" | "east") => matches!(direction, 2 | 3),
             _ => false,
@@ -2656,7 +2656,7 @@ fn postprocess_bush_shape<W: TemplateWorld>(
             // holds onto a sturdy DOWN face or mangrove leaves above; a standing
             // one takes the bush default plus clay.
             "mangrove_propagule" => {
-                if reg.get_prop(state, "hanging").as_deref() == Some("true") {
+                if reg.get_prop(state, "hanging") == Some("true") {
                     let above = world.get(pos.0, pos.1.wrapping_add(1), pos.2);
                     Some(
                         reg.is_face_sturdy(above, 0, Support::Full)
@@ -2679,13 +2679,13 @@ fn postprocess_bush_shape<W: TemplateWorld>(
                 let below = world.get(pos.0, pos.1.wrapping_sub(1), pos.2);
                 let below_name = reg.name_of(below);
                 let half = reg.get_prop(state, "half");
-                match half.as_deref() {
+                match half {
                     Some("upper") => Some(
                         below_name == "minecraft:small_dripleaf"
-                            && reg.get_prop(below, "half").as_deref() == Some("lower"),
+                            && reg.get_prop(below, "half") == Some("lower"),
                     ),
                     Some("lower") => {
-                        let wet = reg.get_prop(state, "waterlogged").as_deref() == Some("true");
+                        let wet = reg.get_prop(state, "waterlogged") == Some("true");
                         Some(
                             reg.in_tag(below, "minecraft:small_dripleaf_placeable")
                                 || (wet
@@ -2711,18 +2711,18 @@ fn postprocess_bush_shape<W: TemplateWorld>(
         "tall_grass" | "large_fern" | "sunflower" | "lilac" | "rose_bush" | "peony"
     ) {
         let half = reg.get_prop(state, "half");
-        let ok = match half.as_deref() {
+        let ok = match half {
             Some("upper") => {
                 let below = world.get(pos.0, pos.1 - 1, pos.2);
                 reg.name_of(below) == name
-                    && reg.get_prop(below, "half").as_deref() == Some("lower")
+                    && reg.get_prop(below, "half") == Some("lower")
             }
             Some("lower") => {
                 let below = world.get(pos.0, pos.1 - 1, pos.2);
                 let above = world.get(pos.0, pos.1 + 1, pos.2);
                 (reg.in_tag(below, "minecraft:dirt") || reg.name_of(below) == "minecraft:farmland")
                     && reg.name_of(above) == name
-                    && reg.get_prop(above, "half").as_deref() == Some("upper")
+                    && reg.get_prop(above, "half") == Some("upper")
             }
             _ => false,
         };
@@ -5781,7 +5781,6 @@ pub mod generic_structures {
     fn jigsaw_front_top(state: u32, reg: &BReg) -> (&'static str, &'static str) {
         let orient = reg.get_prop(state, "orientation");
         let (front, top) = orient
-            .as_deref()
             .and_then(|s| s.split_once('_'))
             .unwrap_or(("north", "up"));
         let norm = |d: &str| -> &'static str {
@@ -7280,13 +7279,13 @@ mod template_structures_tests {
         );
         let after = world.get(0, 70, 0);
         assert_eq!(
-            reg.get_prop(after, "south").as_deref(),
+            reg.get_prop(after, "south"),
             Some("true"),
             "the fence is adjacent to the new wall on its south face"
         );
-        assert_eq!(reg.get_prop(after, "west").as_deref(), Some("true"));
-        assert_eq!(reg.get_prop(after, "east").as_deref(), Some("false"));
-        assert_eq!(reg.get_prop(after, "north").as_deref(), Some("false"));
+        assert_eq!(reg.get_prop(after, "west"), Some("true"));
+        assert_eq!(reg.get_prop(after, "east"), Some("false"));
+        assert_eq!(reg.get_prop(after, "north"), Some("false"));
         assert_eq!(world.get(0, 70, 1), wall, "the written cell keeps its state");
     }
 
@@ -7351,17 +7350,17 @@ mod template_structures_tests {
 
         let after = world.get(0, 70, 0);
         assert_eq!(
-            reg.get_prop(after, "west").as_deref(),
+            reg.get_prop(after, "west"),
             Some("true"),
             "the recompute picks up the log the placement bit did not describe"
         );
         assert_eq!(
-            reg.get_prop(after, "north").as_deref(),
+            reg.get_prop(after, "north"),
             Some("false"),
             "the placement bit pointed at air and is cleared"
         );
-        assert_eq!(reg.get_prop(after, "east").as_deref(), Some("false"));
-        assert_eq!(reg.get_prop(after, "south").as_deref(), Some("false"));
+        assert_eq!(reg.get_prop(after, "east"), Some("false"));
+        assert_eq!(reg.get_prop(after, "south"), Some("false"));
         assert_eq!(
             world.get(stale_pos.0, stale_pos.1, stale_pos.2),
             placement,
@@ -7388,12 +7387,12 @@ mod template_structures_tests {
 
         for name in ["minecraft:grass_block", "minecraft:podzol", "minecraft:mycelium"] {
             let dry = reg.with_prop(reg.state_of(name, None), "snowy", "false");
-            assert_eq!(reg.get_prop(dry, "snowy").as_deref(), Some("false"));
+            assert_eq!(reg.get_prop(dry, "snowy"), Some("false"));
             for (neighbor, label) in [(snow_block, "snow_block"), (snow_layer, "snow[layers=1]")] {
                 let next = update_shape(reg, air, dry, 1, neighbor, &mut world, pos);
                 assert_eq!(reg.name_of(next), name, "{name} under {label} keeps its block");
                 assert_eq!(
-                    reg.get_prop(next, "snowy").as_deref(),
+                    reg.get_prop(next, "snowy"),
                     Some("true"),
                     "{name} under {label} must become snowy"
                 );
@@ -7416,7 +7415,7 @@ mod template_structures_tests {
             for (neighbor, label) in [(air, "air"), (stone, "stone")] {
                 let next = update_shape(reg, air, snowy, 1, neighbor, &mut world, pos);
                 assert_eq!(
-                    reg.get_prop(next, "snowy").as_deref(),
+                    reg.get_prop(next, "snowy"),
                     Some("false"),
                     "{name} under {label} must not stay snowy"
                 );
@@ -7466,7 +7465,7 @@ mod template_structures_tests {
 
         apply_shape_passes(&[above], &mut world, reg);
         assert_eq!(
-            reg.get_prop(world.get(below.0, below.1, below.2), "snowy").as_deref(),
+            reg.get_prop(world.get(below.0, below.1, below.2), "snowy"),
             Some("true"),
             "the grass under a newly written snow_block becomes snowy"
         );
@@ -7477,7 +7476,7 @@ mod template_structures_tests {
         world.set(above.0, above.1, above.2, stone);
         apply_shape_passes(&[above], &mut world, reg);
         assert_eq!(
-            reg.get_prop(world.get(below.0, below.1, below.2), "snowy").as_deref(),
+            reg.get_prop(world.get(below.0, below.1, below.2), "snowy"),
             Some("false"),
             "the grass under a removed snow_block stops being snowy"
         );
@@ -7568,12 +7567,12 @@ mod template_structures_tests {
         assert_eq!(postprocess_shape_marks_with_states(&mut world, reg, &[(0, -30, 0)], &[]), 1);
         let after = world.get(0, -30, 0);
         assert_eq!(
-            reg.get_prop(after, "east").as_deref(),
+            reg.get_prop(after, "east"),
             Some("false"),
             "nothing behind the east face"
         );
         assert_eq!(
-            reg.get_prop(after, "north").as_deref(),
+            reg.get_prop(after, "north"),
             Some("true"),
             "the north face keeps its support"
         );
@@ -7628,12 +7627,12 @@ mod template_structures_tests {
         assert_eq!(changed, 0, "a liquid block is skipped by the shape branch");
         let south = world.get(0, -30, 0);
         assert_eq!(
-            reg.get_prop(south, "level").as_deref(),
+            reg.get_prop(south, "level"),
             Some("1"),
             "the tick wrote a flowing level into the neighbour"
         );
         assert_eq!(
-            reg.get_prop(world.get(0, -30, -1), "level").as_deref(),
+            reg.get_prop(world.get(0, -30, -1), "level"),
             Some("0"),
             "the marked source cell itself is untouched"
         );
@@ -7756,9 +7755,9 @@ mod template_structures_tests {
             postprocess_shape_marks_with_states(&mut world, reg, &[(0, 70, 0), (4, 70, 4)], &[]);
         assert_eq!(changed, 1);
         let after = world.get(0, 70, 0);
-        assert_eq!(reg.get_prop(after, "west").as_deref(), Some("true"));
+        assert_eq!(reg.get_prop(after, "west"), Some("true"));
         assert_eq!(
-            reg.get_prop(after, "north").as_deref(),
+            reg.get_prop(after, "north"),
             Some("false"),
             "the placement bit pointed at air"
         );
@@ -8686,7 +8685,7 @@ mod template_structures_tests {
             ctx.shape_marks
         );
         assert_eq!(
-            reg.get_prop(ctx.get(4, 70, 5), "east").as_deref(),
+            reg.get_prop(ctx.get(4, 70, 5), "east"),
             Some("true")
         );
 
@@ -8694,7 +8693,7 @@ mod template_structures_tests {
         let marks = std::mem::take(&mut ctx.shape_marks);
         postprocess_shape_marks_with_states(&mut ctx, reg, &marks, &[]);
         assert_eq!(
-            reg.get_prop(ctx.get(4, 70, 5), "east").as_deref(),
+            reg.get_prop(ctx.get(4, 70, 5), "east"),
             Some("false"),
             "promotion must disconnect the marked fence after its neighbour is removed"
         );

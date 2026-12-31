@@ -40,14 +40,14 @@ type AnvilEntityKey = (DimId, [u8; 16]);
 // `LZ4BlockOutputStream.finish()` appends. A chunk under 64 KiB is one block;
 // a larger one is several. The block codec is `megu_core::lz4`; only this
 // framing lives here.
-/// lz4-java's default block size: `LZ4BlockOutputStream(OutputStream)` uses
-/// `1 << 16`, so one header covers at most 64 KiB of uncompressed input.
-/// The token's low nibble is the block-size exponent (`10 + nibble`); 6 is
-/// `1 << 16`, which is what every slot a 1.21.1 server writes carries.
-/// The token's high nibble: the block is stored verbatim (it did not shrink).
-/// The token's high nibble: the block is LZ4 compressed.
-/// lz4-java's `DEFAULT_SEED`, the seed of the per-block XXH32 trailer that
-/// `LZ4BlockInputStream` verifies (`XXHashFactory.newStreamingHash32(...)`).
+// lz4-java's default block size: `LZ4BlockOutputStream(OutputStream)` uses
+// `1 << 16`, so one header covers at most 64 KiB of uncompressed input.
+// The token's low nibble is the block-size exponent (`10 + nibble`); 6 is
+// `1 << 16`, which is what every slot a 1.21.1 server writes carries.
+// The token's high nibble: the block is stored verbatim (it did not shrink).
+// The token's high nibble: the block is LZ4 compressed.
+// lz4-java's `DEFAULT_SEED`, the seed of the per-block XXH32 trailer that
+// `LZ4BlockInputStream` verifies (`XXHashFactory.newStreamingHash32(...)`).
 
 // The Anvil writers use fixed sibling staging names (`.tmp`, `_new`, `_old`).
 // Keep each read/merge/write and level.dat rotation indivisible within this
@@ -2548,7 +2548,7 @@ fn anvil_export_sections(
             let mut heights = [0i32; 256];
             for lz in 0..16i32 {
                 for lx in 0..16i32 {
-                    heights[((lz << 4) | lx) as usize] = height_at(cx * 16 + lx, cz * 16 + lz);
+                    heights[((lz << 4) | lx) as usize] = height_at_dim(dim, cx * 16 + lx, cz * 16 + lz);
                 }
             }
             heights
@@ -3420,7 +3420,7 @@ fn anvil_drain_leaf_ticks(
                 };
                 // The live pass' own guard: a neighbour already at distance 1 under a
                 // distance-1 leaf has nothing to update.
-                let at_floor = reg.get_prop(neighbor_state, "distance").as_deref() == Some("1");
+                let at_floor = reg.get_prop(neighbor_state, "distance") == Some("1");
                 if distance == 1 && at_floor {
                     continue;
                 }
@@ -4981,6 +4981,7 @@ fn snapshot_unified_block_entities(
     by_pos: &mut std::collections::BTreeMap<(i32, i32, i32), AnvilNbt>,
     items_at: &mut HashSet<(i32, i32, i32)>,
 ) {
+    #[allow(clippy::type_complexity)]
     let records: Vec<((i32, i32, i32), AnvilNbt, bool, bool, Option<&'static str>)> = {
         let store = unified_block_entities().lock_unpoison();
         let mut out: Vec<_> = store
@@ -11025,7 +11026,7 @@ mod anvil_window_drain_tests {
         let log = reg.state_of("minecraft:oak_log", None);
         let leaves = reg.state_of("minecraft:oak_leaves", None);
         assert_eq!(
-            reg.get_prop(leaves, "distance").as_deref(),
+            reg.get_prop(leaves, "distance"),
             Some("7"),
             "a placed leaf starts at the vanilla 7 floor"
         );
@@ -11065,14 +11066,12 @@ mod anvil_window_drain_tests {
         let sections = state.sections.remove(&(cx, cz)).expect("the window chunk");
         let decoded = saved_state(dim, sections, Vec::new(), cx, cz);
         assert_eq!(
-            reg.get_prop(cell_state(&decoded, dim, near), "distance")
-                .as_deref(),
+            reg.get_prop(cell_state(&decoded, dim, near), "distance"),
             Some("1"),
             "a leaf beside a log saves at distance 1, not the placed 7"
         );
         assert_eq!(
-            reg.get_prop(cell_state(&decoded, dim, far), "distance")
-                .as_deref(),
+            reg.get_prop(cell_state(&decoded, dim, far), "distance"),
             Some("2"),
             "the second round lands on the next cell out"
         );

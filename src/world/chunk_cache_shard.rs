@@ -31,13 +31,14 @@ pub(crate) use super::*;
 pub(crate) struct MapChunkEntry {
     versions: [u64; 9],
     sig: u64,
-    own_emitters: Arc<[((i32, i32, i32), u8)]>,
+    own_emitters: EmitterList,
     #[cfg(not(feature = "mod-suite"))]
     payload: Arc<[u8]>,
 }
 
 /// Cache key: the chunk, its dimension and the surface/occluded lane split.
 type MapChunkCacheKey = (DimId, i32, i32, bool);
+pub(crate) type EmitterList = Arc<[((i32, i32, i32), u8)]>;
 
 /// Independent lock domains the metadata cache spreads its entries across.
 const MAP_CHUNK_SHARDS: usize = MAP_SHARDS;
@@ -124,7 +125,7 @@ pub(crate) fn map_chunk_cache_sig(key: &MapChunkCacheKey, versions: &[u64; 9]) -
 
 /// A metadata hit validated against both the version tuple and the signature.
 pub(crate) struct MapChunkCacheHit {
-    pub(crate) own_emitters: Arc<[((i32, i32, i32), u8)]>,
+    pub(crate) own_emitters: EmitterList,
     #[cfg(not(feature = "mod-suite"))]
     pub(crate) payload: Arc<[u8]>,
 }
@@ -156,7 +157,7 @@ pub(crate) struct MapChunkCacheInsert {
     pub(crate) key: MapChunkCacheKey,
     pub(crate) versions: [u64; 9],
     pub(crate) sig: u64,
-    pub(crate) own_emitters: Arc<[((i32, i32, i32), u8)]>,
+    pub(crate) own_emitters: EmitterList,
     #[cfg(not(feature = "mod-suite"))]
     pub(crate) payload: Arc<[u8]>,
 }

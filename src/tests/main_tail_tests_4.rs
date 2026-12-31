@@ -61,13 +61,13 @@ mod wave49_phase7_parity_tests {
         *live_redstone().lock_unpoison() = old_rs;
         active_tripwires().clear();
 
-        assert_eq!(hw_att.as_deref(), Some("true"), "west hook must attach");
-        assert_eq!(he_att.as_deref(), Some("true"), "east hook must attach");
-        assert_eq!(tw_att.as_deref(), Some("true"), "tripwire must attach");
-        assert_eq!(hw_pow.as_deref(), Some("true"), "west hook must power");
-        assert_eq!(he_pow.as_deref(), Some("true"), "east hook must power");
-        assert_eq!(tw_pow.as_deref(), Some("true"), "tripwire must power");
-        assert_eq!(wire_pow.as_deref(), Some("15"), "adjacent redstone_wire must reach 15");
+        assert_eq!(hw_att, Some("true"), "west hook must attach");
+        assert_eq!(he_att, Some("true"), "east hook must attach");
+        assert_eq!(tw_att, Some("true"), "tripwire must attach");
+        assert_eq!(hw_pow, Some("true"), "west hook must power");
+        assert_eq!(he_pow, Some("true"), "east hook must power");
+        assert_eq!(tw_pow, Some("true"), "tripwire must power");
+        assert_eq!(wire_pow, Some("15"), "adjacent redstone_wire must reach 15");
     }
 
     #[test]
@@ -128,10 +128,10 @@ mod wave49_phase7_parity_tests {
         *powered_plates().lock_unpoison() = old_pw;
         *live_redstone().lock_unpoison() = old_rs;
 
-        assert_eq!(light_pow.as_deref(), Some("1"), "1 item on light plate must emit power 1");
-        assert_eq!(wire_pow.as_deref(), Some("1"), "adjacent wire must receive power 1");
-        assert_eq!(heavy_pow_1.as_deref(), Some("1"), "1 item on heavy plate must emit power 1");
-        assert_eq!(heavy_pow_11.as_deref(), Some("2"), "11 items on heavy plate must emit power 2");
+        assert_eq!(light_pow, Some("1"), "1 item on light plate must emit power 1");
+        assert_eq!(wire_pow, Some("1"), "adjacent wire must receive power 1");
+        assert_eq!(heavy_pow_1, Some("1"), "1 item on heavy plate must emit power 1");
+        assert_eq!(heavy_pow_11, Some("2"), "11 items on heavy plate must emit power 2");
     }
 
     #[test]
@@ -184,9 +184,9 @@ mod wave49_phase7_parity_tests {
         *live_redstone().lock_unpoison() = old_rs;
 
         assert!(inserted && ejected, "jukebox insert and eject must succeed");
-        assert_eq!(wire_before.as_deref(), Some("0"));
-        assert_eq!(wire_playing.as_deref(), Some("15"), "playing jukebox must power adjacent wire to 15");
-        assert_eq!(wire_after_eject.as_deref(), Some("0"), "ejected jukebox must stop powering wire");
+        assert_eq!(wire_before, Some("0"));
+        assert_eq!(wire_playing, Some("15"), "playing jukebox must power adjacent wire to 15");
+        assert_eq!(wire_after_eject, Some("0"), "ejected jukebox must stop powering wire");
     }
 
     #[test]
@@ -343,8 +343,8 @@ mod wave49_phase7_parity_tests {
         assert!(placed && frame_eid.is_some(), "item frame must place on south wall face");
         assert!(ins_ok, "inserting item into frame must succeed");
         assert_eq!(count_after_ins, 0, "inserting diamond must consume 1 in survival");
-        assert_eq!(wire_after_ins.as_deref(), Some("1"), "comparator wire must read 1 after insert");
-        assert_eq!(wire_after_rot.as_deref(), Some("2"), "comparator wire must read 2 after rotate");
+        assert_eq!(wire_after_ins, Some("1"), "comparator wire must read 1 after insert");
+        assert_eq!(wire_after_rot, Some("2"), "comparator wire must read 2 after rotate");
     }
 
     #[cfg(megu_vanilla_data)]
@@ -438,8 +438,8 @@ mod wave49_phase7_parity_tests {
         set_block_dim(dim, bx + 2, by, bz, air);
 
         assert!(ok1 && ok2);
-        assert_eq!(l1.as_deref(), Some("2"));
-        assert_eq!(l2.as_deref(), Some("8"));
+        assert_eq!(l1, Some("2"));
+        assert_eq!(l2, Some("8"));
     }
 
     #[cfg(megu_vanilla_data)]
@@ -524,9 +524,9 @@ mod wave49_phase7_parity_tests {
         set_block_dim(dim, bx + 2, by, bz, air);
 
         assert!(ok_bot && ok_shr);
-        assert_eq!(lvl1.as_deref(), Some("0"));
+        assert_eq!(lvl1, Some("0"));
         assert_eq!(got_item, Some((honey_bottle, 1)));
-        assert_eq!(lvl2.as_deref(), Some("0"));
+        assert_eq!(lvl2, Some("0"));
         assert!(shr_comps > 0, "shearing beehive must damage shears");
     }
 
@@ -659,12 +659,12 @@ mod wave49_phase7_parity_tests {
 
         let rail_after_power = block_at_dim(dim, bx, by, bz);
         assert_eq!(
-            reg.get_prop(rail_after_power, "shape").as_deref(),
+            reg.get_prop(rail_after_power, "shape"),
             Some("east_west"),
             "adjacent non-rail block must not rotate an isolated east_west activator_rail"
         );
         assert_eq!(
-            reg.get_prop(rail_after_power, "powered").as_deref(),
+            reg.get_prop(rail_after_power, "powered"),
             Some("true"),
             "adjacent redstone_block must power activator_rail"
         );
@@ -685,7 +685,7 @@ mod wave49_phase7_parity_tests {
         place_block_dim(dim, bx, by, bz - 1, air);
         let rail_after_unpower = block_at_dim(dim, bx, by, bz);
         assert_eq!(
-            reg.get_prop(rail_after_unpower, "powered").as_deref(),
+            reg.get_prop(rail_after_unpower, "powered"),
             Some("false"),
             "removing redstone_block must unpower activator_rail"
         );
@@ -698,13 +698,13 @@ mod wave49_phase7_parity_tests {
         place_block_dim(dim, bx, by, bz - 1, redstone_block);
         for dx in 0..=8 {
             assert_eq!(
-                reg.get_prop(block_at_dim(dim, bx + dx, by, bz), "powered").as_deref(),
+                reg.get_prop(block_at_dim(dim, bx + dx, by, bz), "powered"),
                 Some("true"),
                 "activator_rail at distance {dx} must be powered"
             );
         }
         assert_eq!(
-            reg.get_prop(block_at_dim(dim, bx + 9, by, bz), "powered").as_deref(),
+            reg.get_prop(block_at_dim(dim, bx + 9, by, bz), "powered"),
             Some("false"),
             "activator_rail at distance 9 must remain unpowered"
         );
@@ -786,7 +786,7 @@ mod wave49_phase7_parity_tests {
         set_block_dim(dim, bx + 2, by, bz, tnt);
         assert!(ignite_block_from_burning_projectile(reg, dim, bx, by, bz));
         assert_eq!(
-            reg.get_prop(block_at_dim(dim, bx, by, bz), "lit").as_deref(),
+            reg.get_prop(block_at_dim(dim, bx, by, bz), "lit"),
             Some("true")
         );
         let primed_before = primed().lock_unpoison().len();
@@ -809,14 +809,14 @@ mod wave49_phase7_parity_tests {
             "true",
         );
         let bs_fixed = setblock_update_from_neighbour_shapes(dim, bx + 4, by, bz, bs);
-        assert_eq!(reg.get_prop(bs_fixed, "has_bottle_2").as_deref(), Some("true"));
+        assert_eq!(reg.get_prop(bs_fixed, "has_bottle_2"), Some("true"));
         let drip = reg.with_prop(
             reg.state_of("minecraft:pointed_dripstone", None),
             "thickness",
             "base",
         );
         let drip_fixed = setblock_update_from_neighbour_shapes(dim, bx + 6, by, bz, drip);
-        assert_eq!(reg.get_prop(drip_fixed, "thickness").as_deref(), Some("tip"));
+        assert_eq!(reg.get_prop(drip_fixed, "thickness"), Some("tip"));
 
         // 5) hopper_minecart pulls from chest above when unlocked, stays locked on powered activator_rail.
         let unpowered_rail = reg.with_prop(
@@ -839,8 +839,7 @@ mod wave49_phase7_parity_tests {
         set_block_dim(dim, bx + 8, by, bz, unpowered_rail);
         set_block_dim(dim, bx + 10, by, bz, powered_rail);
         assert_eq!(
-            reg.get_prop(block_at_dim(dim, bx + 10, by, bz), "powered")
-                .as_deref(),
+            reg.get_prop(block_at_dim(dim, bx + 10, by, bz), "powered"),
             Some("true")
         );
         {
@@ -957,14 +956,14 @@ mod wave49_phase7_parity_tests {
         set_block_dim(dim, bx + 1, by, bz, note);
         live_block_changed(dim, RsPos(bx + 1, by, bz), air, note);
         assert_eq!(
-            reg.get_prop(block_at_dim(dim, bx + 1, by, bz), "powered").as_deref(),
+            reg.get_prop(block_at_dim(dim, bx + 1, by, bz), "powered"),
             Some("false"),
             "placing a note block next to power must not self-trigger"
         );
         // A real neighbor update from the adjacent redstone block latches it.
         live_block_changed(dim, RsPos(bx, by, bz), air, redstone_block);
         assert_eq!(
-            reg.get_prop(block_at_dim(dim, bx + 1, by, bz), "powered").as_deref(),
+            reg.get_prop(block_at_dim(dim, bx + 1, by, bz), "powered"),
             Some("true")
         );
 
@@ -1854,7 +1853,7 @@ mod block_state_placement_tests {
         let placed = place_light(Some("7"));
         assert_eq!(reg.name_of(placed), "minecraft:light");
         assert_eq!(
-            reg.get_prop(placed, "level").as_deref(),
+            reg.get_prop(placed, "level"),
             Some("7"),
             "the block_state component sets the placed light level"
         );
@@ -1868,7 +1867,7 @@ mod block_state_placement_tests {
         let placed = place_light(None);
         assert_eq!(reg.name_of(placed), "minecraft:light");
         assert_eq!(
-            reg.get_prop(placed, "level").as_deref(),
+            reg.get_prop(placed, "level"),
             Some("15"),
             "no component means the registry's default state, which is level 15"
         );

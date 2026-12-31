@@ -1547,7 +1547,7 @@ mod stage12_lane1_wire_tests {
             reg.name_of(nether_state)
         );
         assert_eq!(
-            reg.get_prop(nether_state, "powered").as_deref(),
+            reg.get_prop(nether_state, "powered"),
             Some("true"),
             "the Nether bulb must read the Nether power source"
         );
@@ -1560,7 +1560,7 @@ mod stage12_lane1_wire_tests {
         // Removing the power source un-powers the Nether bulb again.
         set_block_dim(DimId::Nether, x + 1, y, z, air);
         let nether_state = block_at_dim(DimId::Nether, x, y, z);
-        assert_eq!(reg.get_prop(nether_state, "powered").as_deref(), Some("false"));
+        assert_eq!(reg.get_prop(nether_state, "powered"), Some("false"));
         set_block_dim(DimId::Nether, x, y, z, air);
     }
 
