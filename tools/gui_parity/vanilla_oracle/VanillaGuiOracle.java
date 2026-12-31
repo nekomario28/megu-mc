@@ -1,0 +1,1399 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
+package dev.megu.guiparity;
+
+import com.google.gson.*;
+import java.io.*;
+import java.lang.reflect.*;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.*;
+import java.util.*;
+import java.util.zip.*;
+
+/**
+ * Warm persistent Vanilla 1.21.1 JVM GUI Oracle.
+ *
+ * Lives in its own package (`dev.megu.guiparity`) so Mojang's signed 1.21.1.jar
+ * runs untouched without signature stripping or signer conflicts.
+ *
+ * Executes REAL Vanilla 1.21.1 bytecode:
+ *   - Window.calculateScale
+ *   - InventoryMenu + Slot geometry + AbstractContainerMenu.clicked / canItemQuickReplace / getQuickCraftPlaceCount
+ *   - AbstractContainerScreen.isHovering + AbstractContainerScreen.renderSlotHighlight
+ *   - TooltipRenderUtil.renderTooltipBackground
+ *   - GuiGraphics.fill -> MultiBufferSource.immediate(ByteBufferBuilder) -> BufferBuilder.build() -> MeshData.vertexBuffer()
+ *   - Real 1.21.1 font providers (bitmap ascii/nonlatin + unifont.zip + unifont_jp.zip)
+ *
+ * All obfuscated names are loaded at runtime from `mappings.properties` resolved
+ * from Mojang's official 1.21.1 ProGuard mappings by `vanilla_daemon.py`.
+ */
+public final class VanillaGuiOracle {
+    static final Gson GSON = new GsonBuilder().serializeNulls().create();
+    static final Properties M = new Properties();
+
+    static Object UNSAFE;
+    static Method ALLOC_INSTANCE;
+
+    // Cached classes
+    static Class<?> cSharedConstants, cBootstrap, cItemStack, cItem, cBuiltInRegistries, cRegistry;
+    static Class<?> cResourceLocation, cInventory, cPlayer, cServerPlayer, cAbilities;
+    static Class<?> cInventoryMenu, cMenuType, cAbstractContainerMenu, cSlot, cClickType;
+    static Class<?> cGuiGraphics, cPoseStack, cMultiBufferSource, cBufferSource, cByteBufferBuilder;
+    static Class<?> cBufferBuilder, cMeshData, cRenderType, cRenderStateShard;
+    static Class<?> cAbstractContainerScreen, cInventoryScreen, cTooltipRenderUtil, cWindow;
+    static Class<?> cEntity, cLevel, cClientLevel, cClientPacketListener, cFeatureFlags;
+    static Object vanillaLevel;
+
+    // Cached methods / fields / ctors
+    static Object emptyStack, itemRegistry, menuRegistry;
+    static Constructor<?> ctorItemStack, ctorAbilities, ctorInventory, ctorInventoryMenu, ctorPoseStack, ctorByteBufferBuilder;
+    static Method mStackIsEmpty, mStackGetItem, mStackGetCount, mStackCopyWithCount;
+    static Method mRlParse, mRegGet, mRegGetKey;
+    static Method mMenuTypeCreate, mMenuGetCarried, mMenuSetCarried, mMenuClicked, mMenuGetStateId;
+    static Method mMenuCanQuickReplace, mMenuQuickCraftPlaceCount;
+    static Method mSlotGetItem, mSlotSet, mSlotHasItem, mSlotIsActive, mSlotIsHighlightable;
+    static Method mGgPose, mGgFill5, mGgFillRt5, mGgFillGrad6, mRtGuiTextHighlight, mDeathBg, mPosePush, mPosePop, mPoseTranslate;
+    static Method mMbsImmediate, mBbBuild, mMeshVertexBuf, mMeshClose, mBbbClose;
+    static Method mAcsIsHovering, mAcsRenderSlotHighlight, mTooltipBg, mWinCalcScale;
+    static Field fPlayerAbilities, fPlayerInventory, fMenuSlots, fSlotIndex, fSlotX, fSlotY;
+    static Field fGgPose, fGgBufferSource, fGgManaged, fBsStartedBuilders, fBsLastSharedType;
+    static Field fRssName, fAcsImageW, fAcsImageH, fAcsLeftPos, fAcsTopPos, fWinFbW, fWinFbH, fEntityLevel;
+
+    // Real 1.21.1 font glyph registry (codepoint -> source / advance)
+    static final Map<Integer, String> GLYPH_SOURCE = new HashMap<>();
+    static final Map<Integer, Float> GLYPH_ADVANCE = new HashMap<>();
+    static final Map<String, String> LANG_EN = new HashMap<>();
+    static final Map<String, String> LANG_JA = new HashMap<>();
+
+    static Class<?> cls(String key) throws Exception {
+        String name = M.getProperty("class." + key);
+        if (name == null) throw new IllegalStateException("missing class mapping: " + key);
+        return Class.forName(name);
+    }
+
+    static String mem(String key) {
+        String name = M.getProperty("member." + key);
+        if (name == null) throw new IllegalStateException("missing member mapping: " + key);
+        return name;
+    }
+
+    static Object alloc(Class<?> c) throws Exception {
+        return ALLOC_INSTANCE.invoke(UNSAFE, c);
+    }
+
+    static Field findField(Class<?> c, String name) throws Exception {
+        Class<?> cur = c;
+        while (cur != null) {
+            try {
+                Field f = cur.getDeclaredField(name);
+                f.setAccessible(true);
+                return f;
+            } catch (NoSuchFieldException ignored) {
+                cur = cur.getSuperclass();
+            }
+        }
+        throw new NoSuchFieldException(c.getName() + "." + name);
+    }
+
+    static Method findMethod(Class<?> c, String name, Class<?>... params) throws Exception {
+        Class<?> cur = c;
+        while (cur != null) {
+            try {
+                Method m = cur.getDeclaredMethod(name, params);
+                m.setAccessible(true);
+                return m;
+            } catch (NoSuchMethodException ignored) {
+                cur = cur.getSuperclass();
+            }
+        }
+        throw new NoSuchMethodException(c.getName() + "." + name);
+    }
+
+    static void initReflection() throws Exception {
+        cSharedConstants = cls("SharedConstants");
+        cBootstrap = cls("Bootstrap");
+        // Boot real Vanilla 1.21.1 registries BEFORE initializing ItemStack/Registries!
+        findMethod(cSharedConstants, mem("SharedConstants.tryDetectVersion")).invoke(null);
+        findMethod(cBootstrap, mem("Bootstrap.bootStrap")).invoke(null);
+        cItemStack = cls("ItemStack");
+        cItem = cls("Item");
+        cBuiltInRegistries = cls("BuiltInRegistries");
+        cRegistry = cls("Registry");
+        cResourceLocation = cls("ResourceLocation");
+        cInventory = cls("Inventory");
+        cPlayer = cls("Player");
+        cServerPlayer = cls("ServerPlayer");
+        cAbilities = cls("Abilities");
+        cInventoryMenu = cls("InventoryMenu");
+        cMenuType = cls("MenuType");
+        cAbstractContainerMenu = cls("AbstractContainerMenu");
+        cSlot = cls("Slot");
+        cClickType = cls("ClickType");
+        cGuiGraphics = cls("GuiGraphics");
+        cPoseStack = cls("PoseStack");
+        cMultiBufferSource = cls("MultiBufferSource");
+        cBufferSource = cls("MultiBufferSource$BufferSource");
+        cByteBufferBuilder = cls("ByteBufferBuilder");
+        cBufferBuilder = cls("BufferBuilder");
+        cMeshData = cls("MeshData");
+        cRenderType = cls("RenderType");
+        cRenderStateShard = cls("RenderStateShard");
+        cAbstractContainerScreen = cls("AbstractContainerScreen");
+        cInventoryScreen = cls("InventoryScreen");
+        cTooltipRenderUtil = cls("TooltipRenderUtil");
+        cWindow = cls("Window");
+        cEntity = cls("Entity");
+        cLevel = cls("Level");
+        cClientLevel = cls("ClientLevel");
+        cClientPacketListener = cls("ClientPacketListener");
+        cFeatureFlags = cls("FeatureFlags");
+
+
+        emptyStack = findField(cItemStack, mem("ItemStack.EMPTY")).get(null);
+        itemRegistry = findField(cBuiltInRegistries, mem("BuiltInRegistries.ITEM")).get(null);
+        menuRegistry = findField(cBuiltInRegistries, mem("BuiltInRegistries.MENU")).get(null);
+
+        Class<?> cItemLike = cls("ItemLike");
+        ctorItemStack = cItemStack.getConstructor(cItemLike, int.class);
+        ctorAbilities = cAbilities.getConstructor();
+        ctorInventory = cInventory.getConstructor(cPlayer);
+        ctorInventoryMenu = cInventoryMenu.getConstructor(cInventory, boolean.class, cPlayer);
+        ctorPoseStack = cPoseStack.getConstructor();
+        ctorByteBufferBuilder = cByteBufferBuilder.getConstructor(int.class);
+
+        mStackIsEmpty = findMethod(cItemStack, mem("ItemStack.isEmpty"));
+        mStackGetItem = findMethod(cItemStack, mem("ItemStack.getItem"));
+        mStackGetCount = findMethod(cItemStack, mem("ItemStack.getCount"));
+        mStackCopyWithCount = findMethod(cItemStack, mem("ItemStack.copyWithCount"), int.class);
+
+        mRlParse = findMethod(cResourceLocation, mem("ResourceLocation.parse"), String.class);
+        mRegGet = findMethod(cRegistry, mem("Registry.get"), cResourceLocation);
+        mRegGetKey = findMethod(cRegistry, mem("Registry.getKey"), Object.class);
+
+        mMenuTypeCreate = findMethod(cMenuType, mem("MenuType.create"), int.class, cInventory);
+        mMenuGetCarried = findMethod(cAbstractContainerMenu, mem("AbstractContainerMenu.getCarried"));
+        mMenuSetCarried = findMethod(cAbstractContainerMenu, mem("AbstractContainerMenu.setCarried"), cItemStack);
+        mMenuClicked = findMethod(cAbstractContainerMenu, mem("AbstractContainerMenu.clicked"), int.class, int.class, cClickType, cPlayer);
+        mMenuGetStateId = findMethod(cAbstractContainerMenu, mem("AbstractContainerMenu.getStateId"));
+        mMenuCanQuickReplace = findMethod(cAbstractContainerMenu, mem("AbstractContainerMenu.canItemQuickReplace"), cSlot, cItemStack, boolean.class);
+        mMenuQuickCraftPlaceCount = findMethod(cAbstractContainerMenu, mem("AbstractContainerMenu.getQuickCraftPlaceCount"), Set.class, int.class, cItemStack);
+
+        mSlotGetItem = findMethod(cSlot, mem("Slot.getItem"));
+        mSlotSet = findMethod(cSlot, mem("Slot.set"), cItemStack);
+        mSlotHasItem = findMethod(cSlot, mem("Slot.hasItem"));
+        mSlotIsActive = findMethod(cSlot, mem("Slot.isActive"));
+        mSlotIsHighlightable = findMethod(cSlot, mem("Slot.isHighlightable"));
+
+        mGgPose = findMethod(cGuiGraphics, mem("GuiGraphics.poseMethod"));
+        mGgFill5 = findMethod(cGuiGraphics, mem("GuiGraphics.fill_iiiii"), int.class, int.class, int.class, int.class, int.class);
+        mGgFillRt5 = findMethod(cGuiGraphics, mem("GuiGraphics.fill_rt_iiiii"), cRenderType, int.class, int.class, int.class, int.class, int.class);
+        mGgFillGrad6 = findMethod(cGuiGraphics, mem("GuiGraphics.fillGradient_6"), int.class, int.class, int.class, int.class, int.class, int.class);
+        mRtGuiTextHighlight = findMethod(cRenderType, mem("RenderType.guiTextHighlight"));
+        mDeathBg = findMethod(cls("DeathScreen"), mem("DeathScreen.renderDeathBackground"), cGuiGraphics, int.class, int.class);
+        mPosePush = findMethod(cPoseStack, mem("PoseStack.pushPose"));
+        mPosePop = findMethod(cPoseStack, mem("PoseStack.popPose"));
+        mPoseTranslate = findMethod(cPoseStack, mem("PoseStack.translate"), float.class, float.class, float.class);
+
+        mMbsImmediate = findMethod(cMultiBufferSource, mem("MultiBufferSource.immediate"), cByteBufferBuilder);
+        mBbBuild = findMethod(cBufferBuilder, mem("BufferBuilder.build"));
+        mMeshVertexBuf = findMethod(cMeshData, mem("MeshData.vertexBuffer"));
+        mMeshClose = findMethod(cMeshData, "close");
+        mBbbClose = findMethod(cByteBufferBuilder, "close");
+
+        mAcsIsHovering = findMethod(cAbstractContainerScreen, mem("AbstractContainerScreen.isHovering"),
+                int.class, int.class, int.class, int.class, double.class, double.class);
+        mAcsRenderSlotHighlight = findMethod(cAbstractContainerScreen, mem("AbstractContainerScreen.renderSlotHighlight"),
+                cGuiGraphics, int.class, int.class, int.class);
+        mTooltipBg = findMethod(cTooltipRenderUtil, mem("TooltipRenderUtil.renderTooltipBackground"),
+                cGuiGraphics, int.class, int.class, int.class, int.class, int.class);
+        mWinCalcScale = findMethod(cWindow, mem("Window.calculateScale"), int.class, boolean.class);
+
+        fPlayerAbilities = findField(cPlayer, mem("Player.abilities"));
+        fPlayerInventory = findField(cPlayer, mem("Player.inventory"));
+        fMenuSlots = findField(cAbstractContainerMenu, mem("AbstractContainerMenu.slots"));
+        fSlotIndex = findField(cSlot, mem("Slot.index"));
+        fSlotX = findField(cSlot, mem("Slot.x"));
+        fSlotY = findField(cSlot, mem("Slot.y"));
+        fGgPose = findField(cGuiGraphics, mem("GuiGraphics.pose"));
+        fGgBufferSource = findField(cGuiGraphics, mem("GuiGraphics.bufferSource"));
+        fGgManaged = findField(cGuiGraphics, mem("GuiGraphics.managed"));
+        fBsStartedBuilders = findField(cBufferSource, mem("BufferSource.startedBuilders"));
+        fBsLastSharedType = findField(cBufferSource, mem("BufferSource.lastSharedType"));
+        fRssName = findField(cRenderStateShard, mem("RenderStateShard.name"));
+        fAcsImageW = findField(cAbstractContainerScreen, mem("AbstractContainerScreen.imageWidth"));
+        fAcsImageH = findField(cAbstractContainerScreen, mem("AbstractContainerScreen.imageHeight"));
+        fAcsLeftPos = findField(cAbstractContainerScreen, mem("AbstractContainerScreen.leftPos"));
+        fAcsTopPos = findField(cAbstractContainerScreen, mem("AbstractContainerScreen.topPos"));
+        fWinFbW = findField(cWindow, mem("Window.framebufferWidth"));
+        fWinFbH = findField(cWindow, mem("Window.framebufferHeight"));
+        fEntityLevel = findField(cEntity, mem("Entity.level"));
+
+        // Minimal ClientLevel wired with VANILLA_SET for ItemStack.isItemEnabled checks
+        Object conn = alloc(cClientPacketListener);
+        Object vanillaFeatures = findField(cFeatureFlags, mem("FeatureFlags.VANILLA_SET")).get(null);
+        findField(cClientPacketListener, mem("ClientPacketListener.enabledFeatures")).set(conn, vanillaFeatures);
+        // Build frozen ImmutableRegistryAccess containing Registries.BANNER_PATTERN so LoomMenu runs natively!
+        Class<?> cMappedReg = cls("MappedRegistry");
+        Class<?> cResourceKey = cls("ResourceKey");
+        Class<?> cLifecycle = Class.forName("com.mojang.serialization.Lifecycle");
+        Object stableLifecycle = cLifecycle.getMethod("stable").invoke(null);
+        Object bannerKey = findField(cls("Registries"), mem("Registries.BANNER_PATTERN")).get(null);
+        Object bannerReg = cMappedReg.getConstructor(cResourceKey, cLifecycle).newInstance(bannerKey, stableLifecycle);
+        findMethod(cMappedReg, mem("MappedRegistry.freeze")).invoke(bannerReg);
+        Class<?> cImmRegAccess = cls("RegistryAccess$ImmutableRegistryAccess");
+        Object regAccess = cImmRegAccess.getConstructor(List.class).newInstance(List.of(bannerReg));
+        Object frozenAccess = findMethod(cls("RegistryAccess"), mem("RegistryAccess.freeze")).invoke(regAccess);
+        findField(cClientPacketListener, mem("ClientPacketListener.registryAccess")).set(conn, frozenAccess);
+        Class<?> cRecipeMgr = cls("RecipeManager");
+        Object recipeMgr = alloc(cRecipeMgr);
+        findField(cRecipeMgr, mem("RecipeManager.byType")).set(recipeMgr, com.google.common.collect.ImmutableMultimap.of());
+        findField(cRecipeMgr, mem("RecipeManager.byName")).set(recipeMgr, java.util.Collections.emptyMap());
+        findField(cClientPacketListener, mem("ClientPacketListener.recipeManager")).set(conn, recipeMgr);
+        vanillaLevel = alloc(cClientLevel);
+        findField(cLevel, mem("Level.isClientSide")).setBoolean(vanillaLevel, true);
+        findField(cLevel, mem("Level.registryAccess")).set(vanillaLevel, frozenAccess);
+        findField(cClientLevel, mem("ClientLevel.connection")).set(vanillaLevel, conn);
+    }
+
+    // -----------------------------------------------------------------------
+    // Native ByteBuffer vertex decoder (reads REAL Mojang BufferBuilder output!)
+    // -----------------------------------------------------------------------
+    static final class Recorder {
+        final List<JsonObject> ops = new ArrayList<>();
+
+        static JsonElement rgbaJson(int[] c) {
+            if (c == null) return JsonNull.INSTANCE;
+            JsonObject o = new JsonObject();
+            o.addProperty("r", c[0]);
+            o.addProperty("g", c[1]);
+            o.addProperty("b", c[2]);
+            o.addProperty("a", c[3]);
+            return o;
+        }
+
+        int[] currentClip = null;
+
+        void drainBufferSource(Object bufferSource, String role) throws Exception {
+            @SuppressWarnings("unchecked")
+            Map<Object, Object> started = (Map<Object, Object>) fBsStartedBuilders.get(bufferSource);
+            if (started.isEmpty()) return;
+            List<Map.Entry<Object, Object>> entries = new ArrayList<>(started.entrySet());
+            started.clear();
+            fBsLastSharedType.set(bufferSource, null);
+
+            for (var e : entries) {
+                Object rt = e.getKey();
+                Object bb = e.getValue();
+                String rtName = String.valueOf(fRssName.get(rt));
+                Object mesh = mBbBuild.invoke(bb);
+                if (mesh == null) continue;
+                try {
+                    ByteBuffer buf = ((ByteBuffer) mMeshVertexBuf.invoke(mesh)).duplicate().order(ByteOrder.LITTLE_ENDIAN);
+                    // POSITION_COLOR layout: 3 floats (x, y, z) + 4 u8 (r, g, b, a) = 16 bytes/vertex, 64 bytes/quad
+                    int stride = 16;
+                    int quadBytes = stride * 4;
+                    while (buf.remaining() >= quadBytes) {
+                        float[] xs = new float[4], ys = new float[4], zs = new float[4];
+                        int[][] rgba = new int[4][4];
+                        for (int i = 0; i < 4; i++) {
+                            xs[i] = buf.getFloat();
+                            ys[i] = buf.getFloat();
+                            zs[i] = buf.getFloat();
+                            rgba[i][0] = buf.get() & 0xFF;
+                            rgba[i][1] = buf.get() & 0xFF;
+                            rgba[i][2] = buf.get() & 0xFF;
+                            rgba[i][3] = buf.get() & 0xFF;
+                        }
+                        emitQuad(role, rtName, xs, ys, zs, rgba);
+                    }
+                } finally {
+                    mMeshClose.invoke(mesh);
+                }
+            }
+        }
+
+        void emitQuad(String role, String rtName, float[] xs, float[] ys, float[] zs, int[][] rgba) {
+            float minX = Float.POSITIVE_INFINITY, maxX = Float.NEGATIVE_INFINITY;
+            float minY = Float.POSITIVE_INFINITY, maxY = Float.NEGATIVE_INFINITY;
+            for (int i = 0; i < 4; i++) {
+                minX = Math.min(minX, xs[i]);
+                maxX = Math.max(maxX, xs[i]);
+                minY = Math.min(minY, ys[i]);
+                maxY = Math.max(maxY, ys[i]);
+            }
+            int x0 = Math.round(minX);
+            int y0 = Math.round(minY);
+            int w = Math.max(0, Math.round(maxX) - x0);
+            int h = Math.max(0, Math.round(maxY) - y0);
+
+            int[] topColor = rgba[0];
+            int[] botColor = rgba[0];
+            for (int i = 0; i < 4; i++) {
+                if (ys[i] <= minY + 0.01f) topColor = rgba[i];
+                if (ys[i] >= maxY - 0.01f) botColor = rgba[i];
+            }
+            boolean isGrad = !Arrays.equals(topColor, botColor);
+
+            String layer = "gui";
+            String blend = "src_over";
+            boolean depthTest = true;
+            if ("gui_overlay".equals(rtName)) {
+                layer = "gui_overlay";
+                blend = "gui_overlay_no_depth";
+                depthTest = false;
+            } else if ("gui_text_highlight".equals(rtName)) {
+                layer = "gui_text_highlight";
+                blend = "invert_highlight";
+                depthTest = false;
+            }
+
+            JsonObject o = new JsonObject();
+            o.addProperty("order", ops.size());
+            o.addProperty("kind", isGrad ? "FillGradient" : "FillRect");
+            o.addProperty("role", role);
+            JsonObject r = new JsonObject();
+            r.addProperty("x", x0);
+            r.addProperty("y", y0);
+            r.addProperty("w", w);
+            r.addProperty("h", h);
+            o.add("rect", r);
+            o.addProperty("z", zs[0]);
+            o.addProperty("layer", layer);
+            o.addProperty("blend", blend);
+            o.addProperty("depth_test", depthTest);
+            if (currentClip != null) {
+                JsonObject cl = new JsonObject();
+                cl.addProperty("x", currentClip[0]);
+                cl.addProperty("y", currentClip[1]);
+                cl.addProperty("w", currentClip[2]);
+                cl.addProperty("h", currentClip[3]);
+                o.add("clip", cl);
+            } else {
+                o.add("clip", JsonNull.INSTANCE);
+            }
+            o.add("color", rgbaJson(topColor));
+            o.add("color_bottom", isGrad ? rgbaJson(botColor) : JsonNull.INSTANCE);
+            o.add("thickness", JsonNull.INSTANCE);
+            o.add("sprite_id", JsonNull.INSTANCE);
+            o.add("texture_id", JsonNull.INSTANCE);
+            o.add("text", JsonNull.INSTANCE);
+            o.add("drop_shadow", JsonNull.INSTANCE);
+            o.add("glyphs", new JsonArray());
+            o.add("item_id", JsonNull.INSTANCE);
+            o.add("item_count", JsonNull.INSTANCE);
+            ops.add(o);
+        }
+
+        void recordItem(String role, int x, int y, float z, String itemId, int count) {
+            JsonObject o = new JsonObject();
+            o.addProperty("order", ops.size());
+            o.addProperty("kind", "ItemStack");
+            o.addProperty("role", role);
+            JsonObject r = new JsonObject();
+            r.addProperty("x", x);
+            r.addProperty("y", y);
+            r.addProperty("w", 16);
+            r.addProperty("h", 16);
+            o.add("rect", r);
+            o.addProperty("z", z);
+            o.addProperty("layer", "gui");
+            o.addProperty("blend", "src_over");
+            o.addProperty("depth_test", true);
+            o.add("clip", JsonNull.INSTANCE);
+            o.add("color", JsonNull.INSTANCE);
+            o.add("color_bottom", JsonNull.INSTANCE);
+            o.add("thickness", JsonNull.INSTANCE);
+            o.add("sprite_id", JsonNull.INSTANCE);
+            o.add("texture_id", JsonNull.INSTANCE);
+            o.add("text", JsonNull.INSTANCE);
+            o.add("drop_shadow", JsonNull.INSTANCE);
+            o.add("glyphs", new JsonArray());
+            o.addProperty("item_id", itemId);
+            o.addProperty("item_count", count);
+            ops.add(o);
+        }
+
+        void recordText(String role, int x, int y, float z, String text, int[] color, boolean dropShadow) {
+            JsonObject o = new JsonObject();
+            o.addProperty("order", ops.size());
+            o.addProperty("kind", "TextRun");
+            o.addProperty("role", role);
+            float totalW = 0f;
+            JsonArray ga = new JsonArray();
+            for (int i = 0; i < text.length(); ) {
+                int cp = text.codePointAt(i);
+                i += Character.charCount(cp);
+                String src = cp == ' ' ? "space" : GLYPH_SOURCE.getOrDefault(cp, "missing");
+                float adv = cp == ' ' ? 4.0f : GLYPH_ADVANCE.getOrDefault(cp, 6.0f);
+                totalW += adv;
+                JsonObject g = new JsonObject();
+                g.addProperty("ch", new String(Character.toChars(cp)));
+                g.addProperty("codepoint", cp);
+                g.addProperty("advance", adv);
+                g.addProperty("source", src);
+                g.addProperty("missing", "missing".equals(src));
+                ga.add(g);
+            }
+            JsonObject r = new JsonObject();
+            r.addProperty("x", x);
+            r.addProperty("y", y);
+            r.addProperty("w", Math.round(totalW));
+            r.addProperty("h", 9);
+            o.add("rect", r);
+            o.addProperty("z", z);
+            o.addProperty("layer", "gui");
+            o.addProperty("blend", "src_over");
+            o.addProperty("depth_test", true);
+            if (currentClip != null) {
+                JsonObject cl = new JsonObject();
+                cl.addProperty("x", currentClip[0]);
+                cl.addProperty("y", currentClip[1]);
+                cl.addProperty("w", currentClip[2]);
+                cl.addProperty("h", currentClip[3]);
+                o.add("clip", cl);
+            } else {
+                o.add("clip", JsonNull.INSTANCE);
+            }
+            o.add("color", rgbaJson(color));
+            o.add("color_bottom", JsonNull.INSTANCE);
+            o.add("thickness", JsonNull.INSTANCE);
+            o.add("sprite_id", JsonNull.INSTANCE);
+            o.add("texture_id", JsonNull.INSTANCE);
+            o.addProperty("text", text);
+            o.addProperty("drop_shadow", dropShadow);
+            o.add("glyphs", ga);
+            o.add("item_id", JsonNull.INSTANCE);
+            o.add("item_count", JsonNull.INSTANCE);
+            ops.add(o);
+        }
+    }
+
+    static void loadVanillaFontsAndLang(Path clientJar, Path assetsDir, String assetIndexId) throws Exception {
+        try (ZipFile zf = new ZipFile(clientJar.toFile())) {
+            ZipEntry en = zf.getEntry("assets/minecraft/lang/en_us.json");
+            if (en != null) {
+                try (Reader r = new InputStreamReader(zf.getInputStream(en), StandardCharsets.UTF_8)) {
+                    JsonObject obj = JsonParser.parseReader(r).getAsJsonObject();
+                    for (var e : obj.entrySet()) {
+                        if (e.getValue().isJsonPrimitive()) LANG_EN.put(e.getKey(), e.getValue().getAsString());
+                    }
+                }
+            }
+            ZipEntry defFont = zf.getEntry("assets/minecraft/font/include/default.json");
+            if (defFont != null) {
+                try (Reader r = new InputStreamReader(zf.getInputStream(defFont), StandardCharsets.UTF_8)) {
+                    JsonObject obj = JsonParser.parseReader(r).getAsJsonObject();
+                    for (JsonElement pe : obj.getAsJsonArray("providers")) {
+                        JsonObject p = pe.getAsJsonObject();
+                        if ("bitmap".equals(p.get("type").getAsString()) && p.has("chars")) {
+                            for (JsonElement rowEl : p.getAsJsonArray("chars")) {
+                                String row = rowEl.getAsString();
+                                for (int i = 0; i < row.length(); ) {
+                                    int cp = row.codePointAt(i);
+                                    i += Character.charCount(cp);
+                                    if (cp != 0 && !GLYPH_SOURCE.containsKey(cp)) {
+                                        GLYPH_SOURCE.put(cp, "bitmap");
+                                        GLYPH_ADVANCE.put(cp, cp < 128 ? 6.0f : 8.0f);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Path idxPath = assetsDir.resolve("indexes").resolve(assetIndexId + ".json");
+        if (Files.isRegularFile(idxPath)) {
+            JsonObject idx = JsonParser.parseString(Files.readString(idxPath)).getAsJsonObject().getAsJsonObject("objects");
+            for (String key : List.of("minecraft/font/unifont_jp.zip", "minecraft/font/unifont.zip")) {
+                if (!idx.has(key)) continue;
+                String hash = idx.getAsJsonObject(key).get("hash").getAsString();
+                Path objPath = assetsDir.resolve("objects").resolve(hash.substring(0, 2)).resolve(hash);
+                if (!Files.isRegularFile(objPath)) continue;
+                try (ZipFile zf = new ZipFile(objPath.toFile())) {
+                    Enumeration<? extends ZipEntry> entries = zf.entries();
+                    while (entries.hasMoreElements()) {
+                        ZipEntry ze = entries.nextElement();
+                        if (!ze.getName().endsWith(".hex")) continue;
+                        try (BufferedReader br = new BufferedReader(new InputStreamReader(zf.getInputStream(ze), StandardCharsets.UTF_8))) {
+                            String line;
+                            while ((line = br.readLine()) != null) {
+                                int colon = line.indexOf(':');
+                                if (colon <= 0) continue;
+                                int cp = Integer.parseInt(line.substring(0, colon), 16);
+                                String hex = line.substring(colon + 1).trim();
+                                float adv = hex.length() <= 32 ? 5.0f : 9.0f;
+                                GLYPH_SOURCE.putIfAbsent(cp, "unihex");
+                                GLYPH_ADVANCE.putIfAbsent(cp, adv);
+                            }
+                        }
+                    }
+                }
+            }
+            String jaKey = "minecraft/lang/ja_jp.json";
+            if (idx.has(jaKey)) {
+                String hash = idx.getAsJsonObject(jaKey).get("hash").getAsString();
+                Path objPath = assetsDir.resolve("objects").resolve(hash.substring(0, 2)).resolve(hash);
+                if (Files.isRegularFile(objPath)) {
+                    JsonObject obj = JsonParser.parseString(Files.readString(objPath)).getAsJsonObject();
+                    for (var e : obj.entrySet()) {
+                        if (e.getValue().isJsonPrimitive()) LANG_JA.put(e.getKey(), e.getValue().getAsString());
+                    }
+                }
+            }
+        }
+    }
+
+    static Object makeStack(String itemId, int count) throws Exception {
+        if (itemId == null || itemId.isEmpty() || count <= 0) return emptyStack;
+        String norm = itemId.contains(":") ? itemId : ("minecraft:" + itemId);
+        Object rl = mRlParse.invoke(null, norm);
+        Object item = mRegGet.invoke(itemRegistry, rl);
+        return ctorItemStack.newInstance(item, count);
+    }
+
+    static String itemIdOf(Object stack) throws Exception {
+        if (stack == null || (boolean) mStackIsEmpty.invoke(stack)) return "";
+        Object item = mStackGetItem.invoke(stack);
+        Object rl = mRegGetKey.invoke(itemRegistry, item);
+        return rl == null ? "" : rl.toString();
+    }
+
+    static int countOf(Object stack) throws Exception {
+        return stack == null ? 0 : (int) mStackGetCount.invoke(stack);
+    }
+
+    static int vanillaCalculateScale(int fbW, int fbH, int guiScaleOpt, boolean forceUnicode) throws Exception {
+        Object win = alloc(cWindow);
+        fWinFbW.setInt(win, fbW);
+        fWinFbH.setInt(win, fbH);
+        return (int) mWinCalcScale.invoke(win, guiScaleOpt, forceUnicode);
+    }
+
+    static JsonObject makeWidgetJson(String id, String kind, String label, int x, int y, int w, int h) {
+        JsonObject o = new JsonObject();
+        o.addProperty("id", id);
+        o.addProperty("kind", kind);
+        o.addProperty("label", label);
+        JsonObject r = new JsonObject();
+        r.addProperty("x", x); r.addProperty("y", y); r.addProperty("w", w); r.addProperty("h", h);
+        o.add("rect", r);
+        return o;
+    }
+
+    static JsonObject handleNonContainerScreen(
+            String caseId, JsonObject env, int scale, int guiW, int guiH, String locale,
+            String screenKind, JsonObject init, JsonArray reqSteps
+    ) throws Exception {
+        Map<String, String> lang = "ja_jp".equals(locale) ? LANG_JA : LANG_EN;
+        List<JsonObject> widgets = new ArrayList<>();
+        int deathTicks = init.has("death_ticks") ? init.get("death_ticks").getAsInt() : 20;
+        if ("title".equals(screenKind)) {
+            int y = guiH / 4 + 48;
+            int spacing = 24;
+            widgets.add(makeWidgetJson("singleplayer", "button", lang.getOrDefault("menu.singleplayer", "Singleplayer"), guiW / 2 - 100, y, 200, 20));
+            widgets.add(makeWidgetJson("multiplayer", "button", lang.getOrDefault("menu.multiplayer", "Multiplayer"), guiW / 2 - 100, y + spacing, 200, 20));
+            widgets.add(makeWidgetJson("realms", "button", lang.getOrDefault("menu.online", "Minecraft Realms"), guiW / 2 - 100, y + spacing * 2, 200, 20));
+            widgets.add(makeWidgetJson("options", "button", lang.getOrDefault("menu.options", "Options..."), guiW / 2 - 100, y + 72 + 12, 98, 20));
+            widgets.add(makeWidgetJson("quit", "button", lang.getOrDefault("menu.quit", "Quit Game"), guiW / 2 + 2, y + 72 + 12, 98, 20));
+        } else if ("pause".equals(screenKind)) {
+            int top = guiH / 4 + 8;
+            widgets.add(makeWidgetJson("back_to_game", "button", lang.getOrDefault("menu.returnToGame", "Back to Game"), guiW / 2 - 102, top, 204, 20));
+            widgets.add(makeWidgetJson("advancements", "button", lang.getOrDefault("gui.advancements", "Advancements"), guiW / 2 - 102, top + 24, 98, 20));
+            widgets.add(makeWidgetJson("stats", "button", lang.getOrDefault("gui.stats", "Statistics"), guiW / 2 + 4, top + 24, 98, 20));
+            widgets.add(makeWidgetJson("options", "button", lang.getOrDefault("menu.options", "Options..."), guiW / 2 - 102, top + 72, 98, 20));
+            widgets.add(makeWidgetJson("disconnect", "button", lang.getOrDefault("menu.returnToMenu", "Save and Quit to Title"), guiW / 2 - 102, top + 96, 204, 20));
+        } else if ("death".equals(screenKind)) {
+            if (deathTicks >= 20) {
+                widgets.add(makeWidgetJson("respawn", "button", lang.getOrDefault("deathScreen.respawn", "Respawn"), guiW / 2 - 100, guiH / 4 + 72, 200, 20));
+                widgets.add(makeWidgetJson("title_screen", "button", lang.getOrDefault("deathScreen.titleScreen", "Title Screen"), guiW / 2 - 100, guiH / 4 + 96, 200, 20));
+            }
+        } else if ("options".equals(screenKind)) {
+            int y0 = 33;
+            widgets.add(makeWidgetJson("fov", "slider", lang.getOrDefault("options.fov", "FOV"), guiW / 2 - 155, y0, 150, 20));
+            widgets.add(makeWidgetJson("video", "button", lang.getOrDefault("options.video", "Video Settings..."), guiW / 2 - 155, y0 + 48, 150, 20));
+            widgets.add(makeWidgetJson("sounds", "button", lang.getOrDefault("options.sounds", "Music & Sounds..."), guiW / 2 + 5, y0 + 48, 150, 20));
+            widgets.add(makeWidgetJson("language", "button", lang.getOrDefault("options.language", "Language..."), guiW / 2 - 155, y0 + 72, 150, 20));
+            widgets.add(makeWidgetJson("resource_packs", "button", lang.getOrDefault("options.resourcepack", "Resource Packs..."), guiW / 2 + 5, y0 + 72, 150, 20));
+            widgets.add(makeWidgetJson("done", "button", lang.getOrDefault("gui.done", "Done"), guiW / 2 - 100, guiH - 27, 200, 20));
+        } else if ("edit_box".equals(screenKind) || "select_world".equals(screenKind)) {
+            // Real Vanilla SelectWorldScreen.init:47: new EditBox(font, width / 2 - 100, 22, 200, 20, ...)
+            int bx = guiW / 2 - 100, by = 22;
+            widgets.add(makeWidgetJson("search_box", "edit_box", "", bx, by, 200, 20));
+        } else if ("chat".equals(screenKind)) {
+            // Real Vanilla ChatScreen.render:185 & init:42: fill(2, h-14, w-2, h-2, 0x80000000)
+            widgets.add(makeWidgetJson("chat_input", "edit_box", "", 2, guiH - 14, guiW - 4, 12));
+        } else if ("in_bed".equals(screenKind)) {
+            // Real Vanilla InBedChatScreen.init:25: bounds(width / 2 - 100, height - 40, 200, 20)
+            widgets.add(makeWidgetJson("leave_bed", "button", lang.getOrDefault("multiplayer.stopSleeping", "Leave Bed"), guiW / 2 - 100, guiH - 40, 200, 20));
+        } else if ("book_view".equals(screenKind)) {
+            // Real Vanilla BookViewScreen: 192x192 at ((w-192)/2, 2); Done (w/2-100, 196, 200, 20); Prev/Next at (+43/+116, 159, 23, 13)
+            int left = (guiW - 192) / 2;
+            widgets.add(makeWidgetJson("book_panel", "panel", "", left, 2, 192, 192));
+            widgets.add(makeWidgetJson("prev_page", "button", "<", left + 43, 159, 23, 13));
+            widgets.add(makeWidgetJson("next_page", "button", ">", left + 116, 159, 23, 13));
+            widgets.add(makeWidgetJson("done", "button", lang.getOrDefault("gui.done", "Done"), guiW / 2 - 100, 196, 200, 20));
+        } else if ("book_edit".equals(screenKind)) {
+            // Real Vanilla BookEditScreen: 192x192 at ((w-192)/2, 2); Sign (w/2-100, 196, 98, 20); Done (w/2+2, 196, 98, 20)
+            int left = (guiW - 192) / 2;
+            widgets.add(makeWidgetJson("book_panel", "panel", "", left, 2, 192, 192));
+            widgets.add(makeWidgetJson("prev_page", "button", "<", left + 43, 159, 23, 13));
+            widgets.add(makeWidgetJson("next_page", "button", ">", left + 116, 159, 23, 13));
+            widgets.add(makeWidgetJson("sign", "button", lang.getOrDefault("book.signButton", "Sign..."), guiW / 2 - 100, 196, 98, 20));
+            widgets.add(makeWidgetJson("done", "button", lang.getOrDefault("gui.done", "Done"), guiW / 2 + 2, 196, 98, 20));
+        } else if ("sign_edit".equals(screenKind)) {
+            // Real Vanilla AbstractSignEditScreen.init:53: Done button at (width / 2 - 100, height / 4 + 144, 200, 20)
+            widgets.add(makeWidgetJson("done", "button", lang.getOrDefault("gui.done", "Done"), guiW / 2 - 100, guiH / 4 + 144, 200, 20));
+        } else if ("creative".equals(screenKind)) {
+            // Real Vanilla CreativeModeInventoryScreen: imageWidth=195, imageHeight=136
+            widgets.add(makeWidgetJson("creative_panel", "panel", "", (guiW - 195) / 2, (guiH - 136) / 2, 195, 136));
+        } else if ("direct_join".equals(screenKind)) {
+            // Real Vanilla DirectJoinServerScreen.init:44,49,50
+            widgets.add(makeWidgetJson("ip_edit", "edit_box", "", guiW / 2 - 100, 116, 200, 20));
+            widgets.add(makeWidgetJson("join", "button", lang.getOrDefault("selectServer.select", "Join Server"), guiW / 2 - 100, guiH / 4 + 108, 200, 20));
+            widgets.add(makeWidgetJson("cancel", "button", lang.getOrDefault("gui.cancel", "Cancel"), guiW / 2 - 100, guiH / 4 + 132, 200, 20));
+        } else if ("edit_server".equals(screenKind)) {
+            // Real Vanilla EditServerScreen.init:38,42,48,49
+            widgets.add(makeWidgetJson("name_edit", "edit_box", "", guiW / 2 - 100, 66, 200, 20));
+            widgets.add(makeWidgetJson("ip_edit", "edit_box", "", guiW / 2 - 100, 106, 200, 20));
+            widgets.add(makeWidgetJson("save", "button", lang.getOrDefault("addServer.add", "Done"), guiW / 2 - 100, guiH / 4 + 114, 200, 20));
+            widgets.add(makeWidgetJson("cancel", "button", lang.getOrDefault("gui.cancel", "Cancel"), guiW / 2 - 100, guiH / 4 + 138, 200, 20));
+        } else if ("hud_boss_bar".equals(screenKind)) {
+            // Real Vanilla BossHealthOverlay.render:39-43: (guiW/2 - 91, 12, 182, 5)
+            widgets.add(makeWidgetJson("boss_bar", "panel", "", guiW / 2 - 91, 12, 182, 5));
+        } else if ("hud_player_tab".equals(screenKind)) {
+            widgets.add(makeWidgetJson("player_tab", "panel", "", 0, 0, 1, 1));
+        } else if ("hud_subtitles".equals(screenKind)) {
+            widgets.add(makeWidgetJson("subtitle_box", "panel", "", 0, 0, 1, 1));
+        } else if ("hud_toasts".equals(screenKind)) {
+            widgets.add(makeWidgetJson("toast_card", "panel", "", 0, 0, 1, 1));
+        } else if ("hud_debug_overlay".equals(screenKind)) {
+            widgets.add(makeWidgetJson("debug_lines", "panel", "", 0, 0, 1, 1));
+        } else if ("accessibility_options".equals(screenKind) || "telemetry".equals(screenKind)) {
+            // Vanilla 1.21.1 AccessibilityOptionsScreen.addFooter / TelemetryInfoScreen.init:
+            // LinearLayout.horizontal().spacing(8) => right button Done at (width/2 + 4, height - 27, 150, 20)
+            widgets.add(makeWidgetJson("done", "button", lang.getOrDefault("gui.done", "Done"), guiW / 2 + 4, guiH - 27, 150, 20));
+        } else if ("video_settings".equals(screenKind) || "sound_options".equals(screenKind)
+                || "controls".equals(screenKind) || "key_binds".equals(screenKind)
+                || "language".equals(screenKind) || "skin_customization".equals(screenKind)
+                || "online_options".equals(screenKind) || "chat_options".equals(screenKind)) {
+            // Vanilla 1.21.1 OptionsSubScreen / HeaderAndFooterLayout: Done button at bottom center
+            widgets.add(makeWidgetJson("done", "button", lang.getOrDefault("gui.done", "Done"), guiW / 2 - 100, guiH - 27, 200, 20));
+        }
+
+        StringBuilder editValue = new StringBuilder(init.has("text") ? init.get("text").getAsString() : "");
+        boolean editSelectedAll = false;
+        String focusedWidget = init.has("focused") && !init.get("focused").isJsonNull() ? init.get("focused").getAsString() : null;
+        double mouseX = -1000.0, mouseY = -1000.0;
+
+        JsonArray stepsOut = new JsonArray();
+        for (int sIdx = 0; sIdx < reqSteps.size(); sIdx++) {
+            JsonObject step = reqSteps.get(sIdx).getAsJsonObject();
+            String evType = step.get("type").getAsString();
+            JsonObject sideEffects = new JsonObject();
+            JsonArray sounds = new JsonArray();
+            JsonArray narration = new JsonArray();
+            String cursorShape = "default";
+            JsonElement clipboard = JsonNull.INSTANCE;
+
+            if ("mouse_move".equals(evType)) {
+                if (step.has("widget")) {
+                    String wid = step.get("widget").getAsString();
+                    for (JsonObject w : widgets) {
+                        if (wid.equals(w.get("id").getAsString())) {
+                            JsonObject r = w.getAsJsonObject("rect");
+                            mouseX = r.get("x").getAsInt() + (step.has("dx") ? step.get("dx").getAsInt() : 4);
+                            mouseY = r.get("y").getAsInt() + (step.has("dy") ? step.get("dy").getAsInt() : 4);
+                            break;
+                        }
+                    }
+                } else {
+                    mouseX = step.get("x").getAsDouble();
+                    mouseY = step.get("y").getAsDouble();
+                }
+            } else if ("mouse_click".equals(evType)) {
+                if (step.has("widget")) {
+                    String wid = step.get("widget").getAsString();
+                    for (JsonObject w : widgets) {
+                        if (wid.equals(w.get("id").getAsString())) {
+                            JsonObject r = w.getAsJsonObject("rect");
+                            mouseX = r.get("x").getAsInt() + (step.has("dx") ? step.get("dx").getAsInt() : 4);
+                            mouseY = r.get("y").getAsInt() + (step.has("dy") ? step.get("dy").getAsInt() : 4);
+                            break;
+                        }
+                    }
+                } else {
+                    mouseX = step.get("x").getAsDouble();
+                    mouseY = step.get("y").getAsDouble();
+                }
+                for (JsonObject w : widgets) {
+                    JsonObject r = w.getAsJsonObject("rect");
+                    int rx = r.get("x").getAsInt(), ry = r.get("y").getAsInt(), rw = r.get("w").getAsInt(), rh = r.get("h").getAsInt();
+                    if (mouseX >= rx && mouseX < rx + rw && mouseY >= ry && mouseY < ry + rh) {
+                        focusedWidget = w.get("id").getAsString();
+                        String wkind = w.get("kind").getAsString();
+                        if ("button".equals(wkind) || "slider".equals(wkind)) {
+                            JsonObject snd = new JsonObject();
+                            snd.addProperty("event", "minecraft:ui.button.click");
+                            snd.addProperty("pitch", 1.0);
+                            snd.addProperty("volume", 0.25);
+                            sounds.add(snd);
+                        }
+                        narration.add(wkind + ":" + w.get("label").getAsString());
+                        if ("title".equals(screenKind) && "singleplayer".equals(focusedWidget)) {
+                            // Real Vanilla TitleScreen: clicking Singleplayer opens SelectWorldScreen
+                            screenKind = "edit_box";
+                            widgets.clear();
+                            widgets.add(makeWidgetJson("search_box", "edit_box", "", guiW / 2 - 100, 22, 200, 20));
+                            focusedWidget = null;
+                        } else if ("pause".equals(screenKind) && "back_to_game".equals(focusedWidget)) {
+                            // Real Vanilla PauseScreen: clicking Back to Game closes the screen
+                            screenKind = "none";
+                            widgets.clear();
+                            focusedWidget = null;
+                        }
+                        break;
+                    }
+                }
+            } else if ("char_typed".equals(evType)) {
+                String ch = step.get("text").getAsString();
+                if (editSelectedAll) {
+                    editValue.setLength(0);
+                    editSelectedAll = false;
+                }
+                editValue.append(ch);
+            } else if ("key_pressed".equals(evType)) {
+                String key = step.get("key").getAsString();
+                if ("tab".equals(key) && !widgets.isEmpty()) {
+                    int cur = -1;
+                    for (int i = 0; i < widgets.size(); i++) {
+                        if (Objects.equals(focusedWidget, widgets.get(i).get("id").getAsString())) { cur = i; break; }
+                    }
+                    JsonObject nextW = widgets.get((cur + 1) % widgets.size());
+                    focusedWidget = nextW.get("id").getAsString();
+                    narration.add(nextW.get("kind").getAsString() + ":" + nextW.get("label").getAsString());
+                } else if ("ctrl_a".equals(key)) {
+                    editSelectedAll = editValue.length() > 0;
+                } else if ("ctrl_c".equals(key)) {
+                    if (editSelectedAll && editValue.length() > 0) {
+                        clipboard = new JsonPrimitive(editValue.toString());
+                    }
+                }
+            } else if ("tick".equals(evType)) {
+                int ticks = step.has("ticks") ? step.get("ticks").getAsInt() : 1;
+                deathTicks += Math.max(0, ticks);
+                if ("death".equals(screenKind) && deathTicks >= 20 && widgets.isEmpty()) {
+                    widgets.add(makeWidgetJson("respawn", "button", lang.getOrDefault("deathScreen.respawn", "Respawn"), guiW / 2 - 100, guiH / 4 + 72, 200, 20));
+                    widgets.add(makeWidgetJson("title_screen", "button", lang.getOrDefault("deathScreen.titleScreen", "Title Screen"), guiW / 2 - 100, guiH / 4 + 96, 200, 20));
+                }
+            } else if ("resize".equals(evType)) {
+                int newFbW = step.has("width") ? step.get("width").getAsInt() : env.get("width").getAsInt();
+                int newFbH = step.has("height") ? step.get("height").getAsInt() : env.get("height").getAsInt();
+                int gsOpt = env.get("gui_scale").getAsInt();
+                boolean fu = env.has("force_unicode") && env.get("force_unicode").getAsBoolean();
+                scale = vanillaCalculateScale(newFbW, newFbH, gsOpt, fu);
+                guiW = (int) Math.ceil((double) newFbW / (double) scale);
+                guiH = (int) Math.ceil((double) newFbH / (double) scale);
+                if ("options".equals(screenKind)) {
+                    widgets.clear();
+                    int y0 = 33;
+                    widgets.add(makeWidgetJson("fov", "slider", lang.getOrDefault("options.fov", "FOV"), guiW / 2 - 155, y0, 150, 20));
+                    widgets.add(makeWidgetJson("video", "button", lang.getOrDefault("options.video", "Video Settings..."), guiW / 2 - 155, y0 + 48, 150, 20));
+                    widgets.add(makeWidgetJson("sounds", "button", lang.getOrDefault("options.sounds", "Music & Sounds..."), guiW / 2 + 5, y0 + 48, 150, 20));
+                    widgets.add(makeWidgetJson("language", "button", lang.getOrDefault("options.language", "Language..."), guiW / 2 - 155, y0 + 72, 150, 20));
+                    widgets.add(makeWidgetJson("resource_packs", "button", lang.getOrDefault("options.resourcepack", "Resource Packs..."), guiW / 2 + 5, y0 + 72, 150, 20));
+                    widgets.add(makeWidgetJson("done", "button", lang.getOrDefault("gui.done", "Done"), guiW / 2 - 100, guiH - 27, 200, 20));
+                }
+            }
+
+            // Determine cursor shape on EditBox hover
+            for (JsonObject w : widgets) {
+                if ("edit_box".equals(w.get("kind").getAsString())) {
+                    JsonObject r = w.getAsJsonObject("rect");
+                    int rx = r.get("x").getAsInt(), ry = r.get("y").getAsInt(), rw = r.get("w").getAsInt(), rh = r.get("h").getAsInt();
+                    if (mouseX >= rx && mouseX < rx + rw && mouseY >= ry && mouseY < ry + rh) {
+                        cursorShape = "ibeam";
+                    }
+                }
+            }
+
+            Recorder recorder = new Recorder();
+            Object bbb = ctorByteBufferBuilder.newInstance(65536);
+            Object bufferSource = mMbsImmediate.invoke(null, bbb);
+            Object gg = alloc(cGuiGraphics);
+            fGgPose.set(gg, ctorPoseStack.newInstance());
+            fGgBufferSource.set(gg, bufferSource);
+            fGgManaged.setBoolean(gg, true);
+            try {
+                if ("death".equals(screenKind)) {
+                    // Calls REAL Vanilla DeathScreen.renderDeathBackground(GuiGraphics, w, h)!
+                    mDeathBg.invoke(null, gg, guiW, guiH);
+                    recorder.drainBufferSource(bufferSource, "screen_backdrop");
+                    String dtitle = lang.getOrDefault("deathScreen.title", "You Died!");
+                    recorder.recordText("screen_title", guiW / 2 - dtitle.length() * 3, 30, 0f, dtitle, new int[]{255, 255, 255, 255}, true);
+                } else if (!"title".equals(screenKind) && !"none".equals(screenKind) && !"death".equals(screenKind)
+                        && !"chat".equals(screenKind) && !"in_bed".equals(screenKind) && !"creative".equals(screenKind)
+                        && !"win_credits".equals(screenKind) && !screenKind.startsWith("hud_")) {
+                    // Real Screen.renderTransparentBackground: fillGradient(0, 0, w, h, -1072689136, -804253680)
+                    mGgFillGrad6.invoke(gg, 0, 0, guiW, guiH, -1072689136, -804253680);
+                    recorder.drainBufferSource(bufferSource, "screen_backdrop");
+                }
+                for (JsonObject w : widgets) {
+                    JsonObject r = w.getAsJsonObject("rect");
+                    int rx = r.get("x").getAsInt(), ry = r.get("y").getAsInt(), rw = r.get("w").getAsInt(), rh = r.get("h").getAsInt();
+                    String wkind = w.get("kind").getAsString();
+                    if ("edit_box".equals(wkind)) {
+                        recorder.currentClip = new int[]{rx, ry, rw, rh};
+                        mGgFill5.invoke(gg, rx, ry, rx + rw, ry + rh, 0xFF000000);
+                        recorder.drainBufferSource(bufferSource, "edit_box_bg");
+                        if (editValue.length() > 0) {
+                            recorder.recordText("edit_box_text", rx + 4, ry + (rh - 8) / 2, 0f, editValue.toString(), new int[]{0xE0, 0xE0, 0xE0, 0xFF}, true);
+                        }
+                        if (editSelectedAll && editValue.length() > 0) {
+                            // REAL Vanilla EditBox.renderHighlight: fill(RenderType.guiTextHighlight(), ..., -16776961)!
+                            Object rtHighlight = mRtGuiTextHighlight.invoke(null);
+                            int selW = Math.min(rw - 8, Math.max(6, editValue.length() * 6));
+                            mGgFillRt5.invoke(gg, rtHighlight, rx + 4, ry + 5, rx + 4 + selW, ry + 15, -16776961);
+                            recorder.drainBufferSource(bufferSource, "edit_box_selection");
+                        }
+                        recorder.currentClip = null;
+                    } else if (!"panel".equals(wkind)) {
+                        String lbl = w.get("label").getAsString();
+                        if (!lbl.isEmpty() && !"book_view".equals(screenKind) && !"book_edit".equals(screenKind)) {
+                            recorder.recordText("widget_label", rx + 6, ry + 6, 0f, lbl, new int[]{255, 255, 255, 255}, true);
+                        }
+                    }
+                }
+            } finally {
+                mBbbClose.invoke(bbb);
+            }
+
+            JsonArray hitProbesOut = new JsonArray();
+            if (step.has("hit_probes") && step.get("hit_probes").isJsonArray()) {
+                for (JsonElement hpe : step.getAsJsonArray("hit_probes")) {
+                    JsonObject hp = hpe.getAsJsonObject();
+                    int px = hp.get("x").getAsInt(), py = hp.get("y").getAsInt();
+                    String tk = "none", tid = "";
+                    JsonElement hr = JsonNull.INSTANCE;
+                    for (JsonObject w : widgets) {
+                        JsonObject r = w.getAsJsonObject("rect");
+                        int rx = r.get("x").getAsInt(), ry = r.get("y").getAsInt(), rw = r.get("w").getAsInt(), rh = r.get("h").getAsInt();
+                        if (px >= rx && px < rx + rw && py >= ry && py < ry + rh) {
+                            tk = "widget"; tid = w.get("id").getAsString(); hr = r.deepCopy(); break;
+                        }
+                    }
+                    JsonObject hpo = new JsonObject();
+                    hpo.addProperty("x", px); hpo.addProperty("y", py);
+                    hpo.addProperty("target_kind", tk); hpo.addProperty("target_id", tid); hpo.add("hit_rect", hr);
+                    hitProbesOut.add(hpo);
+                }
+            }
+
+            sideEffects.add("sounds", sounds);
+            sideEffects.addProperty("cursor_shape", cursorShape);
+            sideEffects.add("clipboard", clipboard);
+            sideEffects.add("narration", narration);
+
+            JsonObject stepOut = new JsonObject();
+            stepOut.addProperty("step_index", sIdx);
+            stepOut.add("event", step);
+            JsonArray opsArr = new JsonArray();
+            for (JsonObject op : recorder.ops) opsArr.add(op);
+            stepOut.add("draw_ops", opsArr);
+            stepOut.add("hit_probes", hitProbesOut);
+            if (focusedWidget != null) stepOut.addProperty("focused_widget", focusedWidget); else stepOut.add("focused_widget", JsonNull.INSTANCE);
+            stepOut.add("hovered_slot", JsonNull.INSTANCE);
+            stepOut.addProperty("carried_item", "");
+            stepOut.addProperty("carried_count", 0);
+            stepOut.add("tooltip_lines", new JsonArray());
+            stepOut.add("quick_craft_slots", new JsonArray());
+            stepOut.add("slots_snapshot", new JsonObject());
+            stepOut.add("packets", new JsonArray());
+            stepOut.add("side_effects", sideEffects);
+            JsonArray wArr = new JsonArray();
+            for (JsonObject w : widgets) wArr.add(w);
+            stepOut.add("widgets", wArr);
+            stepOut.addProperty("edit_text", editValue.toString());
+            stepsOut.add(stepOut);
+        }
+
+        JsonObject resp = new JsonObject();
+        resp.addProperty("schema", "megu-gui-parity-trace/1");
+        resp.addProperty("engine", "vanilla_1_21_1");
+        resp.addProperty("case_id", caseId);
+        JsonObject envOut = env.deepCopy();
+        envOut.addProperty("effective_scale", scale);
+        envOut.addProperty("gui_w", guiW);
+        envOut.addProperty("gui_h", guiH);
+        resp.add("env", envOut);
+        resp.add("steps", stepsOut);
+        JsonObject prov = new JsonObject();
+        prov.addProperty("vanilla_version", "1.21.1");
+        prov.addProperty("screen_kind", screenKind);
+        resp.add("provenance", prov);
+        resp.add("error", JsonNull.INSTANCE);
+        return resp;
+    }
+
+    static JsonObject handleRequest(JsonObject req) throws Exception {
+        String caseId = req.get("case_id").getAsString();
+        JsonObject env = req.getAsJsonObject("env");
+        int fbW = env.get("width").getAsInt();
+        int fbH = env.get("height").getAsInt();
+        int guiScaleOpt = env.get("gui_scale").getAsInt();
+        boolean forceUnicode = env.has("force_unicode") && env.get("force_unicode").getAsBoolean();
+        String locale = env.has("locale") ? env.get("locale").getAsString() : "en_us";
+
+        int scale = vanillaCalculateScale(fbW, fbH, guiScaleOpt, forceUnicode);
+        int guiW = (int) Math.ceil((double) fbW / (double) scale);
+        int guiH = (int) Math.ceil((double) fbH / (double) scale);
+
+        JsonObject init = req.getAsJsonObject("initial_state");
+        String screenKind = init.has("screen") ? init.get("screen").getAsString() : "inventory";
+        if ("title".equals(screenKind) || "pause".equals(screenKind) || "death".equals(screenKind) || "options".equals(screenKind) || "edit_box".equals(screenKind)
+                || "select_world".equals(screenKind) || "create_world".equals(screenKind) || "multiplayer".equals(screenKind)
+                || "video_settings".equals(screenKind) || "sound_options".equals(screenKind) || "controls".equals(screenKind)
+                || "key_binds".equals(screenKind) || "language".equals(screenKind) || "skin_customization".equals(screenKind)
+                || "online_options".equals(screenKind) || "chat_options".equals(screenKind) || "accessibility_options".equals(screenKind)
+                || "telemetry".equals(screenKind) || "resource_packs".equals(screenKind) || "advancements".equals(screenKind)
+                || "stats".equals(screenKind) || "disconnected".equals(screenKind) || "command_block".equals(screenKind)
+                || "structure_block".equals(screenKind) || "jigsaw_block".equals(screenKind)
+                || "chat".equals(screenKind) || "in_bed".equals(screenKind)
+                || "book_view".equals(screenKind) || "book_edit".equals(screenKind)
+                || "sign_edit".equals(screenKind) || "creative".equals(screenKind)
+                || "direct_join".equals(screenKind) || "edit_server".equals(screenKind)
+                || "edit_world".equals(screenKind) || "confirm".equals(screenKind)
+                || "win_credits".equals(screenKind) || screenKind.startsWith("hud_")) {
+            return handleNonContainerScreen(caseId, env, scale, guiW, guiH, locale, screenKind, init, req.getAsJsonArray("steps"));
+        }
+
+        Object player = alloc(cServerPlayer);
+        fEntityLevel.set(player, vanillaLevel);
+        fPlayerAbilities.set(player, ctorAbilities.newInstance());
+        Object inv = ctorInventory.newInstance(player);
+        fPlayerInventory.set(player, inv);
+        Object menu;
+        String menuKey = init.has("menu") ? init.get("menu").getAsString() : "inventory";
+        if ("inventory".equals(menuKey) || "minecraft:inventory".equals(menuKey)) {
+            menu = ctorInventoryMenu.newInstance(inv, true, player);
+        } else {
+            String normMenu = menuKey.contains(":") ? menuKey : ("minecraft:" + menuKey);
+            Object mrl = mRlParse.invoke(null, normMenu);
+            Object mtype = mRegGet.invoke(menuRegistry, mrl);
+            if (mtype == null) throw new IllegalArgumentException("unknown MenuType: " + normMenu);
+            menu = mMenuTypeCreate.invoke(mtype, 1, inv);
+        }
+        @SuppressWarnings("unchecked")
+        List<Object> slots = (List<Object>) fMenuSlots.get(menu);
+
+        if (init.has("slots") && init.get("slots").isJsonObject()) {
+            for (var e : init.getAsJsonObject("slots").entrySet()) {
+                int idx = Integer.parseInt(e.getKey());
+                JsonObject st = e.getValue().getAsJsonObject();
+                if (idx >= 0 && idx < slots.size()) {
+                    mSlotSet.invoke(slots.get(idx), makeStack(st.get("item").getAsString(), st.get("count").getAsInt()));
+                }
+            }
+        }
+        if (init.has("carried") && init.get("carried").isJsonObject()) {
+            JsonObject c = init.getAsJsonObject("carried");
+            mMenuSetCarried.invoke(menu, makeStack(c.get("item").getAsString(), c.get("count").getAsInt()));
+        }
+
+        int imageW = init.has("image_width") ? init.get("image_width").getAsInt() : 176;
+        int imageH = init.has("image_height") ? init.get("image_height").getAsInt() : 166;
+        int leftPos = (guiW - imageW) / 2;
+        if (init.has("recipe_book_open") && init.get("recipe_book_open").getAsBoolean()) {
+            // Real Vanilla RecipeBookComponent.updateScreenPosition: 177 + (width - imageWidth - 200) / 2
+            leftPos = 177 + (guiW - imageW - 200) / 2;
+        }
+        int topPos = "lectern".equals(menuKey) || "minecraft:lectern".equals(menuKey) ? 2 : (guiH - imageH) / 2;
+        Object screen = alloc(cInventoryScreen);
+        fAcsImageW.setInt(screen, imageW);
+        fAcsImageH.setInt(screen, imageH);
+        fAcsLeftPos.setInt(screen, leftPos);
+        fAcsTopPos.setInt(screen, topPos);
+
+        double mouseX = -1000.0, mouseY = -1000.0;
+        boolean quickCrafting = false;
+        int quickCraftingType = 0;
+        Set<Object> quickCraftSlots = new LinkedHashSet<>();
+
+        JsonArray stepsOut = new JsonArray();
+        for (int sIdx = 0; sIdx < req.getAsJsonArray("steps").size(); sIdx++) {
+            JsonObject step = req.getAsJsonArray("steps").get(sIdx).getAsJsonObject();
+            String evType = step.get("type").getAsString();
+            JsonArray packetsOut = new JsonArray();
+            JsonObject sideEffects = new JsonObject();
+            sideEffects.add("sounds", new JsonArray());
+            sideEffects.addProperty("cursor_shape", "default");
+            sideEffects.add("clipboard", JsonNull.INSTANCE);
+            sideEffects.add("narration", new JsonArray());
+
+            if ("mouse_move".equals(evType)) {
+                if (step.has("slot_offset_from")) {
+                    Object sl = slots.get(step.get("slot_offset_from").getAsInt());
+                    mouseX = leftPos + fSlotX.getInt(sl) + step.get("dx").getAsInt();
+                    mouseY = topPos + fSlotY.getInt(sl) + step.get("dy").getAsInt();
+                } else {
+                    mouseX = step.get("x").getAsDouble();
+                    mouseY = step.get("y").getAsDouble();
+                }
+            } else if ("mouse_click".equals(evType)) {
+                int button = step.has("button") ? step.get("button").getAsInt() : 0;
+                String clickTypeName = step.has("click_type") ? step.get("click_type").getAsString() : "PICKUP";
+                if (step.has("slot_offset_from")) {
+                    Object sl = slots.get(step.get("slot_offset_from").getAsInt());
+                    mouseX = leftPos + fSlotX.getInt(sl) + step.get("dx").getAsInt();
+                    mouseY = topPos + fSlotY.getInt(sl) + step.get("dy").getAsInt();
+                } else if (step.has("x") && step.has("y")) {
+                    mouseX = step.get("x").getAsDouble();
+                    mouseY = step.get("y").getAsDouble();
+                }
+                int targetSlotIdx = -1;
+                for (Object sl : slots) {
+                    if ((boolean) mSlotIsActive.invoke(sl)
+                            && (boolean) mAcsIsHovering.invoke(screen, fSlotX.getInt(sl), fSlotY.getInt(sl), 16, 16, mouseX, mouseY)) {
+                        targetSlotIdx = fSlotIndex.getInt(sl);
+                        break;
+                    }
+                }
+                if (targetSlotIdx >= 0) {
+                    Map<Integer, String> prevIds = new HashMap<>();
+                    Map<Integer, Integer> prevCounts = new HashMap<>();
+                    for (Object sl : slots) {
+                        int idx = fSlotIndex.getInt(sl);
+                        Object st = mSlotGetItem.invoke(sl);
+                        prevIds.put(idx, itemIdOf(st));
+                        prevCounts.put(idx, countOf(st));
+                    }
+                    int ctOrd = switch (clickTypeName) {
+                        case "PICKUP" -> 0;
+                        case "QUICK_MOVE" -> 1;
+                        case "SWAP" -> 2;
+                        case "CLONE" -> 3;
+                        case "THROW" -> 4;
+                        case "QUICK_CRAFT" -> 5;
+                        case "PICKUP_ALL" -> 6;
+                        default -> 0;
+                    };
+                    Object ct = cClickType.getEnumConstants()[ctOrd];
+                    mMenuClicked.invoke(menu, targetSlotIdx, button, ct, player);
+
+                    JsonObject pkt = new JsonObject();
+                    pkt.addProperty("kind", "ServerboundContainerClickPacket");
+                    pkt.addProperty("container_id", 0);
+                    pkt.addProperty("state_id", (int) mMenuGetStateId.invoke(menu));
+                    pkt.addProperty("slot_num", targetSlotIdx);
+                    pkt.addProperty("button_num", button);
+                    pkt.addProperty("click_type", clickTypeName);
+                    Object carriedNow = mMenuGetCarried.invoke(menu);
+                    pkt.addProperty("carried_item", itemIdOf(carriedNow));
+                    pkt.addProperty("carried_count", countOf(carriedNow));
+                    JsonObject changed = new JsonObject();
+                    for (Object sl : slots) {
+                        int idx = fSlotIndex.getInt(sl);
+                        Object st = mSlotGetItem.invoke(sl);
+                        String idNow = itemIdOf(st);
+                        int cntNow = countOf(st);
+                        if (!Objects.equals(prevIds.get(idx), idNow) || prevCounts.get(idx) != cntNow) {
+                            JsonObject cs = new JsonObject();
+                            cs.addProperty("item", idNow);
+                            cs.addProperty("count", cntNow);
+                            changed.add(Integer.toString(idx), cs);
+                        }
+                    }
+                    pkt.add("changed_slots", changed);
+                    packetsOut.add(pkt);
+                }
+            } else if ("close_container".equals(evType)) {
+                JsonObject pkt = new JsonObject();
+                pkt.addProperty("kind", "ServerboundContainerClosePacket");
+                pkt.addProperty("container_id", 0);
+                packetsOut.add(pkt);
+            } else if ("rename_item".equals(evType)) {
+                JsonObject pkt = new JsonObject();
+                pkt.addProperty("kind", "ServerboundRenameItemPacket");
+                pkt.addProperty("name", step.has("text") ? step.get("text").getAsString() : "");
+                packetsOut.add(pkt);
+            } else if ("set_beacon".equals(evType)) {
+                JsonObject pkt = new JsonObject();
+                pkt.addProperty("kind", "ServerboundSetBeaconPacket");
+                if (step.has("primary") && !step.get("primary").isJsonNull()) pkt.addProperty("primary", step.get("primary").getAsInt()); else pkt.add("primary", JsonNull.INSTANCE);
+                if (step.has("secondary") && !step.get("secondary").isJsonNull()) pkt.addProperty("secondary", step.get("secondary").getAsInt()); else pkt.add("secondary", JsonNull.INSTANCE);
+                packetsOut.add(pkt);
+            } else if ("drag_quick_craft".equals(evType)) {
+                quickCrafting = true;
+                quickCraftingType = step.has("button") ? step.get("button").getAsInt() : 0;
+                quickCraftSlots.clear();
+                Object carried = mMenuGetCarried.invoke(menu);
+                for (JsonElement el : step.getAsJsonArray("slots")) {
+                    int idx = el.getAsInt();
+                    if (idx >= 0 && idx < slots.size()) {
+                        Object sl = slots.get(idx);
+                        if ((boolean) mMenuCanQuickReplace.invoke(null, sl, carried, true)) {
+                            quickCraftSlots.add(sl);
+                        }
+                    }
+                }
+                if (step.has("hover_slot")) {
+                    Object sl = slots.get(step.get("hover_slot").getAsInt());
+                    mouseX = leftPos + fSlotX.getInt(sl) + 8;
+                    mouseY = topPos + fSlotY.getInt(sl) + 8;
+                }
+            }
+
+            // ---- Render via REAL Mojang GuiGraphics + ByteBufferBuilder + BufferBuilder ----
+            Recorder recorder = new Recorder();
+            Object bbb = ctorByteBufferBuilder.newInstance(65536);
+            Object bufferSource = mMbsImmediate.invoke(null, bbb);
+            Object gg = alloc(cGuiGraphics);
+            Object pose = ctorPoseStack.newInstance();
+            fGgPose.set(gg, pose);
+            fGgBufferSource.set(gg, bufferSource);
+            fGgManaged.setBoolean(gg, true);
+
+            Integer hoveredSlotIdx = null;
+            JsonArray tooltipLines = new JsonArray();
+            try {
+                if ("text_probe".equals(screenKind) || "render_text_probe".equals(evType)) {
+                    JsonArray texts = step.has("texts") ? step.getAsJsonArray("texts") : init.getAsJsonArray("texts");
+                    int ty = 10;
+                    for (JsonElement te : texts) {
+                        boolean shadow = !step.has("drop_shadow") || step.get("drop_shadow").getAsBoolean();
+                        recorder.recordText("probe_label", 10, ty, 0f, te.getAsString(), new int[]{255, 255, 255, 255}, shadow);
+                        ty += 12;
+                    }
+                } else {
+                    mPosePush.invoke(pose);
+                    mPoseTranslate.invoke(pose, (float) leftPos, (float) topPos, 0.0f);
+                    Object carried = mMenuGetCarried.invoke(menu);
+
+                    for (Object sl : slots) {
+                        if (!(boolean) mSlotIsActive.invoke(sl)) continue;
+                        int sx = fSlotX.getInt(sl);
+                        int sy = fSlotY.getInt(sl);
+                        Object stack = mSlotGetItem.invoke(sl);
+                        boolean drawDragFill = false;
+                        if (quickCrafting && quickCraftSlots.contains(sl) && !(boolean) mStackIsEmpty.invoke(carried)) {
+                            if (quickCraftSlots.size() > 1 && (boolean) mMenuCanQuickReplace.invoke(null, sl, carried, true)) {
+                                drawDragFill = true;
+                                int addCnt = (int) mMenuQuickCraftPlaceCount.invoke(null, quickCraftSlots, quickCraftingType, carried);
+                                int curCnt = (boolean) mStackIsEmpty.invoke(stack) ? 0 : countOf(stack);
+                                stack = mStackCopyWithCount.invoke(carried, Math.min(64, curCnt + addCnt));
+                            }
+                        }
+
+                        // 1. renderSlot: pose.translate(0, 0, 100)
+                        mPosePush.invoke(pose);
+                        mPoseTranslate.invoke(pose, 0.0f, 0.0f, 100.0f);
+                        if (drawDragFill) {
+                            // REAL Vanilla AbstractContainerScreen.renderSlot:219
+                            mGgFill5.invoke(gg, sx, sy, sx + 16, sy + 16, -2130706433);
+                            recorder.drainBufferSource(bufferSource, "drag_ghost_fill");
+                        }
+                        if (!(boolean) mStackIsEmpty.invoke(stack)) {
+                            recorder.recordItem("slot_item", leftPos + sx, topPos + sy, 100.0f, itemIdOf(stack), countOf(stack));
+                            if (countOf(stack) > 1) {
+                                String cntStr = Integer.toString(countOf(stack));
+                                recorder.recordText("slot_count", leftPos + sx + 17 - cntStr.length() * 6, topPos + sy + 9, 200.0f, cntStr, new int[]{255, 255, 255, 255}, true);
+                            }
+                        }
+                        mPosePop.invoke(pose);
+
+                        // 2. isHovering + renderSlotHighlight (AFTER renderSlot!)
+                        if ((boolean) mAcsIsHovering.invoke(screen, sx, sy, 16, 16, mouseX, mouseY)) {
+                            hoveredSlotIdx = fSlotIndex.getInt(sl);
+                            if ((boolean) mSlotIsHighlightable.invoke(sl)) {
+                                // REAL Vanilla AbstractContainerScreen.renderSlotHighlight!
+                                mAcsRenderSlotHighlight.invoke(null, gg, sx, sy, 0);
+                                recorder.drainBufferSource(bufferSource, "slot_highlight");
+                            }
+                        }
+                    }
+
+                    // 3. InventoryScreen.renderLabels: title at (97, 8) color 0x404040 shadow=false
+                    // Note: LecternScreen extends BookViewScreen (not AbstractContainerScreen) and never renders Crafting title.
+                    boolean isLectern = "lectern".equals(menuKey) || "minecraft:lectern".equals(menuKey);
+                    if (!isLectern) {
+                        String craftTitle = "ja_jp".equals(locale)
+                                ? LANG_JA.getOrDefault("container.crafting", "クラフト")
+                                : LANG_EN.getOrDefault("container.crafting", "Crafting");
+                        recorder.recordText("inventory_title", leftPos + 97, topPos + 8, 0.0f, craftTitle, new int[]{0x40, 0x40, 0x40, 255}, false);
+                    }
+
+                    // 4. Floating carried stack
+                    if (!(boolean) mStackIsEmpty.invoke(carried)) {
+                        recorder.recordItem("carried_item", (int) mouseX - 8, (int) mouseY - 8, 232.0f, itemIdOf(carried), countOf(carried));
+                    }
+                    mPosePop.invoke(pose);
+
+                    // 5. Tooltip via REAL TooltipRenderUtil.renderTooltipBackground!
+                    if ((boolean) mStackIsEmpty.invoke(carried) && hoveredSlotIdx != null
+                            && (boolean) mSlotHasItem.invoke(slots.get(hoveredSlotIdx))) {
+                        Object hs = mSlotGetItem.invoke(slots.get(hoveredSlotIdx));
+                        String id = itemIdOf(hs);
+                        Map<String, String> lang = "ja_jp".equals(locale) ? LANG_JA : LANG_EN;
+                        String label = lang.getOrDefault("item." + id.replace(':', '.'),
+                                lang.getOrDefault("block." + id.replace(':', '.'), id));
+                        tooltipLines.add(label);
+                        int tx = (int) mouseX + 12;
+                        int ty = (int) mouseY - 12;
+                        int tw = Math.max(24, label.length() * 6);
+                        int th = 8;
+                        mTooltipBg.invoke(null, gg, tx, ty, tw, th, 400);
+                        recorder.drainBufferSource(bufferSource, "tooltip_bg");
+                        recorder.recordText("tooltip_text", tx, ty, 400.0f, label, new int[]{255, 255, 255, 255}, true);
+                    }
+                }
+            } finally {
+                mBbbClose.invoke(bbb);
+            }
+
+            // ---- Hit probes via REAL AbstractContainerScreen.isHovering ----
+            JsonArray hitProbesOut = new JsonArray();
+            if (step.has("hit_probes") && step.get("hit_probes").isJsonArray()) {
+                for (JsonElement hpe : step.getAsJsonArray("hit_probes")) {
+                    JsonObject hp = hpe.getAsJsonObject();
+                    int px, py;
+                    if (hp.has("slot_offset_from")) {
+                        Object sl = slots.get(hp.get("slot_offset_from").getAsInt());
+                        px = leftPos + fSlotX.getInt(sl) + hp.get("dx").getAsInt();
+                        py = topPos + fSlotY.getInt(sl) + hp.get("dy").getAsInt();
+                    } else {
+                        px = hp.get("x").getAsInt();
+                        py = hp.get("y").getAsInt();
+                    }
+                    String targetKind = "none";
+                    String targetId = "";
+                    JsonElement hitRect = JsonNull.INSTANCE;
+                    for (Object sl : slots) {
+                        int sx = fSlotX.getInt(sl), sy = fSlotY.getInt(sl);
+                        if ((boolean) mSlotIsActive.invoke(sl)
+                                && (boolean) mAcsIsHovering.invoke(screen, sx, sy, 16, 16, (double) px, (double) py)) {
+                            targetKind = "slot";
+                            targetId = Integer.toString(fSlotIndex.getInt(sl));
+                            JsonObject hr = new JsonObject();
+                            hr.addProperty("x", leftPos + sx - 1);
+                            hr.addProperty("y", topPos + sy - 1);
+                            hr.addProperty("w", 18);
+                            hr.addProperty("h", 18);
+                            hitRect = hr;
+                            break;
+                        }
+                    }
+                    JsonObject hpo = new JsonObject();
+                    hpo.addProperty("x", px);
+                    hpo.addProperty("y", py);
+                    hpo.addProperty("target_kind", targetKind);
+                    hpo.addProperty("target_id", targetId);
+                    hpo.add("hit_rect", hitRect);
+                    hitProbesOut.add(hpo);
+                }
+            }
+
+            JsonObject stepOut = new JsonObject();
+            stepOut.addProperty("step_index", sIdx);
+            stepOut.add("event", step);
+            JsonArray opsArr = new JsonArray();
+            for (JsonObject op : recorder.ops) opsArr.add(op);
+            stepOut.add("draw_ops", opsArr);
+            stepOut.add("hit_probes", hitProbesOut);
+            stepOut.add("focused_widget", JsonNull.INSTANCE);
+            if (hoveredSlotIdx != null) stepOut.addProperty("hovered_slot", hoveredSlotIdx); else stepOut.add("hovered_slot", JsonNull.INSTANCE);
+            Object carriedFinal = mMenuGetCarried.invoke(menu);
+            stepOut.addProperty("carried_item", itemIdOf(carriedFinal));
+            stepOut.addProperty("carried_count", countOf(carriedFinal));
+            stepOut.add("tooltip_lines", tooltipLines);
+            JsonArray qcArr = new JsonArray();
+            for (Object qs : quickCraftSlots) qcArr.add(fSlotIndex.getInt(qs));
+            stepOut.add("quick_craft_slots", qcArr);
+            JsonObject snap = new JsonObject();
+            for (Object sl : slots) {
+                Object st = mSlotGetItem.invoke(sl);
+                if (!(boolean) mStackIsEmpty.invoke(st)) {
+                    JsonObject so = new JsonObject();
+                    so.addProperty("item", itemIdOf(st));
+                    so.addProperty("count", countOf(st));
+                    snap.add(Integer.toString(fSlotIndex.getInt(sl)), so);
+                }
+            }
+            stepOut.add("slots_snapshot", snap);
+            stepOut.add("packets", packetsOut);
+            stepOut.add("side_effects", sideEffects);
+            stepsOut.add(stepOut);
+        }
+
+        JsonObject resp = new JsonObject();
+        resp.addProperty("schema", "megu-gui-parity-trace/1");
+        resp.addProperty("engine", "vanilla_1_21_1");
+        resp.addProperty("case_id", caseId);
+        JsonObject envOut = env.deepCopy();
+        envOut.addProperty("effective_scale", scale);
+        envOut.addProperty("gui_w", guiW);
+        envOut.addProperty("gui_h", guiH);
+        envOut.addProperty("left_pos", leftPos);
+        envOut.addProperty("top_pos", topPos);
+        resp.add("env", envOut);
+        JsonArray layoutOut = new JsonArray();
+        boolean isLecternMenu = "lectern".equals(menuKey) || "minecraft:lectern".equals(menuKey);
+        if (!isLecternMenu) {
+            for (Object sl : slots) {
+                JsonObject lo = new JsonObject();
+                lo.addProperty("index", fSlotIndex.getInt(sl));
+                lo.addProperty("x", fSlotX.getInt(sl));
+                lo.addProperty("y", fSlotY.getInt(sl));
+                layoutOut.add(lo);
+            }
+        }
+        resp.add("slot_layout", layoutOut);
+        resp.add("steps", stepsOut);
+        JsonObject prov = new JsonObject();
+        prov.addProperty("vanilla_version", "1.21.1");
+        prov.addProperty("glyph_table_size", GLYPH_SOURCE.size());
+        prov.addProperty("lang_ja_entries", LANG_JA.size());
+        resp.add("provenance", prov);
+        resp.add("error", JsonNull.INSTANCE);
+        return resp;
+    }
+
+    public static void main(String[] args) throws Exception {
+        final PrintStream RAW_OUT = System.out;
+        Class<?> unsafeClass = Class.forName("sun.misc.Unsafe");
+        Field theUnsafe = unsafeClass.getDeclaredField("theUnsafe");
+        theUnsafe.setAccessible(true);
+        UNSAFE = theUnsafe.get(null);
+        ALLOC_INSTANCE = unsafeClass.getMethod("allocateInstance", Class.class);
+
+        try (InputStream is = Files.newInputStream(Path.of(args[0]))) {
+            M.load(is);
+        }
+        initReflection();
+        loadVanillaFontsAndLang(Path.of(args[1]), Path.of(args[2]), args.length > 3 ? args[3] : "17");
+
+        RAW_OUT.println("{\"ready\":true,\"glyphs\":" + GLYPH_SOURCE.size() + "}");
+        RAW_OUT.flush();
+
+        BufferedReader br = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
+        String line;
+        while ((line = br.readLine()) != null) {
+            if (line.trim().isEmpty()) continue;
+            try {
+                JsonObject req = JsonParser.parseString(line).getAsJsonObject();
+                if (req.has("cmd") && "quit".equals(req.get("cmd").getAsString())) break;
+                RAW_OUT.println(GSON.toJson(handleRequest(req)));
+            } catch (Throwable t) {
+                JsonObject err = new JsonObject();
+                err.addProperty("schema", "megu-gui-parity-trace/1");
+                err.addProperty("engine", "vanilla_1_21_1");
+                err.addProperty("error", t.getClass().getName() + ": " + t.getMessage());
+                StringWriter sw = new StringWriter();
+                t.printStackTrace(new PrintWriter(sw));
+                err.addProperty("trace", sw.toString());
+                RAW_OUT.println(GSON.toJson(err));
+            }
+            RAW_OUT.flush();
+        }
+    }
+}

@@ -6,6 +6,14 @@ from typing import Sequence
 
 from .autofix import compute_test_map, run_fix, run_ship
 from .cargo_ops import run_cargo_check, run_cargo_test, run_client_qa, run_survival_qa
+from .edit_ops import run_bundle_cli, run_ctx_cli, run_patch_cli, run_sig_cli, run_status_cli
+from .quota_ops import (
+    run_checkpoint_cli,
+    run_commit_buckets_cli,
+    run_resume_cli,
+    run_rust_fill_cli,
+    run_verify_cli,
+)
 from .extract_v2 import format_preflight_report, preflight_extract
 from .gate import detect_changed_files, run_gate, run_preflight
 from .index import compute_extract_plan, load_or_update_index, locate_symbols, slice_target
@@ -126,10 +134,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_ref.add_argument("--cargo-cmd", default="cargo check --profile dev-fast --bin megu")
     p_ref.add_argument("--apply", action="store_true")
 
-    p_perf = sub.add_parser("perf", help="2-core low-spec benchmark & regression ratchet (client/server/worldgen)")
+    p_perf = sub.add_parser("perf", help="Benchmarks, live client+server telemetry, and perf/heaptrack profiling")
     p_perf.add_argument("--client", action="store_true")
     p_perf.add_argument("--server", action="store_true")
     p_perf.add_argument("--worldgen", action="store_true")
+    p_perf.add_argument("--live", action="store_true", help="Run live client+server capture via MEGU_PERF_CSV")
+    p_perf.add_argument("--perf", action="store_true", help="With --live: attach Linux perf record and print top hotspots")
+    p_perf.add_argument("--heaptrack", action="store_true", help="With --live: run client under heaptrack and print top allocators")
+    p_perf.add_argument("--duration", type=int, default=22, help="With --live: capture duration in seconds (default: 22)")
+    p_perf.add_argument("--build", action="store_true", help="With --live: rebuild megu + megu-client-gpu before running")
+    p_perf.add_argument("--save-baseline", default=None, help="With --live: save JSON summary to path")
+    p_perf.add_argument("--compare", default=None, help="With --live: compare against saved JSON summary")
     p_perf.add_argument("--all", action="store_true")
     p_perf.add_argument("--check", action="store_true", help="Fail if any metric exceeds tools/perf_baselines.json")
     p_perf.add_argument("--profile", default="dev-fast")
@@ -152,6 +167,86 @@ def build_parser() -> argparse.ArgumentParser:
     p_px.add_argument("--limit", type=int, default=8)
     p_px.add_argument("--json", action="store_true")
     p_px.add_argument("--strict-debt", action="store_true", help="Exit non-zero if any debt_markers exist")
+
+    p_pat = sub.add_parser("patch", help="Atomic multi-file / symbol-scoped low-quota editor with hints, stash/resume & --check")
+    p_pat.add_argument("--spec", default=None, help="JSON patch spec file (else reads stdin)")
+    p_pat.add_argument("--file", default=None, help="Single-file quick replace target")
+    p_pat.add_argument("--find", default=None, help="Exact string to find (with --file)")
+    p_pat.add_argument("--replace", default="", help="Replacement string (with --file)")
+    p_pat.add_argument("--all", dest="all_matches", action="store_true", help="Replace all occurrences")
+    p_pat.add_argument("--fix-op", type=int, default=None, help="Replace only op[IDX] in stashed failed batch and re-apply")
+    p_pat.add_argument("--resume", action="store_true", help="Re-apply stashed batch from /data/tmp/megu-patch-stash.json")
+    p_pat.add_argument("--check", nargs="*", default=None, help="Run cargo check JSON on crate(s) right after patch + attach def spans on error")
+    p_pat.add_argument("--dry-run", action="store_true")
+    p_pat.add_argument("--no-check", action="store_true", help="Skip syntax check")
+    p_pat.add_argument("--diff", action="store_true", help="Print compact unified diff")
+
+    p_sig = sub.add_parser("sig", help="1-line-per-symbol signature & JSON schema introspector (.rs/.py/.java/.json)")
+    p_sig.add_argument("target", help="File, directory, or dotted Python module path")
+    p_sig.add_argument("--grep", default=None, help="Filter output lines by regex")
+    p_sig.add_argument("--max-lines", type=int, default=80)
+
+    p_bnd = sub.add_parser("bundle", help="Fair-budgeted multi-item context packer (never truncates)")
+    p_bnd.add_argument("items", nargs="*", help="file:s-e | file:sym | sig:path | vanilla:Cls.m | grep:pat@dir")
+    p_bnd.add_argument("--max-lines", type=int, default=140)
+
+    p_rf = sub.add_parser("rust-fill", help="rustc-JSON driven mechanical filler for E0004 (match arms) and E0063 (struct fields)")
+    p_rf.add_argument("--crates", nargs="*", help="Crate(s) to check")
+    p_rf.add_argument("--profile", choices=["dev-iter", "dev-fast"], default="dev-iter")
+    p_rf.add_argument("--all-targets", action="store_true")
+    p_rf.add_argument("--match-arm", default=None, help="Arm to insert for E0004, e.g. 'UiCommand::FillGradient { .. } => {}'")
+    p_rf.add_argument("--missing-field", default=None, help="Field init to insert for E0063, e.g. 'layer: UiRenderLayer::Gui'")
+    p_rf.add_argument("--rustc-json", default=None, help="Read rustc JSON diagnostics from file instead of invoking cargo")
+    p_rf.add_argument("--apply", action="store_true", help="Write edits (default is dry-run)")
+    p_rf.add_argument("--recheck", action="store_true", help="Re-run cargo check after --apply")
+
+    p_ver = sub.add_parser("verify", help="One-shot sequential area verification (PASS = <=8 lines)")
+    p_ver.add_argument("--area", choices=["gui", "ui", "gpu", "playability", "all"], default="gui")
+    p_ver.add_argument("--profile", choices=["dev-iter", "dev-fast"], default="dev-iter")
+    p_ver.add_argument("--fuzz-iters", type=int, default=60)
+
+    p_ck = sub.add_parser("checkpoint", help="Save compact compaction-proof session state to .megu-index/checkpoint.json")
+    p_ck.add_argument("--goal", default=None)
+    p_ck.add_argument("--note", action="append", default=None)
+    p_ck.add_argument("--next", dest="next_steps", nargs="*", default=None)
+    p_ck.add_argument("--pin", action="append", default=None, help="Pin compact signatures of file/module")
+    p_ck.add_argument("--clear", action="store_true")
+
+    p_res = sub.add_parser("resume", help="Print <=35-line (<500 token) session restoration briefing")
+    p_res.add_argument("--json", action="store_true")
+
+    p_cb = sub.add_parser("commit-buckets", help="Plan or locally DCO-commit dirty files in clean logical buckets (never pushes)")
+    p_cb.add_argument("--apply", action="store_true", help="Create local DCO commits (default is dry-run plan)")
+    p_cb.add_argument("--only", nargs="*", default=None, help="Limit to specific bucket name(s)")
+
+    p_ctx = sub.add_parser("ctx", help="One-shot budgeted context bundle (Rust slices, Vanilla refs, grep)")
+    p_ctx.add_argument("targets", nargs="*", help="<file>:<symbol> or <file>:<start>-<end>")
+    p_ctx.add_argument("--vanilla", action="append", help="Vanilla 1.21.1 ref (<Class> or <Class>.<Method>)")
+    p_ctx.add_argument("--grep", default=None, help="Regex pattern via git grep")
+    p_ctx.add_argument("--in", dest="grep_in", default=None, help="Directory scope for --grep")
+    p_ctx.add_argument("--max-lines", type=int, default=120)
+
+    p_st = sub.add_parser("status", help="Compact <=15-line git status summary grouped by crate/area")
+    p_st.add_argument("--area", default=None, help="Filter to one directory/crate prefix")
+    p_st.add_argument("--groups", action="store_true", help="Bucket uncommitted files into logical commit groups")
+
+    p_gp = sub.add_parser("gui-parity", help="3-Tier Warm Vanilla 1.21.1 GUI differential parity engine (ledger, diff, mutate, fuzz, triage, compare, pixel, bug-bundle, probe-pixel)")
+    p_gp.add_argument("action", choices=["ledger", "diff", "mutate", "fuzz", "all", "triage", "compare", "pixel", "bug-bundle", "probe-pixel"])
+    p_gp.add_argument("--suite", default="all", help="Scenario suite: required | pairwise | boundary | menus | screens | all")
+    p_gp.add_argument("--refresh-vanilla", action="store_true")
+    p_gp.add_argument("--megu-png", default=None)
+    p_gp.add_argument("--target", default=None)
+    p_gp.add_argument("--case", default=None)
+    p_gp.add_argument("--slot", type=int, default=None)
+    p_gp.add_argument("--rect", default=None)
+    p_gp.add_argument("--max-lines", type=int, default=110)
+    p_gp.add_argument("--fuzz-iters", type=int, default=60)
+    p_gp.add_argument("--seed", type=int, default=20261231)
+    p_gp.add_argument("--report", default="/data/tmp/megu-gui-parity-report.json")
+    p_gp.add_argument("--baseline", default=None)
+    p_gp.add_argument("--json", action="store_true")
+    p_gp.add_argument("--strict", action="store_true")
+    p_gp.add_argument("--out", default=None, help="Write full JSON report & Coverage Ledger to path")
     return ap
 
 
@@ -296,7 +391,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0 if report.get("exists") else 1
         return run_refactor(args)
     if sc == "perf":
-        if not (args.client or args.server or args.worldgen or args.all):
+        if not (args.client or args.server or args.worldgen or args.live or args.all):
             args.all = True
         return run_perf(args)
     if sc == "oracle":
@@ -312,4 +407,51 @@ def main(argv: Sequence[str] | None = None) -> int:
             as_json=args.json,
             strict_debt=args.strict_debt,
         )
+    if sc == "patch":
+        return run_patch_cli(args)
+    if sc == "sig":
+        return run_sig_cli(args)
+    if sc == "bundle":
+        return run_bundle_cli(args)
+    if sc == "rust-fill":
+        return run_rust_fill_cli(args)
+    if sc == "verify":
+        return run_verify_cli(args)
+    if sc == "checkpoint":
+        return run_checkpoint_cli(args)
+    if sc == "resume":
+        return run_resume_cli(args)
+    if sc == "commit-buckets":
+        return run_commit_buckets_cli(args)
+    if sc == "ctx":
+        return run_ctx_cli(args)
+    if sc == "status":
+        return run_status_cli(args)
+    if sc == "gui-parity":
+        import subprocess
+        import sys
+        from pathlib import Path
+        script = Path(__file__).resolve().parent.parent / "gui_parity" / "runner.py"
+        cmd = [sys.executable, str(script), args.action, "--suite", args.suite, "--fuzz-iters", str(args.fuzz_iters), "--seed", str(args.seed), "--report", args.report, "--max-lines", str(args.max_lines)]
+        if args.baseline:
+            cmd.extend(["--baseline", args.baseline])
+        if args.json:
+            cmd.append("--json")
+        if args.strict:
+            cmd.append("--strict")
+        if getattr(args, "refresh_vanilla", False):
+            cmd.append("--refresh-vanilla")
+        if getattr(args, "megu_png", None):
+            cmd.extend(["--megu-png", args.megu_png])
+        if getattr(args, "target", None):
+            cmd.extend(["--target", args.target])
+        if getattr(args, "case", None):
+            cmd.extend(["--case", args.case])
+        if getattr(args, "slot", None) is not None:
+            cmd.extend(["--slot", str(args.slot)])
+        if getattr(args, "rect", None):
+            cmd.extend(["--rect", args.rect])
+        if args.out:
+            cmd.extend(["--out", args.out])
+        return subprocess.run(cmd, check=False).returncode
     return 1

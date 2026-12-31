@@ -70,21 +70,23 @@ def _iter_prod_lines(text: str) -> list[tuple[int, str]]:
 
 
 def _world_rs_handled_events(root: Path) -> set[str]:
-    """Collect PlayEvent variants that have at least one non-empty handler arm in world.rs."""
-    world_rs = root / "client-app" / "src" / "world.rs"
-    if not world_rs.is_file():
-        return set()
+    """Collect PlayEvent variants that have at least one non-empty handler arm in world.rs or sim.rs."""
     handled: set[str] = set()
-    text = world_rs.read_text(encoding="utf-8", errors="ignore")
-    for _, raw in _iter_prod_lines(text):
-        code = strip_line_comment(raw)
-        m = RE_PLAY_EVENT_ARM.search(code)
-        if not m:
+    # Match single-line or multi-line `PlayEvent::Variant ... => <non-empty body>`
+    arm_re = re.compile(r"PlayEvent::([A-Z][A-Za-z0-9_]*)\b[^=]*=>\s*([^\n]+)")
+    for rel in ("client-app/src/world.rs", "client-app/src/sim.rs"):
+        p = root / rel
+        if not p.is_file():
             continue
-        variant = m.group(1)
-        rhs = m.group(3).strip().rstrip(",").strip()
-        if rhs not in ("{}", "()", "continue"):
-            handled.add(variant)
+        text = p.read_text(encoding="utf-8", errors="ignore")
+        # Strip #[cfg(test)] tail for prod accuracy
+        prod_lines = [strip_line_comment(raw) for _, raw in _iter_prod_lines(text)]
+        prod_text = "\n".join(prod_lines)
+        for m in arm_re.finditer(prod_text):
+            variant = m.group(1)
+            rhs = m.group(2).strip().rstrip(",").strip()
+            if rhs not in ("{}", "()", "continue"):
+                handled.add(variant)
     return handled
 
 
@@ -158,7 +160,8 @@ def scan_playability(
                     m_noop = RE_PLAY_EVENT_NOOP.search(code)
                     if m_noop:
                         variant = m_noop.group(1)
-                        if variant not in handled_in_world:
+                        # `PlayEvent::Other` is the catch-all wrapper for packets already logged upstream via `S2cUnmodeled`.
+                        if variant != "Other" and variant not in handled_in_world:
                             silent_play_event_noops.append(
                                 {
                                     "file": rel,

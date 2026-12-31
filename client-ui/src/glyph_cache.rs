@@ -70,6 +70,31 @@ pub(crate) fn font_revision() -> u64 {
     FONT_REVISION.load(Ordering::Acquire)
 }
 
+/// Diagnostic probe for parity testing: returns `(source_name, advance_px, missing)`
+/// for a single codepoint through the exact production [`ResolvedGlyphTable`] path.
+pub fn probe_glyph_resolution(c: char) -> (&'static str, u32, bool) {
+    if c == ' ' {
+        return ("space", 4, false);
+    }
+    let table = snapshot();
+    let g = table.glyph(c);
+    match g.source {
+        GlyphSource::Baked => ("bitmap", g.advance, false),
+        GlyphSource::Ascii => ("bitmap", g.advance, false),
+        GlyphSource::Unifont => ("unihex", g.advance, false),
+        GlyphSource::Missing => ("missing", g.advance, true),
+        GlyphSource::Builtin => {
+            if c.is_ascii() && (0x20..=0x7E).contains(&(c as u32)) {
+                ("builtin", g.advance, false)
+            } else if crate::font_cjk::lookup_extra(c).is_some() {
+                ("builtin_cjk", g.advance, false)
+            } else {
+                ("missing", g.advance, true)
+            }
+        }
+    }
+}
+
 /// `splitmix64` — the deterministic mixer standing in for Vanilla's
 /// `RandomSource` in [`ResolvedGlyphTable::obfuscated`]. Chosen for being
 /// allocation-free, stateless and platform-stable, so a `§k` test can pin its
