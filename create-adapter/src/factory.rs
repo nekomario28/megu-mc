@@ -464,7 +464,9 @@ impl CreateFactory {
             self.connect_kinetic_edge(home, pos, neighbor_pos, ratio);
         }
 
-        let placed_diffs = self.reconcile_stress_and_diffs(&BTreeSet::from([home]));
+        let affected = self.kinetic_component_members(pos);
+        let placed_diffs =
+            self.reconcile_stress_and_diffs_scoped(&BTreeSet::from([home]), Some(&affected));
         if removed_diffs.is_empty() {
             return placed_diffs;
         }
@@ -528,7 +530,8 @@ impl CreateFactory {
             homes.insert(home);
         }
 
-        self.reconcile_stress_and_diffs(&homes)
+        let affected: Vec<DimBlockPos> = walked.into_iter().collect();
+        self.reconcile_stress_and_diffs_scoped(&homes, Some(&affected))
     }
 
     /// Cycle a block's rotation property (Create wrench action) and update
@@ -1253,65 +1256,58 @@ impl CreateFactory {
     }
 
     /// Reconcile RPM-scaled Create stress loads (`|RPM| * stress_impact`) for
-    /// every node homed in one of `homes` and return UpdateTag diffs for the
-    /// nodes whose solved state changed.
-    fn reconcile_stress_and_diffs(&mut self, homes: &BTreeSet<RegionKey>) -> Vec<KineticUpdateTag> {
-        // `mem::take` the scratch vecs so the collection borrows don't
-        // overlap the `self` field borrows below; both go back at the end
-        // with their capacity intact for the next reconcile.
+    /// `homes` (optionally scoped to `only_members`) and return UpdateTag diffs.
+    fn reconcile_stress_and_diffs_scoped(
+        &mut self,
+        homes: &BTreeSet<RegionKey>,
+        only_members: Option<&[DimBlockPos]>,
+    ) -> Vec<KineticUpdateTag> {
         let mut region_nodes = std::mem::take(&mut self.reconcile_nodes);
         let mut nominal_rpms = std::mem::take(&mut self.reconcile_rpms);
         let mut diffs = Vec::new();
 
         for &home in homes {
             region_nodes.clear_bounded(RECONCILE_SCRATCH_RETAIN);
-            // `nodes_by_region` is a `BTreeSet`, so this snapshot is already in
-            // deterministic position order.
-            region_nodes.extend(
-                self.nodes_by_region
-                    .get(&home)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|pos| self.kinetics.get(pos).map(|placed| (*pos, *placed))),
-            );
-
+            // Scoped edits touch only affected component(s) (`O(|C|)`), skipping unrelated networks.
+            if let Some(members) = only_members {
+                region_nodes.extend(members.iter().filter_map(|pos| {
+                    self.kinetics.get(pos).filter(|p| p.home == home).map(|p| (*pos, *p))
+                }));
+            } else {
+                region_nodes.extend(
+                    self.nodes_by_region
+                        .get(&home)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|pos| self.kinetics.get(pos).map(|p| (*pos, *p))),
+                );
+            }
             nominal_rpms.clear_bounded(RECONCILE_SCRATCH_RETAIN);
 
             if let Some(region) = self.scheduler.region_mut_if_present(home) {
-                // Pass 1: clear consumer loads so KineticGraph computes exact
-                // kinematic RPMs even when a component was previously overstressed.
-                for &(_, placed) in region_nodes.iter() {
-                    if !matches!(placed.role, CreateBlockRole::Generator { .. }) {
-                        let _ = region
-                            .kinetic
-                            .update_node(placed.id, kinetic_node_input(placed, 0.0));
-                    }
-                }
-                // Snapshot nominal kinematic RPMs before applying RPM-scaled
-                // loads. The unclamped solution is also the destructive
-                // over-speed check: vanilla `RotationPropagator` breaks any
-                // block whose propagated speed exceeds ±256 RPM.
+                // Pass 1: batch-clear consumer loads (1 solve per dirty component, O(|C|)).
+                let _ = region.kinetic.update_nodes_batch(
+                    region_nodes
+                        .iter()
+                        .filter(|&&(_, p)| !matches!(p.role, CreateBlockRole::Generator { .. }))
+                        .map(|&(_, p)| (p.id, kinetic_node_input(p, 0.0))),
+                );
                 for &(pos, placed) in region_nodes.iter() {
                     let Some(raw) = region.kinetic.solution(placed.id) else {
                         continue;
                     };
-                    if raw.status == NetworkStatus::Running
-                        && raw.speed.abs() > CREATE_MAX_ROTATION_RPM
-                    {
+                    if raw.status == NetworkStatus::Running && raw.speed.abs() > CREATE_MAX_ROTATION_RPM {
                         self.oversped_nodes.insert(pos);
                     }
-                    let rpm = clamp_create_solution(raw).speed.abs();
-                    nominal_rpms.push((placed, rpm));
+                    nominal_rpms.push((placed, clamp_create_solution(raw).speed.abs()));
                 }
-                // Pass 2: apply exact `stress_impact * |nominal_rpm|` to consumers
-                // so Running vs Overstressed is deterministic and oscillation-free.
-                for &(placed, rpm) in nominal_rpms.iter() {
-                    if !matches!(placed.role, CreateBlockRole::Generator { .. }) {
-                        let _ = region
-                            .kinetic
-                            .update_node(placed.id, kinetic_node_input(placed, rpm));
-                    }
-                }
+                // Pass 2: batch-apply exact `stress_impact * |nominal_rpm|` to consumers.
+                let _ = region.kinetic.update_nodes_batch(
+                    nominal_rpms
+                        .iter()
+                        .filter(|&&(p, _)| !matches!(p.role, CreateBlockRole::Generator { .. }))
+                        .map(|&(p, rpm)| (p.id, kinetic_node_input(p, rpm))),
+                );
             }
 
             for &(pos, placed) in region_nodes.iter() {

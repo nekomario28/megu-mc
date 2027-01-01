@@ -25,6 +25,7 @@ pub mod contraption_adapter;
 pub mod create_compat;
 pub mod data_loader;
 pub mod factory;
+pub mod gpu_instance_arena;
 pub mod neoforge_wire;
 pub mod offload_bridge;
 pub mod orbital;

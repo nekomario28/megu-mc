@@ -111,6 +111,33 @@ impl KineticGraph {
         Ok(self.solve(root))
     }
 
+    /// Update many nodes' inputs and solve each touched connected component
+    /// once instead of once per node (`O(|Component|)` vs `O(|Component|^2)`).
+    pub fn update_nodes_batch(
+        &mut self,
+        updates: impl IntoIterator<Item = (u32, KineticNode)>,
+    ) -> Result<usize, GraphError> {
+        let mut dirty_roots: Vec<u32> = Vec::new();
+        for (id, input) in updates {
+            validate(id, input)?;
+            let node = self.nodes.get_mut(&id).ok_or(GraphError::MissingNode(id))?;
+            if node.input == input {
+                continue;
+            }
+            node.input = input;
+            let root = node.solution.component;
+            if !dirty_roots.contains(&root) {
+                dirty_roots.push(root);
+            }
+        }
+        dirty_roots.sort_unstable();
+        let mut visited = 0usize;
+        for root in dirty_roots {
+            visited += self.solve(root);
+        }
+        Ok(visited)
+    }
+
     /// Connect two nodes with `speed[b] = speed[a] * ratio`. A negative ratio
     /// inverts rotation. Return the number of nodes visited in the merged component.
     pub fn connect(&mut self, a: u32, b: u32, ratio: f64) -> Result<usize, GraphError> {
