@@ -69,6 +69,12 @@ impl LiveSession {
             .is_registered(SEAMLESS_PORTAL_CHANNEL)
     }
 
+    /// `true` when the connected server negotiated opt-in `MGP2` (`megu:chunk_diff_v2`).
+    pub fn server_supports_mgp2(&self) -> bool {
+        self.custom_payload_inbox
+            .is_registered(megu_proto::mgp2_negotiation::MGP2_CHANNEL_CHUNK_DIFF)
+    }
+
     /// Every `megu:` channel the server registered, in id order — the
     /// capability list the settings screen shows.
     ///
@@ -94,9 +100,36 @@ impl LiveSession {
             payload.extend_from_slice(channel.as_bytes());
             payload.push(0);
         }
+        let mgp2_opt_in = std::env::var("MEGU_MGP2")
+            .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "on"))
+            .unwrap_or(false);
+        if mgp2_opt_in {
+            for ch in megu_proto::mgp2_negotiation::MGP2_ALL_CHANNELS {
+                payload.extend_from_slice(ch.as_bytes());
+                payload.push(0);
+            }
+        }
         let _ = self.send_cmd(WorkerCommand::SendCustomPayload {
             channel: CHANNEL_MINECRAFT_REGISTER.to_owned(),
             payload,
         });
+        if mgp2_opt_in {
+            self.send_mgp2_hello([0u8; 8]);
+        }
+    }
+
+    /// Send an opt-in `MGP2` capability hello (`WireEnvelope`) on `megu:chunk_diff_v2`.
+    pub fn send_mgp2_hello(&self, worldgen_epoch_hash: [u8; 8]) -> bool {
+        let Ok(hello) = megu_proto::mgp2_negotiation::encode_mgp2_hello(
+            megu_proto::mgp2_negotiation::MGP2_HELLO_SPEC.schema_version,
+            megu_proto::mgp2_negotiation::Mgp2Features::ALL,
+            worldgen_epoch_hash,
+        ) else {
+            return false;
+        };
+        self.send_cmd(WorkerCommand::SendCustomPayload {
+            channel: megu_proto::mgp2_negotiation::MGP2_CHANNEL_CHUNK_DIFF.to_owned(),
+            payload: hello,
+        })
     }
 }

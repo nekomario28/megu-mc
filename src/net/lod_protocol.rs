@@ -315,6 +315,7 @@ pub(crate) fn client_megu_channels_forget(eid: i32) {
     client_megu_channels()
         .lock_unpoison()
         .remove(&eid);
+    mgp2_session_forget(eid);
 }
 
 /// Record every `megu:*` channel a `minecraft:register` payload names. The set
@@ -481,6 +482,7 @@ pub(crate) fn custom_payload_c2s(client: &Client, body: &[u8]) {
             // second is the LOD echo contract.
             client_megu_channels_register(client.eid, payload);
             lod_v1_register(client, payload);
+            mgp2_on_register(client, payload);
         }
         "minecraft:unregister" => {
             client_megu_channels_unregister(client.eid, payload);
@@ -489,10 +491,15 @@ pub(crate) fn custom_payload_c2s(client: &Client, body: &[u8]) {
         LOD_V1_CHANNEL => lod_v1_request(client, payload),
         megu_proto::claims_wire::CHANNEL_MEGU_CLAIMS_V1 => handle_claims_c2s(client, payload),
         SEAMLESS_PORTAL_CHANNEL => seamless_portal_c2s(client, payload),
-        // `megu:chunk_hash_sync_v1` (`CKH1`) is decoded here in every build, so a
-        // default server answers a malformed frame with a counted rejection
-        // instead of leaving the channel to the feature-gated mod runtime.
-        megu_proto::chunk_hash_sync::CHUNK_HASH_SYNC_CHANNEL => chunk_hash_c2s(client, payload),
+        megu_proto::mgp2_negotiation::MGP2_CHANNEL_CHUNK_DIFF => mgp2_hello_c2s(client, payload),
+        // `megu:chunk_hash_sync_v1` (`CKH1`): when the peer negotiated opt-in
+        // `MGP2`, reconcile hashes and emit compact `ServerChunkMatch`/`Delta`;
+        // otherwise keep the counted Vanilla-fallback diagnostic.
+        megu_proto::chunk_hash_sync::CHUNK_HASH_SYNC_CHANNEL => {
+            if !mgp2_try_handle_ckh1_c2s(client, payload) {
+                chunk_hash_c2s(client, payload);
+            }
+        }
         _ => {
             if channel.starts_with("minecraft:") {
                 return;

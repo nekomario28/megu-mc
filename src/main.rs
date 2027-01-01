@@ -137,6 +137,7 @@ include!("gameplay/player_mechanisms.rs");
 include!("world/world_mechanisms.rs");
 #[path = "persistence/player_save_state.rs"] mod player_save_state; use player_save_state::*;
 #[path = "persistence/save_service.rs"] mod save_service; use save_service::*;
+#[path = "persistence/delta_save.rs"] mod delta_save; use delta_save::*;
 #[path = "persistence/chunk_residency.rs"] mod chunk_residency; use chunk_residency::*;
 include!("commands/commands_core.rs");
 #[path = "commands/commands_execute.rs"] mod commands_execute; use commands_execute::*;
@@ -153,6 +154,7 @@ include!("play_protocol.rs");
 #[path = "entities/entity_synched_data.rs"] mod entity_synched_data; use entity_synched_data::*;
 #[path = "entities/entity_sounds.rs"] mod entity_sounds; use entity_sounds::*;
 #[path = "net/lod_protocol.rs"] mod lod_protocol; use lod_protocol::*;
+#[path = "net/mgp2_protocol.rs"] mod mgp2_protocol; use mgp2_protocol::*;
 // Opt-in `megu:voice_v1` (`VCR1`) proximity voice: spliced in like the other
 // composition-root files, so a `mod` does not add a node to the module-layer
 // graph for a feature that is off unless `MEGU_VOICE_PORT` arms it.

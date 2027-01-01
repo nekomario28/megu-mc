@@ -360,7 +360,11 @@ fn save_world_in_guarded(
         // SIGTERM sees the post-materialization epoch as unsaved and performs a
         // full duplicate Anvil write.
         epoch_at_save = WORLD_PERSIST_DIRTY_EPOCH.load(Ordering::Acquire);
-        live_anvil_save_dir(dir).map_err(std::io::Error::other)?;
+        if save_format_is_mdw1() {
+            save_world_mdw1_in(dir, &[]).map_err(std::io::Error::other)?;
+        } else {
+            live_anvil_save_dir(dir).map_err(std::io::Error::other)?;
+        }
         if let Some(bytes) = live_create_serialize() {
             write_atomic_file(&dir.join("create_factory.bin"), &bytes)
                 .map_err(std::io::Error::other)?;
@@ -393,6 +397,9 @@ pub(crate) fn load_world_in(dir: &std::path::Path) -> std::io::Result<()> {
             clear_live_world_state_for_load();
         }
         live_anvil_load_dir(dir).map_err(std::io::Error::other)?;
+        if save_format_is_mdw1() && dir.join(MDW1_SUBDIR).is_dir() {
+            load_world_mdw1_in(dir).map_err(std::io::Error::other)?;
+        }
         materialize_imported_mobs_for_load();
         live_create_load_sidecar(dir).map_err(std::io::Error::other)?;
         rebuild_derived_indexes();
