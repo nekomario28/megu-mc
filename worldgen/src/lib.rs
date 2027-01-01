@@ -6,6 +6,7 @@
 //! so `dev-iter` keeps worldgen compiled at `opt-level = 2`.
 
 pub mod block_registry;
+pub mod feat_bucket;
 pub mod feature;
 pub mod generation_context;
 pub mod generation_leaf_queue;
@@ -19,6 +20,7 @@ pub mod mineshaft_piece;
 pub mod nbt;
 pub mod note_block;
 pub mod pack_source;
+pub mod pop_parallel;
 pub mod registry_cell;
 pub mod sound_facts;
 pub mod structure_placement;

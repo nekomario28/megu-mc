@@ -8,6 +8,7 @@ from .autofix import compute_test_map, run_fix, run_ship
 from .cargo_ops import run_cargo_check, run_cargo_test, run_client_qa, run_survival_qa
 from .edit_ops import run_bundle_cli, run_ctx_cli, run_patch_cli, run_sig_cli, run_status_cli
 from .quota_ops import (
+    run_budget_cli,
     run_checkpoint_cli,
     run_commit_buckets_cli,
     run_resume_cli,
@@ -295,6 +296,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_gt.add_argument("--save-baseline", action="store_true", help="Pin proof receipt to .megu-index/baselines/gates_baseline.json")
     p_gt.add_argument("--json", action="store_true")
 
+    p_bg = sub.add_parser("budget", help="Check file_size_ratchet line headroom for files or git-modified .rs files (<=25 lines)")
+    p_bg.add_argument("files", nargs="*", help="Rust file paths (defaults to git-modified .rs files)")
+
     p_gp = sub.add_parser("gui-parity", help="3-Tier Warm Vanilla 1.21.1 GUI differential parity engine (ledger, diff, mutate, fuzz, triage, compare, pixel, bug-bundle, probe-pixel)")
     p_rp = sub.add_parser("render-parity", help="3D Render & 2D Texture/Model differential parity engine (blocks/items/9-slice/models/culling/lighting + mutations)")
     p_rp.add_argument("--strict", action="store_true")
@@ -512,6 +516,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return run_schema_gen_cli(args)
     if sc == "gates":
         return run_gates_cli(args)
+    if sc == "budget":
+        return run_budget_cli(args)
     if sc == "render-parity":
         import subprocess
         import sys

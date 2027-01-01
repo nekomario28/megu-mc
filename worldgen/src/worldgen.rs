@@ -4003,7 +4003,7 @@ pub struct Gen {
     /// `MEGU_M3_PROFILE`/`FEAT_PROFILE` is on.
     terr_pending: std::collections::BTreeSet<(i32, i32, i32)>,
     // feature layer: chunk -> {(y-min)<<8|z<<4|x -> state}
-    feat_c: CoordMap<(i32, i32), std::sync::Arc<CoordMap<u32, u32>>>,
+    feat_c: CoordMap<(i32, i32), std::sync::Arc<crate::feat_bucket::FeatBucket>>,
     /// Generation counter of [`Gen::feat_c`]: bumped by every mutation of it. A reader
     /// that pins the 3x3 buckets of a pass (`FC::feat_pin`) compares this to know the pins
     /// are still the current ones, which is what lets the in-window read skip the outer
@@ -4094,7 +4094,7 @@ pub struct Gen {
     /// higher layer pulls the work instead of being called from here.
     pub a3a_dispatch: Option<Vec<(i32, i32)>>,
     // per column: (highest non-air + 1, highest solid + 1) written by the feature layer
-    feat_hm: CoordMap<(i32, i32), Box<[i32; 512]>>,
+    pub(crate) feat_hm: CoordMap<(i32, i32), Box<[i32; 512]>>,
     // per chunk: packed `feat_c` keys that ever received a block with `luminance_of(st) > 0`
     // (owner-only candidate index for `FC::sample_block_light`; verified against live `feat_c`)
     feat_emitters: CoordMap<(i32, i32), Vec<u32>>,
@@ -19690,11 +19690,11 @@ impl Gen {
             return None;
         }
         let k = ((y - self.min_y) as u32) << 8 | (((z & 15) as u32) << 4) | (x & 15) as u32;
-        self.feat_c.get(&(x >> 4, z >> 4))?.get(&k).copied()
+        self.feat_c.get(&(x >> 4, z >> 4))?.get(k)
     }
 
     #[inline]
-    pub fn feat_c_bucket(&self, cx: i32, cz: i32) -> Option<&CoordMap<u32, u32>> {
+    pub fn feat_c_bucket(&self, cx: i32, cz: i32) -> Option<&crate::feat_bucket::FeatBucket> {
         self.feat_c.get(&(cx, cz)).map(|b| b.as_ref())
     }
 
@@ -19705,7 +19705,7 @@ impl Gen {
         &self,
         cx: i32,
         cz: i32,
-    ) -> Option<std::sync::Arc<CoordMap<u32, u32>>> {
+    ) -> Option<std::sync::Arc<crate::feat_bucket::FeatBucket>> {
         self.feat_c.get(&(cx, cz)).cloned()
     }
 
@@ -19788,7 +19788,7 @@ impl Gen {
             self.forget_feature_bucket(old);
         }
         let k = ((y - self.min_y) as u32) << 8 | (((z & 15) as u32) << 4) | (x & 15) as u32;
-        self.feat_c.get(&(cx, cz))?.get(&k).copied()
+        self.feat_c.get(&(cx, cz))?.get(k)
     }
 
     /// [`Gen::feat_state`]'s last two steps without the populate it can trigger: the
@@ -19797,7 +19797,7 @@ impl Gen {
     /// the value `block_state_at` returns for the same cell (see [`block_state_cached`]).
     pub fn feature_state_at(&self, x: i32, y: i32, z: i32) -> Option<u32> {
         let k = ((y - self.min_y) as u32) << 8 | (((z & 15) as u32) << 4) | (x & 15) as u32;
-        self.feat_c.get(&(x >> 4, z >> 4))?.get(&k).copied()
+        self.feat_c.get(&(x >> 4, z >> 4))?.get(k)
     }
     /// Drop a chunk's FEATURES-layer bucket: its override map, its `pop_done` mark and
     /// the `feat_ord` slot that lists it. Both bounds go through here, so the queue and
@@ -20317,12 +20317,7 @@ pub fn pop_wave_colored() -> bool {
 
     /// Read-only peek of a cached `ChunkCols` when no surface extension can exceed `wtop`.
     pub fn col_c_wtop_only(&self, cx: i32, cz: i32) -> Option<&ChunkCols> {
-        let cc = self.col_c.get(&(cx, cz))?;
-        if cc.mats.ext.get().is_some_and(|e| e.reach == i16::MIN) {
-            Some(cc.as_ref())
-        } else {
-            None
-        }
+        self.col_c.get(&(cx, cz))?.wtop_only()
     }
 
     /// Whether a feature write may land in the chunk that owns `(x, z)`.
@@ -20496,23 +20491,13 @@ pub fn pop_wave_colored() -> bool {
     /// ([`PopReadView::feat_write_flat_map`]), so this keeps only the state that needs
     /// exclusive `&mut Gen`. It runs when the flush reports back, i.e. before the chunk's
     /// dependents are released — the same point in the commit the in-line flush held.
-    pub fn apply_pop_flush(&mut self, chunks: &[PopFlushChunk]) {
+    pub fn apply_pop_flush(&mut self, view: &PopReadView, chunks: &[PopFlushChunk]) {
+        // `sky_light_sources` and `feat_emitters` moved into the view with the wave, so the
+        // flush files them there; `feat_ord` is the owner's alone and stays here.
+        crate::pop_parallel::apply_flush_state(view, self, chunks);
         for chunk in chunks {
-            let key = chunk.key;
-            if !self.promoted_chunks.contains(&key) {
-                self.sky_light_sources.remove(&key);
-            }
             if chunk.is_new {
-                self.feat_ord.push_back(key);
-            }
-            if chunk.emitters.is_empty() {
-                continue;
-            }
-            let vec = self.feat_emitters.entry(key).or_default();
-            for &k in &chunk.emitters {
-                if !vec.contains(&k) {
-                    vec.push(k);
-                }
+                self.feat_ord.push_back(chunk.key);
             }
         }
     }
@@ -20649,7 +20634,7 @@ pub fn pop_wave_colored() -> bool {
 
     /// feature overrides for a whole chunk (populate flushes here)
     #[cfg(all(test, megu_vanilla_data))]
-    pub fn feat_map(&self, cx: i32, cz: i32) -> Option<&CoordMap<u32, u32>> {
+    pub fn feat_map(&self, cx: i32, cz: i32) -> Option<&crate::feat_bucket::FeatBucket> {
         self.feat_c.get(&(cx, cz)).map(|b| b.as_ref())
     }
 
@@ -20666,12 +20651,9 @@ pub fn pop_wave_colored() -> bool {
         self.feat_c_dirty();
         for ((cx, cz), bucket) in std::mem::take(&mut self.feat_c) {
             let shard = pop_view_shard(cx, cz);
-            let map = std::sync::Arc::try_unwrap(bucket).unwrap_or_else(|a| (*a).clone());
+            let fb = std::sync::Arc::try_unwrap(bucket).unwrap_or_else(|a| (*a).clone());
             if let Ok(mut m) = feat_c[shard].write() {
-                m.insert(
-                    (cx, cz),
-                    std::sync::Arc::new(std::sync::RwLock::new(PopFeatBucket::from_map(map))),
-                );
+                m.insert((cx, cz), std::sync::Arc::new(std::sync::RwLock::new(fb)));
             }
         }
         let feat_hm = std::array::from_fn(|_| std::sync::RwLock::new(CoordMap::default()));
@@ -20691,6 +20673,20 @@ pub fn pop_wave_colored() -> bool {
                 carve_wg.insert(k, std::sync::Arc::new(**wg));
             }
         }
+        let sky_light_sources = std::array::from_fn(|_| std::sync::RwLock::new(CoordMap::default()));
+        for ((cx, cz), sources) in std::mem::take(&mut self.sky_light_sources) {
+            let shard = pop_view_shard(cx, cz);
+            if let Ok(mut m) = sky_light_sources[shard].write() {
+                m.insert((cx, cz), std::sync::Arc::from(sources));
+            }
+        }
+        let feat_emitters = std::array::from_fn(|_| std::sync::RwLock::new(CoordMap::default()));
+        for ((cx, cz), keys) in std::mem::take(&mut self.feat_emitters) {
+            let shard = pop_view_shard(cx, cz);
+            if let Ok(mut m) = feat_emitters[shard].write() {
+                m.insert((cx, cz), keys);
+            }
+        }
         let has_spawners = !self.pending_mineshaft_spawners.is_empty();
         PopReadView {
             preset: self.preset,
@@ -20708,6 +20704,8 @@ pub fn pop_wave_colored() -> bool {
             biomes_has_delta: std::sync::atomic::AtomicBool::new(false),
             feat_c,
             feat_hm,
+            sky_light_sources,
+            feat_emitters,
             mineshaft_spawners: std::sync::RwLock::new(self.pending_mineshaft_spawners.clone()),
             has_mineshaft_spawners: std::sync::atomic::AtomicBool::new(has_spawners),
             generation_effects: std::sync::Arc::clone(&self.generation_effects),
@@ -20723,8 +20721,8 @@ pub fn pop_wave_colored() -> bool {
             self.feat_c.reserve(map.len());
             for (key, lock) in map {
                 let bucket = match std::sync::Arc::try_unwrap(lock) {
-                    Ok(rw) => rw.into_inner().unwrap_or_else(|e| e.into_inner()).map,
-                    Err(arc) => arc.read().unwrap_or_else(|e| e.into_inner()).map.clone(),
+                    Ok(rw) => rw.into_inner().unwrap_or_else(|e| e.into_inner()),
+                    Err(arc) => arc.read().unwrap_or_else(|e| e.into_inner()).clone(),
                 };
                 self.feat_c.insert(key, std::sync::Arc::new(bucket));
             }
@@ -20740,57 +20738,35 @@ pub fn pop_wave_colored() -> bool {
                 self.feat_hm.insert(key, arr);
             }
         }
+        for shard in view.sky_light_sources {
+            let map = shard.into_inner().unwrap_or_else(|e| e.into_inner());
+            self.sky_light_sources.reserve(map.len());
+            for (key, sources) in map {
+                let boxed = match std::sync::Arc::try_unwrap(sources) {
+                    Ok(arr) => Box::new(arr),
+                    Err(arc) => Box::new(*arc),
+                };
+                self.sky_light_sources.insert(key, boxed);
+            }
+        }
+        for shard in view.feat_emitters {
+            let map = shard.into_inner().unwrap_or_else(|e| e.into_inner());
+            self.feat_emitters.reserve(map.len());
+            self.feat_emitters.extend(map);
+        }
     }
 }
 
-const POP_VIEW_SHARDS: usize = 64;
+pub(crate) const POP_VIEW_SHARDS: usize = 64;
 
 #[inline]
-fn pop_view_shard(cx: i32, cz: i32) -> usize {
+pub(crate) fn pop_view_shard(cx: i32, cz: i32) -> usize {
     let h = (cx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
         ^ (cz as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     ((h ^ (h >> 32)) as usize) & (POP_VIEW_SHARDS - 1)
 }
 
-#[derive(Clone, Default)]
-pub struct PopFeatBucket {
-    pub map: CoordMap<u32, u32>,
-    /// Bitmask of 16-block sections (`k >> 12`, for `< 64`) containing at least one entry.
-    pub sec_mask: u64,
-}
-
-impl PopFeatBucket {
-    #[inline]
-    pub fn from_map(map: CoordMap<u32, u32>) -> Self {
-        let mut sec_mask = 0u64;
-        for &k in map.keys() {
-            let s = k >> 12;
-            if s < 64 {
-                sec_mask |= 1u64 << s;
-            }
-        }
-        Self { map, sec_mask }
-    }
-
-    #[inline]
-    pub fn get(&self, k: u32) -> Option<u32> {
-        let s = k >> 12;
-        if s < 64 && (self.sec_mask & (1u64 << s)) == 0 {
-            return None;
-        }
-        self.map.get(&k).copied()
-    }
-
-    #[inline]
-    pub fn insert(&mut self, k: u32, st: u32) {
-        let s = k >> 12;
-        if s < 64 {
-            self.sec_mask |= 1u64 << s;
-        }
-        self.map.insert(k, st);
-    }
-}
-
+pub type PopFeatBucket = crate::feat_bucket::FeatBucket;
 pub type PopFeatBucketLock = std::sync::Arc<std::sync::RwLock<PopFeatBucket>>;
 pub type PopFeatHmLock = std::sync::Arc<std::sync::RwLock<Box<[i32; 512]>>>;
 
@@ -20808,6 +20784,18 @@ pub trait ChunkPackedWrites {
         gen_min_y: i32,
         f: impl FnMut((i32, i32), &[(u32, u32)]),
     );
+
+    /// Optional zero-copy fast path for owned dense write maps: drains whole `[u32; 4096]`
+    /// section buffers (`FEAT_EMPTY` = unwritten) grouped per chunk, returning `true` if handled.
+    fn drain_dense_chunks(
+        &mut self,
+        _min_y: i32,
+        _top: i32,
+        _gen_min_y: i32,
+        _f: impl FnMut((i32, i32), crate::feat_bucket::ChunkWriteBatch<'_>),
+    ) -> bool {
+        false
+    }
 }
 
 impl<T: ChunkPackedWrites + ?Sized> ChunkPackedWrites for Box<T> {
@@ -20820,14 +20808,24 @@ impl<T: ChunkPackedWrites + ?Sized> ChunkPackedWrites for Box<T> {
     ) {
         (**self).for_each_chunk_packed(min_y, top, gen_min_y, f);
     }
+
+    fn drain_dense_chunks(
+        &mut self,
+        min_y: i32,
+        top: i32,
+        gen_min_y: i32,
+        f: impl FnMut((i32, i32), crate::feat_bucket::ChunkWriteBatch<'_>),
+    ) -> bool {
+        (**self).drain_dense_chunks(min_y, top, gen_min_y, f)
+    }
 }
 
 pub struct PopFlushChunk {
-    key: (i32, i32),
+    pub(crate) key: (i32, i32),
     /// The view had no bucket for this chunk before the flush (`feat_ord` enrolment).
-    is_new: bool,
+    pub(crate) is_new: bool,
     /// Cells whose written state emits light, in write order.
-    emitters: Vec<u32>,
+    pub(crate) emitters: Vec<u32>,
 }
 
 /// Concurrent read-only view of the owner `Gen` during `populate_parallel`.
@@ -20851,6 +20849,13 @@ pub struct PopReadView {
     biomes_has_delta: std::sync::atomic::AtomicBool,
     feat_c: [std::sync::RwLock<CoordMap<(i32, i32), PopFeatBucketLock>>; POP_VIEW_SHARDS],
     feat_hm: [std::sync::RwLock<CoordMap<(i32, i32), PopFeatHmLock>>; POP_VIEW_SHARDS],
+    /// `Gen::sky_light_sources`, moved here for the wave: a promotion job files the snapshots
+    /// its pass materializes and the flush invalidates, on its own thread.
+    pub(crate) sky_light_sources:
+        [std::sync::RwLock<CoordMap<(i32, i32), std::sync::Arc<[i16; 256]>>>; POP_VIEW_SHARDS],
+    /// `Gen::feat_emitters`, same hand-off: the block-light flood reads the 3x3's keys.
+    pub(crate) feat_emitters:
+        [std::sync::RwLock<CoordMap<(i32, i32), Vec<u32>>>; POP_VIEW_SHARDS],
     mineshaft_spawners: std::sync::RwLock<HashSet<(i32, i32, usize)>>,
     has_mineshaft_spawners: std::sync::atomic::AtomicBool,
     generation_effects: GenerationEffectsHandle,
@@ -21045,7 +21050,7 @@ impl PopReadView {
             let mut emitters: Vec<u32> = Vec::new();
             {
                 let mut bucket = bucket_lock.write().unwrap_or_else(|e| e.into_inner());
-                bucket.map.reserve(pairs.len());
+                bucket.reserve(pairs.len());
                 if let Some(r) = reg {
                     for &(k, st) in pairs {
                         bucket.insert(k, st);
@@ -21066,6 +21071,50 @@ impl PopReadView {
             });
         });
         out
+    }
+
+    /// Zero-copy flush for owned `FlatChunkWriteMap`: moves dense `[u32; 4096]` section buffers
+    /// straight into sharded `FeatBucket`s (skipping `order` scan, `Vec<(u32, u32)>` packing,
+    /// and 16KB copy on fresh sections). Falls back to `feat_write_flat_map` when non-dense.
+    pub fn feat_write_flat_map_owned(
+        &self,
+        wr: &mut impl ChunkPackedWrites,
+        min_y: i32,
+        top: i32,
+        gen_min_y: i32,
+    ) -> Vec<PopFlushChunk> {
+        let reg = breg();
+        let lum_fn = |st: u32| reg.map_or(0, |r| r.luminance_of(st));
+        let lum_opt: Option<&dyn Fn(u32) -> u8> = reg.map(|_| &lum_fn as &dyn Fn(u32) -> u8);
+        let mut out: Vec<PopFlushChunk> = Vec::new();
+        let handled = wr.drain_dense_chunks(min_y, top, gen_min_y, |key, batch| {
+            let (bucket_lock, is_new) = self.feat_c_lock_or_create_marked(key);
+            let mut emitters: Vec<u32> = Vec::new();
+            {
+                let mut bucket = bucket_lock.write().unwrap_or_else(|e| e.into_inner());
+                match batch {
+                    crate::feat_bucket::ChunkWriteBatch::DenseSections(secs) => {
+                        for (s, arr) in secs.drain(..) {
+                            bucket.merge_section_owned(s, arr, lum_opt, &mut emitters);
+                        }
+                    }
+                    crate::feat_bucket::ChunkWriteBatch::Pairs(pairs) => {
+                        for &(k, st) in pairs {
+                            bucket.insert(k, st);
+                            if st != 0 && reg.is_some_and(|r| r.luminance_of(st) > 0) {
+                                emitters.push(k);
+                            }
+                        }
+                    }
+                }
+            }
+            out.push(PopFlushChunk { key, is_new, emitters });
+        });
+        if handled {
+            out
+        } else {
+            self.feat_write_flat_map(wr, min_y, top, gen_min_y)
+        }
     }
 
     pub fn merge_feat_hm_chunk(&self, ck: (i32, i32), src: Box<[i32; 512]>) {
@@ -21148,6 +21197,15 @@ impl ChunkCols {
     /// topmost solid-or-fluid y (WORLD_SURFACE_WG / OCEAN_FLOOR_WG basis)
     pub fn wtop(&self, lx: usize, lz: usize) -> i32 {
         self.wtop[lz * 16 + lx] as i32
+    }
+    /// `Some(self)` when the surface extensions left every column alone, so `wtop` is the exact
+    /// per-column top of the base column and a scan may start there instead of at the chunk top.
+    pub fn wtop_only(&self) -> Option<&Self> {
+        if self.mats.ext.get().is_some_and(|e| e.reach == i16::MIN) {
+            Some(self)
+        } else {
+            None
+        }
     }
     /// The surface materials, built on first material read and then shared. Heightmap,
     /// `surf`/`wtop`, `grids` and `beard` readers never enter `get_or_init`, so neighbour
@@ -22603,53 +22661,26 @@ impl TerrainSectionRows {
 /// `[first, first + 4096)`.
 fn apply_feat_bucket(
     rows: TerrainSectionRows,
-    bucket: Option<&CoordMap<u32, u32>>,
+    bucket: Option<&crate::feat_bucket::FeatBucket>,
     first: u32,
 ) -> TerrainSectionRows {
     let Some(bucket) = bucket else {
         return rows;
     };
-    if bucket.is_empty() {
+    if !bucket.may_affect_section(first) {
         return rows;
     }
     match rows {
         TerrainSectionRows::Owned(mut arr) => {
-            if bucket.capacity() < arr.len() {
-                for (&k, &st) in bucket {
-                    if let Some(cell) = arr.get_mut(k.wrapping_sub(first) as usize) {
-                        *cell = st;
-                    }
-                }
-            } else {
-                for (i, cell) in arr.iter_mut().enumerate() {
-                    if let Some(&st) = bucket.get(&first.wrapping_add(i as u32)) {
-                        *cell = st;
-                    }
-                }
-            }
+            bucket.apply_to_section(first, &mut arr);
             TerrainSectionRows::Owned(arr)
         }
         TerrainSectionRows::Shared(arc) => {
-            let mut owned: Option<Box<[u32; 4096]>> = None;
-            if bucket.capacity() < 4096 {
-                for (&k, &st) in bucket {
-                    let idx = k.wrapping_sub(first) as usize;
-                    if idx < 4096 {
-                        let arr = owned.get_or_insert_with(|| Box::new(*arc.as_ref()));
-                        arr[idx] = st;
-                    }
-                }
+            let mut arr = Box::new(*arc.as_ref());
+            if bucket.apply_to_section(first, &mut arr) {
+                TerrainSectionRows::Owned(arr)
             } else {
-                for i in 0..4096usize {
-                    if let Some(&st) = bucket.get(&first.wrapping_add(i as u32)) {
-                        let arr = owned.get_or_insert_with(|| Box::new(*arc.as_ref()));
-                        arr[i] = st;
-                    }
-                }
-            }
-            match owned {
-                Some(arr) => TerrainSectionRows::Owned(arr),
-                None => TerrainSectionRows::Shared(arc),
+                TerrainSectionRows::Shared(arc)
             }
         }
     }
@@ -22920,7 +22951,7 @@ enum ColumnSectionKind {
     Deferred {
         gen_min_y: i32,
         base: Vec<(i32, std::sync::Arc<[u32; 4096]>)>,
-        bucket: Option<std::sync::Arc<CoordMap<u32, u32>>>,
+        bucket: Option<std::sync::Arc<crate::feat_bucket::FeatBucket>>,
     },
 }
 
@@ -22954,24 +22985,41 @@ impl ColumnSectionBatch {
                         && out
                             .windows(2)
                             .all(|w| w[1].0 == w[0].0.wrapping_add(16));
-                    if contiguous {
-                        let base_first = ((out[0].0 - gen_min_y) as u32) << 8;
+                    if contiguous && (out[0].0 - gen_min_y) >= 0 && ((out[0].0 - gen_min_y) & 15) == 0 {
+                        let base_sec = ((out[0].0 - gen_min_y) >> 4) as usize;
+                        let base_first = (base_sec as u32) << 12;
                         let n_secs = out.len();
-                        for (&k, &st) in bucket {
+                        bucket.for_each_section(|s, src| {
+                            if let Some(sec_idx) = s.checked_sub(base_sec) {
+                                if sec_idx < n_secs {
+                                    let entry = &mut out[sec_idx].1;
+                                    if let TerrainSectionRows::Shared(arc) = entry {
+                                        *entry = TerrainSectionRows::Owned(Box::new(*arc.as_ref()));
+                                    }
+                                    if let TerrainSectionRows::Owned(arr) = entry {
+                                        for i in 0..4096usize {
+                                            let st = src[i];
+                                            if st != crate::feat_bucket::FEAT_EMPTY {
+                                                arr[i] = st;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                        bucket.for_each_overflow(|k, st| {
                             let rel = k.wrapping_sub(base_first) as usize;
                             let sec_idx = rel >> 12;
                             if sec_idx < n_secs {
-                                let cell_idx = rel & 4095;
                                 let entry = &mut out[sec_idx].1;
                                 if let TerrainSectionRows::Shared(arc) = entry {
-                                    let owned = Box::new(*arc.as_ref());
-                                    *entry = TerrainSectionRows::Owned(owned);
+                                    *entry = TerrainSectionRows::Owned(Box::new(*arc.as_ref()));
                                 }
                                 if let TerrainSectionRows::Owned(arr) = entry {
-                                    arr[cell_idx] = st;
+                                    arr[rel & 4095] = st;
                                 }
                             }
-                        }
+                        });
                     } else {
                         for (sy, rows) in &mut out {
                             let first = ((*sy - gen_min_y) as u32) << 8;
@@ -30588,7 +30636,7 @@ mod wg_tests {
                 .iter()
                 .flat_map(|(&(cx, cz), map)| {
                     map.iter()
-                        .map(move |(&index, &state)| (cx, cz, index, state))
+                        .map(move |(index, state)| (cx, cz, index, state))
                 })
                 .collect();
             rows.sort_unstable();

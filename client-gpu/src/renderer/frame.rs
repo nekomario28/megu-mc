@@ -525,6 +525,11 @@ impl GpuRenderer {
                     self.shared_quad_index_buffer.slice(..),
                     wgpu::IndexFormat::Uint32,
                 );
+                // Both arena lanes: the committed index spans draw through
+                // the shared quad index buffer, and the 8-byte vertex-pulled
+                // lane draws its merged record spans with nothing bound but
+                // the arena's group 0.
+                let mut quad8b_bound = false;
                 for arena in self.region_arenas.values() {
                     if arena.draw_empty() {
                         continue;
@@ -534,6 +539,16 @@ impl GpuRenderer {
                     arena.for_each_live_range(|start, end| {
                         pass.draw_indexed(start..end, 0, 0..1);
                     });
+                    arena.for_each_live_quad8b_range(|start, end| {
+                        if !quad8b_bound {
+                            pass.set_pipeline(&self.quad8b_region_pipeline);
+                            quad8b_bound = true;
+                        }
+                        pass.draw(start..end, 0..1);
+                    });
+                }
+                if quad8b_bound {
+                    pass.set_pipeline(&self.terrain_region_pipeline);
                 }
             }
             // Live translucent terrain rides the shared arena batch, exactly

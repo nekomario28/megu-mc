@@ -14,6 +14,7 @@ impl GpuRenderer {
         ctx: &GpuDevice,
         target_format: wgpu::TextureFormat,
         frame_layout: &wgpu::BindGroupLayout,
+        region_layout: &wgpu::BindGroupLayout,
         frame_ubo: &wgpu::Buffer,
     ) -> CompositeGpu {
         let device = &ctx.device;
@@ -180,6 +181,23 @@ impl GpuRenderer {
             bind_group_layouts: &[Some(frame_layout), Some(&draw_layout), Some(&env_layout)],
             immediate_size: 0,
         });
+        // Region arenas carry their 8-byte quad lane in their own group 0
+        // (binding 2) instead of a fourth group: the shadow-receiver chain
+        // already spends group 3 on the cascade bindings, so a fifth group
+        // would exceed `max_bind_groups`. Both region pipelines share this
+        // layout — the indexed lane simply never reads binding 2. The
+        // simple-path region pipeline uses the same group-0 layout object,
+        // so an arena's bind group serves both paths.
+        let region_terrain_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("composite-terrain-region-layout"),
+                bind_group_layouts: &[
+                    Some(region_layout),
+                    Some(&draw_layout),
+                    Some(&env_layout),
+                ],
+                immediate_size: 0,
+            });
         // The batched translucent lane replaces group 0's per-section uniform
         // with the frame uniform alone and adds the group-3 metadata table, so
         // one section bind, one draw uniform and one vertex/index buffer pair
@@ -320,11 +338,37 @@ impl GpuRenderer {
         );
         let terrain_region_pipeline = composite_pipeline(
             "composite-terrain-region",
-            &terrain_layout,
+            &region_terrain_layout,
             &terrain_region_module,
             "terrain_vs",
             "terrain_fs",
             &[Some(TERRAIN_VERTEX_LAYOUT)],
+            None,
+            true,
+            Some(wgpu::Face::Back),
+        );
+        // The 8-byte lane's twin: same region module with its entry point
+        // rewritten to pull records by `@builtin(vertex_index)`, so it
+        // declares no vertex buffer and the draw binds no index buffer
+        // either. Every instruction after the entry's prologue is the
+        // indexed pipeline's, byte for byte.
+        let quad8b_region_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("composite-terrain-region-quad8b"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Owned(quad8b_region_wgsl(
+                &region_opaque_wgsl(&compact_terrain_wgsl(
+                    &terrain_wgsl(ctx.report.shader_f16),
+                    Some("terrain_vs"),
+                )),
+                "terrain_vs",
+            ))),
+        });
+        let quad8b_region_pipeline = composite_pipeline(
+            "composite-terrain-region-quad8b",
+            &region_terrain_layout,
+            &quad8b_region_module,
+            "terrain_vs",
+            "terrain_fs",
+            &[],
             None,
             true,
             Some(wgpu::Face::Back),
@@ -613,6 +657,8 @@ impl GpuRenderer {
         CompositeGpu {
             terrain_opaque_pipeline,
             terrain_region_pipeline,
+            quad8b_region_pipeline,
+            region_layout: region_layout.clone(),
             terrain_alpha_pipeline,
             terrain_alpha_batched_pipeline,
             translucent_frame_bg,
@@ -706,6 +752,39 @@ impl GpuRenderer {
             &[Some(TERRAIN_VERTEX_LAYOUT)],
             false,
             "terrain-region-opaque",
+            pipeline_cache,
+        )
+    }
+
+    /// [`Self::build_terrain_region_pipeline`]'s vertex-pulled twin for the
+    /// simple (no-camera) path: the same `TERRAIN_OPAQUE_WGSL` region module
+    /// with its entry rewritten to pull 8-byte records, so it declares no
+    /// vertex buffer and the draw binds no index buffer.
+    pub(in crate::renderer) fn build_terrain_region_quad8b_pipeline(
+        device: &wgpu::Device,
+        layout: &wgpu::PipelineLayout,
+        target_format: wgpu::TextureFormat,
+        pipeline_cache: Option<&wgpu::PipelineCache>,
+    ) -> wgpu::RenderPipeline {
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("terrain-region-quad8b"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Owned(quad8b_region_wgsl(
+                &region_opaque_wgsl(&compact_terrain_wgsl(
+                    TERRAIN_OPAQUE_WGSL,
+                    Some("terrain_opaque_vs"),
+                )),
+                "terrain_opaque_vs",
+            ))),
+        });
+        Self::terrain_pipeline_from_module(
+            device,
+            layout,
+            target_format,
+            &module,
+            ("terrain_opaque_vs", "terrain_opaque_fs"),
+            &[],
+            false,
+            "terrain-region-quad8b",
             pipeline_cache,
         )
     }

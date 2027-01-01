@@ -229,8 +229,39 @@ impl GpuRenderer {
     /// last submitted job, or [`HIZ_RESPLAT_CADENCE`] frames have passed
     /// — sub-texel jitter keeps the existing pyramid instead of paying a
     /// full-section splat every frame.
+    /// Whether this frame still needs the CPU occlusion stream: the
+    /// worker-built `HiZPyramid` splat and the per-section
+    /// `hiz_positions` occluder stream it is built from.
+    ///
+    /// The CPU stream is needed everywhere except the one case where the
+    /// GPU already owns occlusion. With
+    /// `gpu_indirect_enabled` on a device that granted
+    /// `INDIRECT_EXECUTION`, [`Self::encode_gpu_indirect_cull`] dispatches
+    /// `SECTION_CULL_WGSL`, which tests every section against the GPU
+    /// pyramid built from the real depth attachment
+    /// ([`Self::encode_gpu_hiz_build`]) — a strictly newer source than the
+    /// CPU splat of the same frame's quads. Building and splatting the CPU
+    /// pyramid then costs a full per-section position stream (CPU RAM +
+    /// upload) and a `MeshJobPool` worker slot every frame for a verdict
+    /// nothing reads.
+    ///
+    /// An embedder-installed pyramid ([`Self::set_hiz_pyramid`]) always
+    /// asks for the CPU path: `hiz_manual` exists so a host can hand the
+    /// renderer its own pyramid, and `cull_live_sections` is the only
+    /// consumer that honours it.
+    pub(in crate::renderer) fn cpu_hiz_needed(&self) -> bool {
+        self.hiz_manual || !(self.gpu_indirect_enabled && self.indirect_execution_supported)
+    }
+
     pub(in crate::renderer) fn submit_hiz_job(&mut self, view_proj: &Mat4, camera_position: [f32; 3]) {
         if self.hiz_manual {
+            return;
+        }
+        // The GPU compute cull already owns occlusion this frame: the
+        // pyramid this job would build has no consumer, and the job
+        // itself would occupy a worker slot the mesh uploads need.
+        if !self.cpu_hiz_needed() {
+            self.cpu_hiz_bypassed_frames += 1;
             return;
         }
         if !self.hiz_dirty
@@ -675,6 +706,13 @@ impl GpuRenderer {
     /// indirect args buffer, and submits the draws straight from GPU
     /// memory — the CPU never reads the args back. Chunk fades keep the
     /// CPU path (they need per-section uniforms).
+    ///
+    /// This is also the switch [`Self::cpu_hiz_needed`] reads: sections
+    /// installed while the GPU owned occlusion retained no
+    /// `hiz_positions` stream, so a later disable re-splats only the
+    /// sections meshed from then on. That is conservative in both
+    /// directions — a pyramid splatted from no occluders sits at the far
+    /// depth and culls nothing — so the switch never false-culls.
     pub fn set_gpu_indirect_enabled(&mut self, enabled: bool) {
         self.gpu_indirect_enabled = enabled;
     }

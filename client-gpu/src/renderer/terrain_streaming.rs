@@ -952,7 +952,7 @@ impl GpuRenderer {
                     let arena = RegionArena::new(
                         &self.ctx.device,
                         &self.ctx.queue,
-                        &self.frame_layout,
+                        &self.region_layout,
                         &self.frame_ubo,
                         origin,
                     );
@@ -1129,7 +1129,16 @@ impl GpuRenderer {
         // CPU; what stays is exactly what later passes need — digests for
         // dedup/sweep, the positions-only occluder stream for Hi-Z, and
         // the translucent tail for order-only rebuilds.
-        let (hiz_positions, hiz_ranges) = build_hiz_stream(packed, buckets);
+        // The positions stream is Hi-Z-only state: with the GPU compute
+        // pyramid owning occlusion (`cpu_hiz_needed` false) nothing reads
+        // it, so the section retains an empty stream and a `None` bucket
+        // map instead of a per-quad `u32` copy of geometry the GPU
+        // already holds.
+        let (hiz_positions, hiz_ranges) = if self.cpu_hiz_needed() {
+            build_hiz_stream(packed, buckets)
+        } else {
+            (Vec::new(), None)
+        };
         let (mut tail, tail_indices) = build_translucent_tail(packed);
         // Keep fluid faces in the retained translucent tail resolved to their
         // fluid sprite row too, so camera re-sorts never revert waterlogged

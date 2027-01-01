@@ -855,26 +855,36 @@ fn emitted_section_count_reuses_scratch_set_across_frames() {
         coord: shared,
         start: 0,
         end: 6,
+        quad8b_start: 0,
+        quad8b_end: 0,
     });
     bucket_records[0].push(ArenaDrawRecord {
         coord: single,
         start: 6,
         end: 12,
+        quad8b_start: 0,
+        quad8b_end: 0,
     });
     bucket_records[0].push(ArenaDrawRecord {
         coord: culled,
         start: 12,
         end: 18,
+        quad8b_start: 0,
+        quad8b_end: 0,
     });
     bucket_records[1].push(ArenaDrawRecord {
         coord: shared,
         start: 6,
         end: 12,
+        quad8b_start: 0,
+        quad8b_end: 0,
     });
     bucket_records[3].push(ArenaDrawRecord {
         coord: culled,
         start: 18,
         end: 24,
+        quad8b_start: 0,
+        quad8b_end: 0,
     });
 
     let mut verdicts = CullVerdicts::default();
@@ -930,6 +940,9 @@ fn gpu_indirect_region_pack_reuses_scratch_with_zero_allocs() {
         vertex_offset: offset,
         vertex_count: 8,
         bucket_ranges: [(0, 12); DIRECTION_BUCKETS],
+        quad8b_offset: 0,
+        quad8b_count: 0,
+        quad8b_bucket_ranges: [(0, 0); DIRECTION_BUCKETS],
     };
     let mut slots = BTreeMap::new();
     slots.insert(SectionCoord(0, 0, 0), slot(0));
@@ -1073,6 +1086,9 @@ fn gpu_indirect_region_pack_skips_fully_staged_region() {
             vertex_offset: 0,
             vertex_count: 4,
             bucket_ranges: [(0, 6); DIRECTION_BUCKETS],
+            quad8b_offset: 0,
+            quad8b_count: 0,
+            quad8b_bucket_ranges: [(0, 0); DIRECTION_BUCKETS],
         },
     );
     let mut pending: BTreeMap<SectionCoord, (u64, Vec<u8>)> = BTreeMap::new();

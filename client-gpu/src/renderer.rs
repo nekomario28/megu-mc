@@ -34,6 +34,7 @@ mod pipelines;
 mod portal;
 mod portal_frames;
 mod post_chain_frames;
+mod quad8b_arena;
 mod rings;
 mod section_geometry;
 mod shadow;
@@ -198,6 +199,12 @@ pub use portal::SeamlessPortalPassConfig;
 pub use portal::build_nested_portal_camera_uniforms;
 pub use portal::build_portal_camera_uniforms;
 pub use portal::portal_half_space_clip_plane;
+pub use quad8b_arena::QUAD8B_BYTES;
+pub use quad8b_arena::Quad8bArenaStats;
+pub use quad8b_arena::RegionQuad8b;
+pub use quad8b_arena::quad8b_caster_wgsl;
+pub use quad8b_arena::quad8b_region_wgsl;
+pub use quad8b_arena::try_pack_region_quad8b;
 pub use rings::UNTEXTURED_PARTICLE_UV;
 pub use section_geometry::ExternalSectionMesh;
 pub use section_geometry::FluidSurface;
@@ -676,6 +683,11 @@ pub struct GpuRenderer {
     ctx: GpuDevice,
     target_format: wgpu::TextureFormat,
     frame_layout: wgpu::BindGroupLayout,
+    /// Group 0 of every region-arena pipeline: `{frame uniform, section
+    /// uniform, 8-byte quad records}`. Region arenas build their bind group
+    /// from it, so moving quads onto the vertex-pulled lane costs no extra
+    /// bind group.
+    region_layout: wgpu::BindGroupLayout,
     frame_bind_group: wgpu::BindGroup,
     frame_ubo: wgpu::Buffer,
     section_ubo: wgpu::Buffer,
@@ -684,6 +696,9 @@ pub struct GpuRenderer {
     /// Region-vertex variant of `terrain_pipeline` for the no-camera
     /// plain path's arena draws.
     terrain_region_pipeline: wgpu::RenderPipeline,
+    /// Vertex-pulled twin of `terrain_region_pipeline` for the arena's
+    /// 8-byte lane: no vertex buffer and no index buffer bound.
+    quad8b_region_pipeline: wgpu::RenderPipeline,
     /// Distant-horizon LOD terrain (`megu_client_mesh::lod`).
     lod_terrain: Option<LodTerrainPass>,
     fog_view_distance_blocks: Option<f32>,
@@ -1240,6 +1255,11 @@ pub struct GpuRenderer {
     pub hiz_frames_updated: u64,
     /// Sections culled by the Hi-Z pyramid, cumulative.
     pub hiz_culled_sections: u64,
+    /// Frames whose CPU Hi-Z splat job was bypassed because the GPU
+    /// compute Hi-Z pyramid owns occlusion (`gpu_indirect_enabled` on a
+    /// device with `INDIRECT_EXECUTION`), cumulative — the observable
+    /// proof [`Self::cpu_hiz_needed`] retired the redundant CPU stream.
+    pub cpu_hiz_bypassed_frames: u64,
     /// Sections dropped by the O(1) sub-pixel fast reject
     /// (`is_subpixel_section` → `projected_sphere_diameter_px`),
     /// cumulative — proves the closed-form projection runs live.
@@ -2064,10 +2084,7 @@ impl GpuRenderer {
         let gpu = &self.composite;
         let shadow = self.active_shadow_gpu();
         let opaque_pipeline = shadow.map_or(&gpu.terrain_opaque_pipeline, |s| &s.terrain_color);
-        let region_pipeline =
-            shadow.map_or(&gpu.terrain_region_pipeline, |s| &s.terrain_region_color);
         let draw_bg = &gpu.draw_bg;
-        let scratch = &mut frame_scratch.draws;
         let scene = self.scene.as_ref();
         let live_sections = &self.live_sections;
         let region_arenas = &self.region_arenas;
@@ -2098,143 +2115,62 @@ impl GpuRenderer {
         let mut arena_draws = 0u64;
         let mut arena_sections = 0usize;
         let mut arena_regions = 0usize;
-        let mut slot = |model: Mat4, fade: f32, alpha: f32, light_mask: u64| -> u32 {
-            let index = scratch.len();
-            scratch.push(CompositeDrawUniforms {
-                mvp: mat4_mul(view_proj, &model),
-                model,
-                params: [fade, alpha, 0.0, 0.0],
-                params2: [
-                    f32::from_bits(light_mask as u32),
-                    f32::from_bits((light_mask >> 32) as u32),
-                    0.0,
-                    0.0,
-                ],
-                // Terrain lanes never straddle a gate: the clip is only for
-                // sub-world draws, which reach it through `push_lit_draw`.
-                clip_keep: PORTAL_CLIP_DISABLED,
-                _stride_pad: [0.0; 20],
-            });
-            index as u32 * DRAW_UNIFORM_STRIDE
-        };
         // Opaque terrain: the demo scene, then every live section —
         // arena-resident sections as merged per-region bucket draws,
         // the rest through per-section buffers with the same facing
         // cull applied per bucket.
         pass.set_pipeline(opaque_pipeline);
-        if let Some(scene) = scene {
-            if scene.opaque_index_count > 0 {
-                let off = slot(COMPOSITE_IDENTITY, 1.0, 1.0, 0);
-                pass.set_bind_group(0, Some(frame_bind_group), &[]);
-                pass.set_bind_group(1, Some(draw_bg), &[off]);
-                pass.set_vertex_buffer(0, Some(scene.opaque_vertices.slice(..)));
-                pass.set_index_buffer(scene.opaque_indices.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..scene.opaque_index_count, 0, 0..1);
+        {
+            let scratch = &mut frame_scratch.draws;
+            let mut slot = |model: Mat4, fade: f32, alpha: f32, light_mask: u64| -> u32 {
+                let index = scratch.len();
+                scratch.push(CompositeDrawUniforms {
+                    mvp: mat4_mul(view_proj, &model),
+                    model,
+                    params: [fade, alpha, 0.0, 0.0],
+                    params2: [
+                        f32::from_bits(light_mask as u32),
+                        f32::from_bits((light_mask >> 32) as u32),
+                        0.0,
+                        0.0,
+                    ],
+                    // Terrain lanes never straddle a gate: the clip is only for
+                    // sub-world draws, which reach it through `push_lit_draw`.
+                    clip_keep: PORTAL_CLIP_DISABLED,
+                    _stride_pad: [0.0; 20],
+                });
+                index as u32 * DRAW_UNIFORM_STRIDE
+            };
+            if let Some(scene) = scene {
+                if scene.opaque_index_count > 0 {
+                    let off = slot(COMPOSITE_IDENTITY, 1.0, 1.0, 0);
+                    pass.set_bind_group(0, Some(frame_bind_group), &[]);
+                    pass.set_bind_group(1, Some(draw_bg), &[off]);
+                    pass.set_vertex_buffer(0, Some(scene.opaque_vertices.slice(..)));
+                    pass.set_index_buffer(scene.opaque_indices.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..scene.opaque_index_count, 0, 0..1);
+                }
             }
         }
-        // S4 shared region arena: one bind group + buffer pair per
-        // 8x4x8 region; seven direction-bucket record sets merge into a few
-        // draws per region, all indexed positionally into the one shared
-        // canonical quad index buffer.
+        // S4 shared region arena: one bind group per 8x4x8 region and two
+        // lanes — seven direction-bucket record sets merge into a few
+        // `draw_indexed` calls over the one shared canonical quad index
+        // buffer plus a few vertex-pulled `draw` calls over the region's
+        // 8-byte record array.
         if include_arenas && !region_arenas.is_empty() {
-            pass.set_pipeline(region_pipeline);
-            pass.set_index_buffer(shared_index.slice(..), wgpu::IndexFormat::Uint32);
-            // Front-to-back: nearest regions rasterize first so hardware
-            // Early-Z/Hi-Z rejects occluded far terrain before it shades.
-            order_regions(
-                &mut frame_scratch.region_order,
-                region_arenas.keys().copied(),
-                camera_position,
+            // The region lane lives in `quad8b_arena`: both arena lanes are
+            // one cull decision per (section, bucket), so the merged run and
+            // its index/vertex-pulled draws cannot drift apart.
+            let counts = self.record_region_arena_lane(
+                pass,
+                target,
+                frame_scratch,
+                opaque_pipeline,
             );
-            for &(_, origin) in &frame_scratch.region_order {
-                let arena = &region_arenas[&origin];
-                if arena.draw_empty() {
-                    continue;
-                }
-                // Every merged run in this arena shades within one region
-                // AABB — one sphere∩AABB pass gives the per-draw light mask
-                // the WGSL walk ANDs against `light_count.yz`.
-                let (region_min, region_max) = region_world_aabb(origin);
-                let region_mask = draw_light_mask(region_min, region_max, lights);
-                let mut bound = false;
-                for (bucket, records) in arena.bucket_records.iter().enumerate() {
-                    // Merged run of consecutive kept records sharing
-                    // one fade value: (start, end, fade_bits).
-                    let mut run: Option<(u32, u32, u32)> = None;
-                    for record in records {
-                        let coord = &record.coord;
-                        let culled = culled_sections.contains(coord);
-                        let kept = !culled
-                            && section_draw_mask(
-                                *coord,
-                                camera_position,
-                                section_protrusion(render_meta, *coord),
-                            ) >> bucket
-                                & 1
-                                != 0;
-                        if !kept {
-                            if !culled {
-                                skipped_buckets += 1;
-                            }
-                            if let Some((start, end, fade_bits)) = run.take() {
-                                let off = slot(
-                                    COMPOSITE_IDENTITY,
-                                    f32::from_bits(fade_bits),
-                                    1.0,
-                                    region_mask,
-                                );
-                                pass.set_bind_group(1, Some(draw_bg), &[off]);
-                                pass.draw_indexed(start..end, 0, 0..1);
-                                arena_draws += 1;
-                            }
-                            continue;
-                        }
-                        if !bound {
-                            pass.set_bind_group(0, Some(&arena.bind_group), &[]);
-                            pass.set_vertex_buffer(0, Some(arena.vertex_buffer.slice(..)));
-                            bound = true;
-                        }
-                        let fade = chunk_fades.fade_alpha(coord.0, coord.2);
-                        match run {
-                            Some((start, end, bits))
-                                if end == record.start && bits == fade.to_bits() =>
-                            {
-                                run = Some((start, record.end, bits));
-                            }
-                            _ => {
-                                if let Some((start, end, bits)) = run.take() {
-                                    let off = slot(
-                                        COMPOSITE_IDENTITY,
-                                        f32::from_bits(bits),
-                                        1.0,
-                                        region_mask,
-                                    );
-                                    pass.set_bind_group(1, Some(draw_bg), &[off]);
-                                    pass.draw_indexed(start..end, 0, 0..1);
-                                    arena_draws += 1;
-                                }
-                                run = Some((record.start, record.end, fade.to_bits()));
-                            }
-                        }
-                    }
-                    if let Some((start, end, bits)) = run.take() {
-                        let off = slot(COMPOSITE_IDENTITY, f32::from_bits(bits), 1.0, region_mask);
-                        pass.set_bind_group(1, Some(draw_bg), &[off]);
-                        pass.draw_indexed(start..end, 0, 0..1);
-                        arena_draws += 1;
-                    }
-                }
-                arena_sections += emitted_section_count(
-                    &arena.bucket_records,
-                    culled_sections,
-                    camera_position,
-                    render_meta,
-                    &mut frame_scratch.arena_emitted,
-                );
-                arena_regions += usize::from(bound);
-            }
-            // Restore the per-section pipeline for the fallback path.
-            pass.set_pipeline(opaque_pipeline);
+            skipped_buckets += counts.skipped_buckets;
+            arena_draws += counts.draws;
+            arena_sections += counts.sections;
+            arena_regions += counts.regions;
         }
         // Steady frame with every live section arena-resident: the walk
         // below would visit each section only to reject it on `arena`, so the
@@ -2246,60 +2182,80 @@ impl GpuRenderer {
         } else {
             Some(live_sections.iter())
         };
-        let mut per_section_index_bound = false;
-        for (coord, section) in fallback_sections.into_iter().flatten() {
-            if section.arena.is_some()
-                || culled_sections.contains(coord)
-                || section.opaque_index_total == 0
-            {
-                continue;
-            }
-            if !per_section_index_bound {
-                // The fallback path draws the same canonical pattern — the
-                // shared buffer serves local index space identically.
-                pass.set_index_buffer(shared_index.slice(..), wgpu::IndexFormat::Uint32);
-                per_section_index_bound = true;
-            }
-            let fade = chunk_fades.fade_alpha(coord.0, coord.2);
-            let min = [
-                coord.0 as f32 * EDGE as f32,
-                coord.1 as f32 * EDGE as f32,
-                coord.2 as f32 * EDGE as f32,
-            ];
-            // The section's 16³ box is the tightest possible draw AABB —
-            // one sphere∩AABB pass narrows its light walk to the lights
-            // that can actually reach it.
-            let edge = EDGE as f32;
-            let section_mask =
-                draw_light_mask(min, [min[0] + edge, min[1] + edge, min[2] + edge], lights);
-            match section.opaque_bucket_ranges {
-                Some(ranges) => {
-                    let draw_mask = section_draw_mask(
-                        *coord,
-                        camera_position,
-                        section_protrusion(render_meta, *coord),
-                    );
-                    for (bucket, &(start, count)) in ranges.iter().enumerate() {
-                        if count == 0 {
-                            continue;
+        {
+            let scratch = &mut frame_scratch.draws;
+            let mut slot = |model: Mat4, fade: f32, alpha: f32, light_mask: u64| -> u32 {
+                let index = scratch.len();
+                scratch.push(CompositeDrawUniforms {
+                    mvp: mat4_mul(view_proj, &model),
+                    model,
+                    params: [fade, alpha, 0.0, 0.0],
+                    params2: [
+                        f32::from_bits(light_mask as u32),
+                        f32::from_bits((light_mask >> 32) as u32),
+                        0.0,
+                        0.0,
+                    ],
+                    clip_keep: PORTAL_CLIP_DISABLED,
+                    _stride_pad: [0.0; 20],
+                });
+                index as u32 * DRAW_UNIFORM_STRIDE
+            };
+            let mut per_section_index_bound = false;
+            for (coord, section) in fallback_sections.into_iter().flatten() {
+                if section.arena.is_some()
+                    || culled_sections.contains(coord)
+                    || section.opaque_index_total == 0
+                {
+                    continue;
+                }
+                if !per_section_index_bound {
+                    // The fallback path draws the same canonical pattern — the
+                    // shared buffer serves local index space identically.
+                    pass.set_index_buffer(shared_index.slice(..), wgpu::IndexFormat::Uint32);
+                    per_section_index_bound = true;
+                }
+                let fade = chunk_fades.fade_alpha(coord.0, coord.2);
+                let min = [
+                    coord.0 as f32 * EDGE as f32,
+                    coord.1 as f32 * EDGE as f32,
+                    coord.2 as f32 * EDGE as f32,
+                ];
+                // The section's 16³ box is the tightest possible draw AABB —
+                // one sphere∩AABB pass narrows its light walk to the lights
+                // that can actually reach it.
+                let edge = EDGE as f32;
+                let section_mask =
+                    draw_light_mask(min, [min[0] + edge, min[1] + edge, min[2] + edge], lights);
+                match section.opaque_bucket_ranges {
+                    Some(ranges) => {
+                        let draw_mask = section_draw_mask(
+                            *coord,
+                            camera_position,
+                            section_protrusion(render_meta, *coord),
+                        );
+                        for (bucket, &(start, count)) in ranges.iter().enumerate() {
+                            if count == 0 {
+                                continue;
+                            }
+                            if draw_mask >> bucket & 1 == 0 {
+                                skipped_buckets += 1;
+                                continue;
+                            }
+                            let off = slot(COMPOSITE_IDENTITY, fade, 1.0, section_mask);
+                            pass.set_bind_group(0, Some(&section.bind_group), &[]);
+                            pass.set_bind_group(1, Some(draw_bg), &[off]);
+                            pass.set_vertex_buffer(0, Some(section.terrain.opaque_vertices.slice(..)));
+                            pass.draw_indexed(start..start + count, 0, 0..1);
                         }
-                        if draw_mask >> bucket & 1 == 0 {
-                            skipped_buckets += 1;
-                            continue;
-                        }
+                    }
+                    None => {
                         let off = slot(COMPOSITE_IDENTITY, fade, 1.0, section_mask);
                         pass.set_bind_group(0, Some(&section.bind_group), &[]);
                         pass.set_bind_group(1, Some(draw_bg), &[off]);
                         pass.set_vertex_buffer(0, Some(section.terrain.opaque_vertices.slice(..)));
-                        pass.draw_indexed(start..start + count, 0, 0..1);
+                        pass.draw_indexed(0..section.terrain.opaque_index_count, 0, 0..1);
                     }
-                }
-                None => {
-                    let off = slot(COMPOSITE_IDENTITY, fade, 1.0, section_mask);
-                    pass.set_bind_group(0, Some(&section.bind_group), &[]);
-                    pass.set_bind_group(1, Some(draw_bg), &[off]);
-                    pass.set_vertex_buffer(0, Some(section.terrain.opaque_vertices.slice(..)));
-                    pass.draw_indexed(0..section.terrain.opaque_index_count, 0, 0..1);
                 }
             }
         }
@@ -2548,6 +2504,9 @@ impl GpuRenderer {
             _stride_pad: [0.0; 20],
         });
         let off = index as u32 * DRAW_UNIFORM_STRIDE;
+        let region_pipeline =
+            shadow.map_or(&gpu.terrain_region_pipeline, |s| &s.terrain_region_color);
+        let quad8b_pipeline = shadow.map_or(&gpu.quad8b_region_pipeline, |s| &s.quad8b_color);
         let mut sections = 0;
         for run in &indirect.cached_runs {
             let arena = &self.region_arenas[&run.origin];
@@ -2564,6 +2523,46 @@ impl GpuRenderer {
                 pass.draw_indexed_indirect(&indirect.args, u64::from(run.first) * 20);
             }
             sections += run.count as usize;
+            // The arena's 8-byte lane carries no indirect args of its own:
+            // `SECTION_CULL_WGSL` writes one `DrawIndexedIndirectArgs` per
+            // section and the vertex-pulled draw is a bare six vertices per
+            // record. The lane therefore submits its merged spans behind the
+            // frame's CPU verdict set, which is conservative by construction
+            // (it never culls a visible section). The facing-bucket mask is
+            // deliberately not applied: a bucket dropped by it is a face
+            // pointing away from the eye, which the region pipeline's
+            // back-face rasterization drops too, so the pixels are identical.
+            let mut quad8b_bound = false;
+            let mut span: Option<(u32, u32)> = None;
+            for record in arena.bucket_records.iter().flatten() {
+                if self.cull_result.contains(&record.coord) || !record.has_quad8b() {
+                    if let Some((start, end)) = span.take() {
+                        pass.draw(start..end, 0..1);
+                    }
+                    continue;
+                }
+                if !quad8b_bound {
+                    pass.set_pipeline(quad8b_pipeline);
+                    quad8b_bound = true;
+                }
+                match span {
+                    Some((start, end)) if end == record.quad8b_start => {
+                        span = Some((start, record.quad8b_end));
+                    }
+                    _ => {
+                        if let Some((start, end)) = span.take() {
+                            pass.draw(start..end, 0..1);
+                        }
+                        span = Some((record.quad8b_start, record.quad8b_end));
+                    }
+                }
+            }
+            if let Some((start, end)) = span.take() {
+                pass.draw(start..end, 0..1);
+            }
+            if quad8b_bound {
+                pass.set_pipeline(region_pipeline);
+            }
         }
         sections
     }

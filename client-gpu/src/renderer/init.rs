@@ -49,6 +49,36 @@ impl GpuRenderer {
                 bind_group_layouts: &[Some(&frame_layout)],
                 immediate_size: 0,
             });
+        // Group 0 of every region-arena pipeline: `{frame uniform, section
+        // uniform, 8-byte quad records}`. Region arenas build their single
+        // bind group from this layout, and the indexed and vertex-pulled
+        // region pipelines both declare it, so one bind serves both lanes.
+        let region_layout = ctx
+            .device
+            .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("region-arena-layout"),
+                entries: &[
+                    uniform_entry(0),
+                    uniform_entry(1),
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::VERTEX,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: wgpu::BufferSize::new(QUAD8B_BYTES as u64),
+                        },
+                        count: None,
+                    },
+                ],
+            });
+        let region_pipeline_layout =
+            ctx.device
+                .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("region-terrain-pipeline-layout"),
+                    bind_group_layouts: &[Some(&region_layout)],
+                    immediate_size: 0,
+                });
 
         let terrain_pipeline = Self::build_terrain_pipeline(
             &ctx.device,
@@ -66,7 +96,13 @@ impl GpuRenderer {
         );
         let terrain_region_pipeline = Self::build_terrain_region_pipeline(
             &ctx.device,
-            &pipeline_layout,
+            &region_pipeline_layout,
+            target_format,
+            pipeline_cache.as_ref(),
+        );
+        let quad8b_region_pipeline = Self::build_terrain_region_quad8b_pipeline(
+            &ctx.device,
+            &region_pipeline_layout,
             target_format,
             pipeline_cache.as_ref(),
         );
@@ -422,7 +458,8 @@ impl GpuRenderer {
         };
         let title_branding =
             TitleBrandingGpu::new(&ctx.device, &ctx.queue, ui_quad_layout.clone());
-        let composite = Self::build_composite(&ctx, target_format, &frame_layout, &frame_ubo);
+        let composite =
+            Self::build_composite(&ctx, target_format, &frame_layout, &region_layout, &frame_ubo);
         let particle_instancing = composite.billboard.is_some();
         // Shared stand-in uniform + bind group for sections the composed
         // pass never draws directly (arena-resident opaque with no
@@ -676,12 +713,14 @@ impl GpuRenderer {
             ctx,
             target_format,
             frame_layout,
+            region_layout,
             frame_bind_group,
             frame_ubo,
             section_ubo,
             terrain_pipeline,
             translucent_pipeline,
             terrain_region_pipeline,
+            quad8b_region_pipeline,
             lod_terrain: None,
             fog_view_distance_blocks: None,
             graphics_mode: GRAPHICS_MODE_FANCY,
@@ -859,6 +898,7 @@ impl GpuRenderer {
             bg_mesh_jobs_completed: 0,
             hiz_frames_updated: 0,
             hiz_culled_sections: 0,
+            cpu_hiz_bypassed_frames: 0,
             subpixel_culled_sections: 0,
             direction_buckets_skipped: 0,
             region_arena_draws: 0,

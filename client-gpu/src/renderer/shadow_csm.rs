@@ -683,10 +683,14 @@ pub(super) fn record_shadow_cascade<'a>(
     }
     // Arena-resident sections cast through the region depth pipeline:
     // the light needs every bucket, so the arena's committed live ranges
-    // draw positionally through the shared index buffer.
+    // draw positionally through the shared index buffer. The arena's
+    // 8-byte lane casts through its own vertex-pulled depth pipeline for
+    // the same reason — an occluder that moved off the vertex buffer must
+    // still reach the light.
     if !region_offsets.is_empty() {
         pass.set_pipeline(&shadow.terrain_region_depth);
         pass.set_index_buffer(shared_index.slice(..), wgpu::IndexFormat::Uint32);
+        let mut quad8b_bound = false;
         for (origin, offset) in region_offsets {
             let (min, max) = region_world_aabb(*origin);
             if !aabb_in_cascade(min, max, ortho) {
@@ -701,6 +705,18 @@ pub(super) fn record_shadow_cascade<'a>(
                 pass.draw_indexed(start..end, 0, 0..1);
                 emitted += 1;
             });
+            arena.for_each_live_quad8b_range(|start, end| {
+                if !quad8b_bound {
+                    pass.set_pipeline(&shadow.quad8b_depth);
+                    quad8b_bound = true;
+                }
+                pass.draw(start..end, 0..1);
+                emitted += 1;
+            });
+            if quad8b_bound {
+                pass.set_pipeline(&shadow.terrain_region_depth);
+                quad8b_bound = false;
+            }
         }
     }
     pass.set_pipeline(&shadow.lit_depth);

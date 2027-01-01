@@ -201,6 +201,10 @@ pub(super) struct ShadowGpu {
     /// `vs_terrain` variant reading the region-vertex layout for
     /// arena-resident shadow casters.
     pub(super) terrain_region_depth: wgpu::RenderPipeline,
+    /// `terrain_region_depth`'s twin for the arena's 8-byte lane: a
+    /// vertex-pulled depth-only caster, so sections whose quads moved off
+    /// the vertex buffer still occlude.
+    pub(super) quad8b_depth: wgpu::RenderPipeline,
     pub(super) lit_depth: wgpu::RenderPipeline,
     pub(super) instanced_depth: wgpu::RenderPipeline,
     /// Negotiated driver pipeline cache — lazily built cutout/stained
@@ -209,6 +213,9 @@ pub(super) struct ShadowGpu {
     pub(super) terrain_color: wgpu::RenderPipeline,
     /// Shadow-sampling `terrain_vs` variant for region-arena draws.
     pub(super) terrain_region_color: wgpu::RenderPipeline,
+    /// `terrain_region_color`'s vertex-pulled twin for the arena's 8-byte
+    /// lane, sharing its module's fragment stage byte for byte.
+    pub(super) quad8b_color: wgpu::RenderPipeline,
     pub(super) lit_color: wgpu::RenderPipeline,
     pub(super) lit_alpha_color: wgpu::RenderPipeline,
     pub(super) instanced_color: wgpu::RenderPipeline,
@@ -622,6 +629,19 @@ impl ShadowGpu {
                 ],
                 immediate_size: 0,
             });
+        // Region-arena casters bind their own group 1 (frame + section
+        // uniforms + the 8-byte quad lane), so both region depth pipelines
+        // need the arena's group-0 layout in place of the per-section one.
+        let caster_region_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("shadow-region-depth-pipeline-layout"),
+                bind_group_layouts: &[
+                    Some(&caster_layout),
+                    Some(&composite.region_layout),
+                    Some(&composite.draw_layout),
+                ],
+                immediate_size: 0,
+            });
         let caster_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("shadow-caster-module"),
             source: wgpu::ShaderSource::Wgsl(Cow::Owned(compact_caster_wgsl(false))),
@@ -678,6 +698,41 @@ impl ShadowGpu {
             "vs_terrain",
             &[Some(TERRAIN_VERTEX_LAYOUT)],
         );
+        // The 8-byte lane casts through the same region depth shader with
+        // its `vs_terrain` entry rewritten to pull records, so it needs no
+        // vertex buffer at all and cannot miss an occluder.
+        let caster_quad8b_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("shadow-caster-region-quad8b-module"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Owned(quad8b_caster_wgsl(&compact_caster_wgsl(
+                true,
+            )))),
+        });
+        let quad8b_depth = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("shadow-region-terrain-quad8b"),
+            layout: Some(&caster_region_layout),
+            vertex: wgpu::VertexState {
+                module: &caster_quad8b_module,
+                entry_point: Some("vs_terrain"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState {
+                cull_mode: Some(wgpu::Face::Front),
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                bias: wgpu::DepthBiasState {
+                    constant: 1,
+                    slope_scale: 1.5,
+                    clamp: 0.0,
+                },
+                ..depth_state(true)
+            }),
+            multisample: Default::default(),
+            fragment: None,
+            multiview_mask: None,
+            cache: pipeline_cache,
+        });
         let lit_depth = depth_pipeline(
             "shadow-lit",
             &caster_module,
@@ -701,6 +756,20 @@ impl ShadowGpu {
             ],
             immediate_size: 0,
         });
+        // Region receivers bind the arena's group 0, so both region colour
+        // pipelines take the arena layout ahead of the shared draw/env and
+        // cascade groups.
+        let region_terrain_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("shadowed-composite-terrain-region"),
+                bind_group_layouts: &[
+                    Some(&composite.region_layout),
+                    Some(&composite.draw_layout),
+                    Some(&composite.env_layout),
+                    Some(shadow_layout),
+                ],
+                immediate_size: 0,
+            });
         // Same four bind-group set `CompositeGpu::pack_lit_layout`
         // declares — reuse the shared object so pack sub-world
         // pipelines and the built-in shadow receivers are layout-equal.
@@ -772,11 +841,35 @@ impl ShadowGpu {
         );
         let terrain_region_color = color_pipeline(
             "shadowed-terrain-region-color",
-            &terrain_layout,
+            &region_terrain_layout,
             &terrain_region_module,
             "terrain_vs",
             "terrain_fs",
             &[Some(TERRAIN_VERTEX_LAYOUT)],
+            None,
+            true,
+            Some(wgpu::Face::Back),
+        );
+        let quad8b_region_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("shadowed-terrain-region-quad8b"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Owned(composed_shadow_wgsl(
+                &quad8b_region_wgsl(
+                    &region_opaque_wgsl(&compact_terrain_wgsl(
+                        &terrain_wgsl(ctx.report.shader_f16),
+                        Some("terrain_vs"),
+                    )),
+                    "terrain_vs",
+                ),
+                true,
+            ))),
+        });
+        let quad8b_color = color_pipeline(
+            "shadowed-terrain-region-quad8b",
+            &region_terrain_layout,
+            &quad8b_region_module,
+            "terrain_vs",
+            "terrain_fs",
+            &[],
             None,
             true,
             Some(wgpu::Face::Back),
@@ -843,10 +936,12 @@ impl ShadowGpu {
             draw_capacity,
             terrain_depth,
             terrain_region_depth,
+            quad8b_depth,
             lit_depth,
             instanced_depth,
             terrain_color,
             terrain_region_color,
+            quad8b_color,
             lit_color,
             lit_alpha_color,
             instanced_color,

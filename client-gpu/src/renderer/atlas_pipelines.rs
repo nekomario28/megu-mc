@@ -13,6 +13,15 @@ pub(super) struct CompositeGpu {
     pub(super) terrain_opaque_pipeline: wgpu::RenderPipeline,
     /// `terrain_opaque_pipeline`'s region-vertex variant for arena draws.
     pub(super) terrain_region_pipeline: wgpu::RenderPipeline,
+    /// The same region module with its entry point rewritten to pull 8-byte
+    /// [`RegionQuad8b`] records by `@builtin(vertex_index)`: no vertex buffer
+    /// and no index buffer are bound, and the fragment stage is the region
+    /// pipeline's untouched `terrain_fs`.
+    pub(super) quad8b_region_pipeline: wgpu::RenderPipeline,
+    /// Group 0 of the region pipelines: `{frame uniform, section uniform,
+    /// quad8b records}`. Region arenas build every bind group from this
+    /// layout, so both the indexed and the vertex-pulled lane bind one group.
+    pub(super) region_layout: wgpu::BindGroupLayout,
     pub(super) terrain_alpha_pipeline: wgpu::RenderPipeline,
     /// Batched translucent terrain variant of `terrain_alpha_pipeline`: the
     /// shared `TranslucentArena` supplies the vertex and index streams, the

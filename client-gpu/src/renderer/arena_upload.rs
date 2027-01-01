@@ -2,6 +2,7 @@
 //! Region arena packing, upload staging, culling verdicts, and the
 //! region/draw WGSL built from those budgets.
 
+use super::quad8b_arena::QUAD8B_VERTICES_PER_QUAD;
 use super::*;
 
 /// Speculative `section_geometry` output produced by the mesh worker pool
@@ -32,7 +33,15 @@ pub(super) struct ArenaSlot {
     /// `(first, count)` of each bucket inside the section's local opaque
     /// index stream; the shared index buffer keeps these exact ranges —
     /// a slot's global span is `vertex_offset / 4 * 6 + (first, count)`.
+    /// Only the quads the 8-byte lane could not express land here.
     pub(super) bucket_ranges: [(u32, u32); DIRECTION_BUCKETS],
+    /// First 8-byte record of the section inside the arena's quad buffer
+    /// (its `Quad8bArena` lane), and how many records it holds.
+    pub(super) quad8b_offset: u32,
+    pub(super) quad8b_count: u32,
+    /// `(first, count)` of each bucket in the arena's quad buffer, in
+    /// *records* — the vertex-pulled lane's draw ranges.
+    pub(super) quad8b_bucket_ranges: [(u32, u32); DIRECTION_BUCKETS],
 }
 
 /// A contiguous `(coord, index range)` record in one direction bucket of
@@ -45,6 +54,19 @@ pub(super) struct ArenaDrawRecord {
     pub(super) start: u32,
     /// End index inside the shared quad index buffer (exclusive).
     pub(super) end: u32,
+    /// The same bucket's quads on the 8-byte vertex-pulled lane, in
+    /// *vertices* of the arena's quad buffer — `6` per record, so a
+    /// merged run draws `quad8b_start..quad8b_end` with no index buffer
+    /// bound. Empty when the bucket's quads all fell to the index lane.
+    pub(super) quad8b_start: u32,
+    pub(super) quad8b_end: u32,
+}
+
+impl ArenaDrawRecord {
+    /// Whether this record has quads on the vertex-pulled lane.
+    pub(super) fn has_quad8b(&self) -> bool {
+        self.quad8b_end > self.quad8b_start
+    }
 }
 
 /// Floor for a [`RegionArena`]'s first vertex-buffer allocation.
@@ -74,6 +96,58 @@ pub(super) fn arena_vertex_capacity_bytes(needed_bytes: usize, slab_bytes: usize
     needed_bytes.max(floor).next_power_of_two().min(slab)
 }
 
+/// One [`RegionArena`]'s group 0: the shared frame uniform, the region's
+/// own section uniform and its 8-byte record lane.
+///
+/// The record array rides *this* group rather than a group of its own so
+/// every region pipeline keeps the bind-group count it already declares:
+/// the shadow-receiver chain spends group 3 on the cascade bindings, and
+/// a fifth group would exceed `max_bind_groups`.
+fn region_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    frame_ubo: &wgpu::Buffer,
+    uniform: &wgpu::Buffer,
+    quad8b: &wgpu::Buffer,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("region-arena-bind-group"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: frame_ubo.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: uniform.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: quad8b.as_entire_binding(),
+            },
+        ],
+    })
+}
+
+/// Next record-buffer size for a [`Quad8bArena`] holding `needed_bytes`,
+/// given the topology's slab increment.
+///
+/// The 8-byte lane is 48 bytes per quad smaller than the stream it
+/// replaces, so it must not inherit [`ARENA_VERTEX_GROWTH_FLOOR_BYTES`]'s
+/// 256 KiB floor — that would reserve 256 KiB for a region holding a
+/// handful of sections and hand back the memory the lane just saved. It
+/// doubles from one 64-record allocation instead, and steps in whole
+/// slabs once it passes one.
+fn quad8b_capacity_bytes(needed_bytes: usize, slab_bytes: usize) -> usize {
+    let floor = QUAD8B_BYTES * 64;
+    let slab = slab_bytes.max(floor);
+    if needed_bytes > slab {
+        return needed_bytes.next_multiple_of(slab);
+    }
+    needed_bytes.max(floor).next_power_of_two().min(slab)
+}
+
 /// Shared vertex arena over one 8x4x8-section region (the
 /// [`RenderRegions`] grid): 12-byte `CompactVoxelVertex` streams upload
 /// into one vertex buffer through the persistent [`UploadStagingRing`] as
@@ -81,6 +155,16 @@ pub(super) fn arena_vertex_capacity_bytes(needed_bytes: usize, slab_bytes: usize
 /// single global shared quad index buffer serves every direction-bucket
 /// draw positionally — no per-region index buffer, index rebuild, or
 /// index upload exists at all.
+///
+/// Two lanes share the region: [`Self::quad8b`] holds every quad the
+/// 8-byte [`RegionQuad8b`] record can express (drawn by the
+/// vertex-pulling pipelines with neither a vertex nor an index buffer
+/// bound) and the 12-byte `vertex_buffer` holds the overflow quads the
+/// record cannot reproduce — a vertex tint, a smooth-lighting gradient,
+/// a fractional slab `y`, a 16-bit state id, a diagonal-flipped
+/// triangulation. Each bucket contributes the same
+/// [`ArenaDrawRecord`] to both lanes, so culling and the fade merge stay
+/// one decision per (section, bucket).
 pub(super) struct RegionArena {
     /// Vertices appended past the free list (the arena's high-water
     /// vertex count; holes live in `vertex_free`).
@@ -117,16 +201,110 @@ pub(super) struct RegionArena {
     pub(super) empty_frames: u32,
     /// `section` uniform holding the region-minimum world origin.
     pub(super) _uniform: wgpu::Buffer,
-    /// `{frame_ubo, region uniform}` on the shared frame layout — serves
-    /// the simple, composite, and shadow-caster pipelines alike.
+    /// `{frame_ubo, region uniform, quad8b records}` on the shared
+    /// [`Self::region_layout`] — serves the simple, composite, and
+    /// shadow-caster region pipelines alike.
     pub(super) bind_group: wgpu::BindGroup,
+    /// Layout [`Self::bind_group`] was built from; cloned so growth can
+    /// rebind without threading it back through every call site.
+    pub(super) region_layout: wgpu::BindGroupLayout,
+    /// `frame` uniform the bind group's binding 0 points at.
+    pub(super) frame_ubo: wgpu::Buffer,
+    /// The 8-byte [`RegionQuad8b`] record lane: every quad
+    /// [`try_pack_region_quad8b`] could express, at 8 bytes instead of
+    /// four 12-byte vertices. Drawn by the vertex-pulling pipelines with
+    /// no vertex or index buffer bound; the 12-byte fragment of the
+    /// section's stream (`vertex_buffer`) keeps only the overflow quads.
+    pub(super) quad8b: Quad8bArena,
+}
+
+/// The per-region 8-byte record lane: a grow-only storage buffer, its
+/// first-fit free list and the staged partial writes the DMA cap admits.
+///
+/// The buffer is `STORAGE | COPY_DST` so the persistent staging ring can
+/// DMA a section's records into place, and it is bound into the arena's
+/// own group 0 as binding 2 — the vertex-pulling pipelines read it as
+/// `array<RegionQuad8b>`.
+pub(super) struct Quad8bArena {
+    pub(super) buffer: wgpu::Buffer,
+    /// Records the buffer holds (its allocation, not its occupancy).
+    pub(super) capacity: u32,
+    /// Records appended past the free list (the lane's high-water mark).
+    pub(super) high_water: u32,
+    /// First-fit free list of `(offset, len)` record holes, coalesced.
+    pub(super) free: Vec<(u32, u32)>,
+    /// Highest record whose bytes have reached `buffer` (the growth copy
+    /// preserves exactly this committed prefix).
+    pub(super) flushed: u32,
+    /// Serialized record payloads staged by [`RegionArena::insert`],
+    /// keyed by coord so a superseded or removed slot drops its staged
+    /// write: entries here are *not yet on the GPU*.
+    pub(super) pending: BTreeMap<SectionCoord, (u64, Vec<u8>)>,
+}
+
+impl Quad8bArena {
+    /// One region's record buffer, allocated at the smallest useful size
+    /// — growth is geometric, exactly like the vertex buffer's.
+    fn new(device: &wgpu::Device) -> Self {
+        Self {
+            buffer: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("region-arena-quad8b"),
+                size: (QUAD8B_BYTES * 64) as u64,
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_DST
+                    | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            }),
+            capacity: 64,
+            high_water: 0,
+            free: Vec::new(),
+            flushed: 0,
+            pending: BTreeMap::new(),
+        }
+    }
+
+    /// Free `offset..offset+len` back into the first-fit list.
+    fn release(&mut self, offset: u32, len: u32) {
+        if len == 0 {
+            return;
+        }
+        self.free.push((offset, len));
+        self.free.sort_unstable();
+        let mut merged: Vec<(u32, u32)> = Vec::with_capacity(self.free.len());
+        for &(off, length) in &self.free {
+            match merged.last_mut() {
+                Some((mo, ml)) if *mo + *ml == off => *ml += length,
+                _ => merged.push((off, length)),
+            }
+        }
+        self.free = merged;
+    }
+
+    /// First-fit allocation of `len` records, appending past the free
+    /// list when no hole is big enough.
+    fn alloc(&mut self, len: u32) -> u32 {
+        if let Some(index) = self
+            .free
+            .iter()
+            .position(|&(_, hole_len)| hole_len >= len)
+        {
+            let (offset, hole_len) = self.free.remove(index);
+            if hole_len > len {
+                self.free.push((offset + len, hole_len - len));
+            }
+            return offset;
+        }
+        let offset = self.high_water;
+        self.high_water += len;
+        offset
+    }
 }
 
 impl RegionArena {
     pub(in crate::renderer) fn new(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        frame_layout: &wgpu::BindGroupLayout,
+        region_layout: &wgpu::BindGroupLayout,
         frame_ubo: &wgpu::Buffer,
         origin: [i32; 3],
     ) -> Self {
@@ -138,6 +316,7 @@ impl RegionArena {
                 | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
+        let quad8b = Quad8bArena::new(device);
         let uniform = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("region-arena-uniform"),
             size: std::mem::size_of::<SectionUniforms>() as u64,
@@ -164,20 +343,7 @@ impl RegionArena {
                 _pad_origin_i: 0,
             }),
         );
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("region-arena-bind-group"),
-            layout: frame_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: frame_ubo.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: uniform.as_entire_binding(),
-                },
-            ],
-        });
+        let bind_group = region_bind_group(device, region_layout, frame_ubo, &uniform, &quad8b.buffer);
         Self {
             vertex_high_water: 0,
             vertex_free: Vec::new(),
@@ -193,7 +359,23 @@ impl RegionArena {
             empty_frames: 0,
             _uniform: uniform,
             bind_group,
+            region_layout: region_layout.clone(),
+            frame_ubo: frame_ubo.clone(),
+            quad8b,
         }
+    }
+
+    /// Rebuild [`Self::bind_group`] after the record lane's buffer was
+    /// replaced by a growth — the group holds the buffer handle, so a
+    /// stale one would bind freed VRAM.
+    fn rebind(&mut self, device: &wgpu::Device) {
+        self.bind_group = region_bind_group(
+            device,
+            &self.region_layout,
+            &self.frame_ubo,
+            &self._uniform,
+            &self.quad8b.buffer,
+        );
     }
 
     /// Shared-index offset where the arena's quad `0` lives: the shared
@@ -207,6 +389,14 @@ impl RegionArena {
     /// absent or still waiting on the DMA cap.
     pub(in crate::renderer) fn draw_empty(&self) -> bool {
         self.bucket_records.iter().all(|records| records.is_empty())
+    }
+
+    /// How many quads this region holds on each lane, as
+    /// [`Quad8bArenaStats`] accumulates them.
+    pub(in crate::renderer) fn quad8b_totals(&self) -> (u64, u64) {
+        let quad8b = u64::from(self.quad8b.high_water);
+        let overflow = u64::from(self.vertex_high_water / 4);
+        (quad8b, overflow)
     }
 
     /// Free `offset..offset+len` back into the first-fit list.
@@ -246,16 +436,21 @@ impl RegionArena {
         offset
     }
 
-    /// Insert or replace `coord`'s opaque stream: the 12-byte
-    /// `CompactVoxelVertex` payload serializes straight into a staged
-    /// partial write at the slot's byte offset. The section-in-region
-    /// word rides in compact-attribute bits 20-27 — quad extents and
-    /// the corner index are dead on the GPU since the slot draws through
-    /// the shared quad index buffer (`COMPACT_VERTEX_WGSL_UNPACK_REGION`
-    /// lifts them back into `attributes` bits 24-31). A quad outside the
+    /// Insert or replace `coord`'s opaque stream, splitting it across the
+    /// two lanes.
+    ///
+    /// Each quad goes through [`try_pack_region_quad8b`]: a packed quad
+    /// contributes one 8-byte record to [`Self::quad8b`], everything else
+    /// serializes as four 12-byte `CompactVoxelVertex` records into the
+    /// staged vertex write. The section-in-region word rides q
+    /// `word1` bits 15-22 for the packed lane and compact-attribute bits
+    /// 20-27 for the overflow lane (`COMPACT_VERTEX_WGSL_UNPACK_REGION`
+    /// lifts those back into `attributes` bits 24-31). A quad outside the
     /// compact section-local domain stages as four zeroed vertices — a
     /// degenerate, invisible quad — rather than truncating bits the
-    /// format cannot express; returns how many quads fell outside.
+    /// format cannot express; the returned count is how many quads fell
+    /// outside that domain, while the packed lane's adoption rate is
+    /// visible through [`Self::quad8b_totals`].
     pub(in crate::renderer) fn insert(
         &mut self,
         coord: SectionCoord,
@@ -266,33 +461,103 @@ impl RegionArena {
         if let Some(old) = self.slots.remove(&coord) {
             self.remove_slot_records(coord);
             self.release_vertices(old.vertex_offset, old.vertex_count);
+            self.quad8b.release(old.quad8b_offset, old.quad8b_count);
         }
-        let vertex_count = vertices.len() as u32;
-        let vertex_offset = self.alloc_vertices(vertex_count);
-        let mut bytes = Vec::with_capacity(vertices.len() * REGION_VERTEX_BYTES);
+        // Bucket membership, in quads: the stream is bucket-ordered, so a
+        // single advancing cursor labels every quad. Ranges arrive in
+        // *index* units (six per quad) and partition the stream.
+        let bucket_span: [(u32, u32); DIRECTION_BUCKETS] =
+            bucket_ranges.map(|(first, count)| (first / 6, (first + count) / 6));
+        let mut payload_vertices = Vec::with_capacity(vertices.len() * REGION_VERTEX_BYTES);
+        let mut payload_quads = Vec::with_capacity(vertices.len() / 4 * QUAD8B_BYTES);
+        let mut bucket_out = [(0u32, 0u32); DIRECTION_BUCKETS];
+        let mut quad8b_bucket_out = [(0u32, 0u32); DIRECTION_BUCKETS];
         let mut bad_quads = 0u64;
-        for quad in vertices.chunks(4) {
-            if quad.iter().all(compact_arena_representable) {
-                for vertex in quad {
-                    for word in compact_arena_words(vertex, section_word) {
-                        bytes.extend_from_slice(&word.to_ne_bytes());
+        let mut bucket_ptr = 0usize;
+        let mut overflow_quads = 0u32;
+        let mut quad8b_quads = 0u32;
+        for (quad_index, quad) in vertices.chunks_exact(4).enumerate() {
+            while bucket_ptr < DIRECTION_BUCKETS
+                && quad_index as u32 >= bucket_span[bucket_ptr].1
+            {
+                bucket_ptr += 1;
+            }
+            let bucket = (bucket_ptr < DIRECTION_BUCKETS
+                && quad_index as u32 >= bucket_span[bucket_ptr].0)
+                .then_some(bucket_ptr);
+            let record: [PackedVertex; 4] = std::array::from_fn(|corner| quad[corner]);
+            if let Some(packed) = try_pack_region_quad8b(&record, section_word) {
+                if let Some(bucket) = bucket {
+                    let span = &mut quad8b_bucket_out[bucket];
+                    if span.1 == 0 {
+                        *span = (quad8b_quads, 0);
                     }
+                    span.1 += 1;
                 }
-            } else {
+                quad8b_quads += 1;
+                payload_quads.extend_from_slice(bytemuck::bytes_of(&packed));
+                continue;
+            }
+            let representable = quad.iter().all(compact_arena_representable);
+            if !representable {
                 bad_quads += 1;
-                bytes.extend_from_slice(&[0u8; REGION_VERTEX_BYTES * 4]);
+            }
+            if let Some(bucket) = bucket {
+                let span = &mut bucket_out[bucket];
+                if span.1 == 0 {
+                    *span = (overflow_quads * 6, 0);
+                }
+                span.1 += 6;
+            }
+            overflow_quads += 1;
+            for vertex in quad {
+                if representable {
+                    for word in compact_arena_words(vertex, section_word) {
+                        payload_vertices.extend_from_slice(&word.to_ne_bytes());
+                    }
+                } else {
+                    payload_vertices.extend_from_slice(&[0u8; REGION_VERTEX_BYTES]);
+                }
             }
         }
-        self.pending_vertex_writes.insert(
-            coord,
-            (u64::from(vertex_offset) * REGION_VERTEX_BYTES as u64, bytes),
-        );
+        let vertex_offset = if overflow_quads == 0 {
+            0
+        } else {
+            self.alloc_vertices(overflow_quads * 4)
+        };
+        let quad8b_offset = if quad8b_quads == 0 {
+            0
+        } else {
+            self.quad8b.alloc(quad8b_quads)
+        };
+        if !payload_vertices.is_empty() {
+            self.pending_vertex_writes.insert(
+                coord,
+                (
+                    u64::from(vertex_offset) * REGION_VERTEX_BYTES as u64,
+                    payload_vertices,
+                ),
+            );
+        } else {
+            self.pending_vertex_writes.remove(&coord);
+        }
+        if !payload_quads.is_empty() {
+            self.quad8b.pending.insert(
+                coord,
+                (u64::from(quad8b_offset) * QUAD8B_BYTES as u64, payload_quads),
+            );
+        } else {
+            self.quad8b.pending.remove(&coord);
+        }
         self.slots.insert(
             coord,
             ArenaSlot {
                 vertex_offset,
-                vertex_count,
-                bucket_ranges,
+                vertex_count: overflow_quads * 4,
+                bucket_ranges: bucket_out,
+                quad8b_offset,
+                quad8b_count: quad8b_quads,
+                quad8b_bucket_ranges: quad8b_bucket_out,
             },
         );
         self.vertex_dirty = true;
@@ -307,9 +572,11 @@ impl RegionArena {
         if let Some(old) = self.slots.remove(&coord) {
             self.remove_slot_records(coord);
             self.release_vertices(old.vertex_offset, old.vertex_count);
+            self.quad8b.release(old.quad8b_offset, old.quad8b_count);
             self.index_dirty = !self.pending_vertex_writes.is_empty();
         }
         self.pending_vertex_writes.remove(&coord);
+        self.quad8b.pending.remove(&coord);
     }
 
     /// O(1) incremental unpublish of one slot's bucket records via swap-remove.
@@ -332,16 +599,26 @@ impl RegionArena {
     }
 
     /// O(1) incremental publish of one DMA-committed slot's bucket records.
+    ///
+    /// A record always carries both lanes: the bucket's overflow span in
+    /// shared-index space and its 8-byte lane span in vertex space, either
+    /// possibly empty. Culling and the fade merge therefore stay one
+    /// decision per (section, bucket).
     fn publish_slot_records(&mut self, coord: SectionCoord) {
         self.remove_slot_records(coord);
         let Some(slot) = self.slots.get(&coord).copied() else {
             return;
         };
         let global = slot.vertex_offset / 4 * 6;
+        // Bucket spans are section-local; the slot's base puts them in the
+        // arena's record space.
+        let quad8b_base = slot.quad8b_offset;
         let mut positions = [u32::MAX; DIRECTION_BUCKETS];
         let mut any = false;
-        for (bucket, &(first, count)) in slot.bucket_ranges.iter().enumerate() {
-            if count == 0 {
+        for bucket in 0..DIRECTION_BUCKETS {
+            let (first, count) = slot.bucket_ranges[bucket];
+            let (quad8b_first, quad8b_count) = slot.quad8b_bucket_ranges[bucket];
+            if count == 0 && quad8b_count == 0 {
                 continue;
             }
             let pos = self.bucket_records[bucket].len() as u32;
@@ -349,6 +626,9 @@ impl RegionArena {
                 coord,
                 start: global + first,
                 end: global + first + count,
+                quad8b_start: (quad8b_base + quad8b_first) * QUAD8B_VERTICES_PER_QUAD,
+                quad8b_end: (quad8b_base + quad8b_first + quad8b_count)
+                    * QUAD8B_VERTICES_PER_QUAD,
             });
             positions[bucket] = pos;
             any = true;
@@ -384,6 +664,41 @@ impl RegionArena {
         }
     }
 
+    /// Visit the merged 8-byte-lane ranges covering every committed slot
+    /// across all buckets — the vertex-pulled twin of
+    /// [`Self::for_each_live_range`], in *vertices* of the record buffer
+    /// (six per record, so no index buffer is bound).
+    pub(in crate::renderer) fn for_each_live_quad8b_range(
+        &self,
+        mut emit: impl FnMut(u32, u32),
+    ) {
+        for records in &self.bucket_records {
+            let mut run: Option<(u32, u32)> = None;
+            for record in records {
+                if !record.has_quad8b() {
+                    if let Some((start, end)) = run.take() {
+                        emit(start, end);
+                    }
+                    continue;
+                }
+                match run {
+                    Some((start, end)) if end == record.quad8b_start => {
+                        run = Some((start, record.quad8b_end));
+                    }
+                    _ => {
+                        if let Some((start, end)) = run.take() {
+                            emit(start, end);
+                        }
+                        run = Some((record.quad8b_start, record.quad8b_end));
+                    }
+                }
+            }
+            if let Some((start, end)) = run {
+                emit(start, end);
+            }
+        }
+    }
+
     /// Flush staged vertex inserts to the GPU through the persistent
     /// staging ring, honoring this frame's remaining DMA byte budget
     /// (`dma_remaining` is shared across all arenas so the per-frame cap
@@ -406,6 +721,9 @@ impl RegionArena {
     ) -> (u32, bool) {
         let mut buffers_replaced = false;
         let mut staged = 0u32;
+        // Coords whose bytes reached the GPU this call; a slot publishes
+        // once both lanes are clear of staged writes.
+        let mut touched: Vec<SectionCoord> = Vec::new();
         if self.vertex_dirty {
             let stride = REGION_VERTEX_BYTES as u64;
             let needed = self.vertex_high_water as usize;
@@ -436,7 +754,7 @@ impl RegionArena {
                 self.vertex_buffer = new_buffer;
                 buffers_replaced = true;
             }
-            let mut committed = Vec::new();
+            let first_touched = touched.len();
             for (&coord, (byte_offset, bytes)) in &self.pending_vertex_writes {
                 let len = bytes.len() as u64;
                 if len > *dma_remaining {
@@ -458,19 +776,89 @@ impl RegionArena {
                 self.flushed_vertex_len = self
                     .flushed_vertex_len
                     .max((byte_offset + len) as u32 / stride as u32);
-                committed.push(coord);
+                touched.push(coord);
                 staged += 1;
             }
-            for coord in committed {
+            for &coord in &touched[first_touched..] {
                 self.pending_vertex_writes.remove(&coord);
-                self.publish_slot_records(coord);
             }
-            if self.pending_vertex_writes.is_empty() {
+        }
+        // The 8-byte lane drains under the same per-frame cap. Its buffer
+        // grows geometrically too, preserving the committed prefix the
+        // same way; a replacement rebinds group 0 because that group holds
+        // the buffer handle.
+        if self.vertex_dirty {
+            let needed = self.quad8b.high_water;
+            if needed > self.quad8b.capacity {
+                let live_bytes = u64::from(self.quad8b.flushed) * QUAD8B_BYTES as u64;
+                let cap_bytes =
+                    quad8b_capacity_bytes(needed as usize * QUAD8B_BYTES, slab_vertex_bytes)
+                        as u64;
+                self.quad8b.capacity = (cap_bytes / QUAD8B_BYTES as u64) as u32;
+                let new_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("region-arena-quad8b"),
+                    size: cap_bytes,
+                    usage: wgpu::BufferUsages::STORAGE
+                        | wgpu::BufferUsages::COPY_DST
+                        | wgpu::BufferUsages::COPY_SRC,
+                    mapped_at_creation: false,
+                });
+                if live_bytes > 0 {
+                    encoder.copy_buffer_to_buffer(
+                        &self.quad8b.buffer,
+                        0,
+                        &new_buffer,
+                        0,
+                        live_bytes,
+                    );
+                }
+                self.quad8b.buffer = new_buffer;
+                self.rebind(device);
+                buffers_replaced = true;
+            }
+            let first_touched = touched.len();
+            for (&coord, (byte_offset, bytes)) in &self.quad8b.pending {
+                let len = bytes.len() as u64;
+                if len > *dma_remaining {
+                    ring.staging_ring_dma_defers += 1;
+                    break;
+                }
+                *dma_remaining -= len;
+                ring.stage_copy(
+                    device,
+                    queue,
+                    encoder,
+                    &self.quad8b.buffer,
+                    *byte_offset,
+                    bytes,
+                );
+                self.quad8b.flushed = self
+                    .quad8b
+                    .flushed
+                    .max((byte_offset + len) as u32 / QUAD8B_BYTES as u32);
+                touched.push(coord);
+                staged += 1;
+            }
+            for &coord in &touched[first_touched..] {
+                self.quad8b.pending.remove(&coord);
+            }
+            if self.pending_vertex_writes.is_empty() && self.quad8b.pending.is_empty() {
                 self.flushed_vertex_len = self.flushed_vertex_len.max(self.vertex_high_water);
+                self.quad8b.flushed = self.quad8b.flushed.max(self.quad8b.high_water);
                 self.vertex_dirty = false;
             }
         }
-        self.index_dirty = !self.pending_vertex_writes.is_empty();
+        // Publish every slot whose *both* lanes are now GPU-resident: a
+        // section with a single lane never shows up in the other lane's
+        // committed list, so the residency test has to run on the maps.
+        for coord in touched {
+            if !self.pending_vertex_writes.contains_key(&coord)
+                && !self.quad8b.pending.contains_key(&coord)
+            {
+                self.publish_slot_records(coord);
+            }
+        }
+        self.index_dirty = !self.pending_vertex_writes.is_empty() || !self.quad8b.pending.is_empty();
         (staged, buffers_replaced)
     }
 }

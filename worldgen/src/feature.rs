@@ -14,6 +14,10 @@ use crate::generation_math::*;
 use crate::generation_providers::*;
 use crate::json::{jarr, jbool, jf32, jint, jnum, jparse, js, jstr, J};
 use crate::trace_env::{env_flag, env_str};
+use crate::pop_parallel::{
+    dispatch_jobs, promote_full_chunks, release_dependents, PoolJob, PoolMsg, PopBoxes, PopQueue,
+    PopQueueCv, PopQueueState,
+};
 use crate::worldgen::*;
 use std::collections::{HashMap, HashSet};
 #[cfg(test)]
@@ -8976,7 +8980,7 @@ fn perf_ore_parity_and_timing() {
         let mut rows = Vec::new();
         for (cx, cz) in buckets {
             if let Some(map) = g.feat_map(cx, cz) {
-                rows.extend(map.iter().map(|(&index, &state)| (cx, cz, index, state)));
+                rows.extend(map.iter().map(|(index, state)| (cx, cz, index, state)));
             }
         }
         rows.sort_unstable();
@@ -13425,7 +13429,7 @@ type WorkerDirectMarks = Vec<((i32, i32), Vec<(i32, i32, i32)>)>;
 /// What one worker hands back: every write and mark the placement loop produced, plus the
 /// ticks and direct marks it filed on its scratch `Gen`. The owner replays them in `pending`
 /// order at the wave commit.
-struct PopulateWorkerResult {
+pub(crate) struct PopulateWorkerResult {
     wr: crate::generation_context::FlatChunkWriteMap,
     shape_marks: Vec<(i32, i32, i32)>,
     direct_marks: WorkerDirectMarks,
@@ -13629,16 +13633,19 @@ struct TickBatch {
     fluids: Vec<GeneratedTick>,
 }
 
-/// The owner continuation of one worker result: land the worker's state, run the same
-/// promotion boundary as the serial arm, and hand its final write map back for the flush.
+/// The owner continuation of one worker result: land the worker's state — its columns, biome
+/// unions, heightmap and marks — then hand the chunk's promotion boundary and its cell flush to
+/// the pool as one job.
+///
+/// Everything left here is metadata: the arrival set, the `FULL` table and the mark buckets. The
+/// promotion pass and the cell inserts that used to serialise this loop are
+/// `pop_parallel::run_promo_job`, which is what takes them off the single owner thread.
 fn commit_populate(
     g: &mut Gen,
     view: &crate::worldgen::PopReadView,
     (sx, sz): (i32, i32),
+    index: usize,
     res: PopulateWorkerResult,
-    pref_state: &mut Vec<u8>,
-    pref_secs: &mut Vec<Option<std::sync::Arc<[u32; 4096]>>>,
-    mark_states: &mut Vec<u32>,
 ) -> CommitOutput {
     let PopulateWorkerResult {
         wr,
@@ -13664,189 +13671,50 @@ fn commit_populate(
         g.merge_chunk_biomes(chunk_biomes);
     }
     g.mark_pop_done(sx, sz);
-    g.suppress_generated_ticks = g.restores_ticks_for((sx, sz));
     if !direct_marks.is_empty() {
         g.merge_shape_marks(direct_marks);
-    }
-    if !feat_hm.is_empty() {
-        g.merge_feat_hm_with_view(feat_hm, view);
     }
     if !mineshaft_spawners.is_empty() {
         view.extend_mineshaft_spawners(&mineshaft_spawners);
         g.extend_mineshaft_spawners(mineshaft_spawners);
     }
-
-    let mut ctx = FC::new_commit(
-        g,
-        view,
-        wr,
-        shape_marks,
-        payloads,
-        std::mem::take(pref_state),
-        std::mem::take(pref_secs),
-    );
-    promote_full_chunks_with_buf(&mut ctx, sx, sz, mark_states);
-    let staged_payloads = std::mem::take(&mut ctx.payloads);
-    // The cells are not applied here: `populate_parallel` hands the map to a flush job, so
-    // the per-cell `feat_c` inserts run on a worker rather than on the commit loop. Marks,
-    // promotion, payloads and ticks are already in the order the serial arm files them.
-    let wr = std::mem::take(&mut ctx.wr);
-    ctx.g.publish_pop_done(sx, sz);
-    ctx.g.suppress_generated_ticks = false;
-    // The promotion pass scheduled on the owner; keep it with this chunk's placement ticks
-    // instead of leaving it in the global queue, which is replayed later in caller order.
-    let (promo_leaves, promo_fluids) = ctx.g.take_generated_ticks();
-    let (ps, psec) = ctx.take_pref_scratch();
-    *pref_state = ps;
-    *pref_secs = psec;
-    let mut leaves = leaves;
-    let mut fluids = fluids;
-    if !promo_leaves.is_empty() {
-        leaves.extend(promo_leaves);
+    // `WorldGenRegion.setBlock`'s `hasPostProcess` marks are filed before the selection below,
+    // exactly as the serial promotion filed them: the chunk's own bucket is consumed by this
+    // same commit when it is the chunk being promoted.
+    let trace_marks = crate::trace_env::env_str!("MARK_TRACE").is_some();
+    for (x, y, z) in shape_marks {
+        if trace_marks {
+            g.note_mark_source(x, y, z, crate::worldgen::MarkSrc::Write);
+        }
+        g.store_shape_mark(x, y, z);
     }
-    if !promo_fluids.is_empty() {
-        fluids.extend(promo_fluids);
+    if !feat_hm.is_empty() {
+        g.merge_feat_hm_with_view(feat_hm, view);
     }
+    let plan = crate::pop_parallel::plan_promotions(g, (sx, sz));
     CommitOutput {
         ticks: TickBatch { leaves, fluids },
-        payloads: staged_payloads,
-        wr,
+        payloads,
+        job: crate::pop_parallel::PoolJob::PromoteAndFlush(Box::new(
+            crate::pop_parallel::PromoTask {
+                index,
+                chunk: (sx, sz),
+                bbox: plan.bbox,
+                items: plan.items,
+                promoted: plan.promoted,
+                wr,
+            },
+        )),
     }
 }
 
-/// What an owner commit hands back to the wave loop: the chunk's ticks and staged
-/// payloads (replayed in caller order after the wave completes) and the final write
-/// map (placement + promotion) whose cells a flush job installs.
+/// What an owner commit hands back to the wave loop: the chunk's placement ticks and staged
+/// payloads (replayed in caller order after the wave completes) and the pool job that promotes
+/// and flushes the chunk's write map.
 struct CommitOutput {
     ticks: TickBatch,
     payloads: Vec<((i32, i32, i32), crate::generation_payload::GenerationPayload)>,
-    wr: crate::generation_context::FlatChunkWriteMap,
-}
-
-/// One unit of work for a wave worker. A placement's `prio` is the chunk's remaining
-/// dependency depth, so the heap always takes the pass gating the most work.
-enum PoolJob {
-    /// A chunk's feature placement on a scratch generator.
-    Place { prio: usize, index: usize },
-    /// Install a committed chunk's final write map into the shared view. It runs after the
-    /// chunk's promotion pass, which still reads the map, and it is what releases the
-    /// chunk's dependents — so every conflicting successor waits for the cells to land.
-    Flush {
-        index: usize,
-        wr: Box<crate::generation_context::FlatChunkWriteMap>,
-    },
-}
-
-impl PoolJob {
-    /// The heap key: max `prio`, then the caller's order. A flush always outranks a
-    /// placement: it is a single insert pass, and every dependent of its chunk waits on it.
-    fn key(&self) -> (usize, u8, std::cmp::Reverse<usize>) {
-        match self {
-            PoolJob::Place { prio, index } => (*prio, 0, std::cmp::Reverse(*index)),
-            PoolJob::Flush { index, .. } => (usize::MAX, 1, std::cmp::Reverse(*index)),
-        }
-    }
-}
-
-impl PartialEq for PoolJob {
-    fn eq(&self, other: &Self) -> bool {
-        self.key() == other.key()
-    }
-}
-
-impl Eq for PoolJob {}
-
-impl PartialOrd for PoolJob {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for PoolJob {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.key().cmp(&other.key())
-    }
-}
-
-/// What a wave worker reports back to the owner.
-enum PoolMsg {
-    /// A placement job's result (`None` when the worker unwound).
-    Placed(usize, Option<Box<PopulateWorkerResult>>),
-    /// A flush job's owner-side bookkeeping.
-    Flushed(usize, Vec<crate::worldgen::PopFlushChunk>),
-}
-
-impl PoolMsg {
-    fn index(&self) -> usize {
-        match self {
-            PoolMsg::Placed(i, _) | PoolMsg::Flushed(i, _) => *i,
-        }
-    }
-}
-
-/// The pool's job heap plus the count of workers parked on the queue's condvar.
-///
-/// The parked count is what turns a wake-up into a work item. A worker increments it under
-/// the queue mutex immediately before `Condvar::wait` (which releases the same mutex
-/// atomically), so the owner can read an exact number of sleepers and wake exactly that many
-/// — one notification per queued job, not one broadcast per job that wakes the whole pool to
-/// find one item. A worker that is not parked never needs waking: it re-locks the queue at
-/// the top of its loop after finishing a job, so anything left in the heap is picked up there.
-struct PopQueueState {
-    heap: std::collections::BinaryHeap<PoolJob>,
-    parked: usize,
-    closed: bool,
-}
-
-type PopQueue = std::sync::Mutex<PopQueueState>;
-type PopQueueCv = std::sync::Condvar;
-
-/// Hand the owner's newly runnable chunks and just-committed flush jobs to the pool.
-fn dispatch_jobs(
-    queue: &PopQueue,
-    queue_cv: &PopQueueCv,
-    ready: &mut Vec<usize>,
-    flushes: &mut Vec<PoolJob>,
-    tail_depth: &[usize],
-) {
-    if ready.is_empty() && flushes.is_empty() {
-        return;
-    }
-    let wake = {
-        let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
-        let pushed = ready.len() + flushes.len();
-        for i in ready.drain(..) {
-            q.heap.push(PoolJob::Place {
-                prio: tail_depth[i],
-                index: i,
-            });
-        }
-        for job in flushes.drain(..) {
-            q.heap.push(job);
-        }
-        pushed.min(q.parked)
-    };
-    // Notified after the lock is released, so a woken worker never immediately contends with
-    // the owner for the mutex it just held. Extra jobs beyond the parked count stay in the
-    // heap for the next worker to finish its current job.
-    for _ in 0..wake {
-        queue_cv.notify_one();
-    }
-}
-
-/// Release a fully committed and flushed chunk's dependents.
-fn release_dependents(
-    ci: usize,
-    dependents: &[Vec<usize>],
-    dep_left: &mut [usize],
-    ready: &mut Vec<usize>,
-) {
-    for &d in &dependents[ci] {
-        dep_left[d] -= 1;
-        if dep_left[d] == 0 {
-            ready.push(d);
-        }
-    }
+    job: crate::pop_parallel::PoolJob,
 }
 
 /// Run the feature placement of a multi-chunk population as a dependency-DAG
@@ -13910,6 +13778,9 @@ pub fn populate_parallel(g: &mut Gen, pending: &[(i32, i32)], jobs: usize) -> us
     // while the owner retains exclusive `&mut Gen` access to commit immediately as
     // each worker completes.
     let view = g.pop_read_view();
+    // Every commit past the first used to run its promotion pass, which left `pop_active`
+    // clear for the rest of the wave; state it here so the whole wave sees the same window.
+    g.pop_active = None;
     let view_ns: u128 = tv0.map(|t| t.elapsed().as_nanos()).unwrap_or(0);
     // The flush jobs' view window: the same one the owner's in-line flush used.
     let flush_min_y = g.world_min_y;
@@ -13917,8 +13788,8 @@ pub fn populate_parallel(g: &mut Gen, pending: &[(i32, i32)], jobs: usize) -> us
     let flush_gen_min_y = g.min_y;
     let (rtx, rrx) = std::sync::mpsc::channel::<PoolMsg>();
     // The ready queue: the owner pushes chunks whose predecessors are all
-    // committed, plus one flush job per commit; workers drain the highest
-    // critical-path (`tail_depth`) job first.
+    // committed, plus one promotion + flush job per commit; workers drain the highest
+    // critical-path (`tail_depth`) job first, promotions ahead of placements.
     let queue: PopQueue = std::sync::Mutex::new(PopQueueState {
         heap: std::collections::BinaryHeap::new(),
         parked: 0,
@@ -13926,8 +13797,11 @@ pub fn populate_parallel(g: &mut Gen, pending: &[(i32, i32)], jobs: usize) -> us
     });
     let queue_cv = PopQueueCv::new();
     let mut ready: Vec<usize> = (0..n).filter(|&i| dep_left[i] == 0).collect();
-    // Commits whose write map is waiting for a flush job, in commit order.
-    let mut flushes: Vec<PoolJob> = Vec::new();
+    // The jobs waiting to be handed to the pool, and the chunk boxes the live ones hold: a job
+    // only goes out when its box meets no live job's box, which is what keeps a promotion's
+    // `feat_c`/`feat_hm`/light reads clear of every concurrent flush and placement.
+    let mut jobs: Vec<PoolJob> = Vec::new();
+    let mut boxes = PopBoxes::new();
 
     let (w_work_ns, w_flush_ns) = (std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0));
     let mut c_commit_ns: u128 = 0;
@@ -13992,27 +13866,40 @@ pub fn populate_parallel(g: &mut Gen, pending: &[(i32, i32)], jobs: usize) -> us
                     } else {
                         None
                     };
-                    let i = match job {
-                        // The flush half of a commit: the chunk's cells land here, off the
-                        // owner's commit loop, and the owner only files the bookkeeping.
-                        PoolJob::Flush { index, wr } => {
-                            let chunks = view.feat_write_flat_map(
-                                &wr,
-                                flush_min_y,
-                                flush_top,
-                                flush_gen_min_y,
-                            );
-                            drop(wr);
-                            if let Some(t) = tw1 {
-                                let ns = t.elapsed().as_nanos() as u64;
-                                w_work_ns.fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
-                                w_flush_ns.fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
-                            }
-                            let _ = rtx.send(PoolMsg::Flushed(index, chunks));
-                            continue;
-                        }
-                        PoolJob::Place { index, .. } => index,
+                    let (i, task) = match job {
+                        PoolJob::Place { index, .. } => (index, None),
+                        PoolJob::PromoteAndFlush(task) => (task.index, Some(task)),
                     };
+                    if let Some(task) = task {
+                        // The promotion boundary and the chunk's cell flush: the two halves the
+                        // owner used to pay for inside its commit loop.
+                        let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            crate::pop_parallel::run_promo_job(
+                                &mut scratch,
+                                view,
+                                *task,
+                                (flush_min_y, flush_top, flush_gen_min_y),
+                            )
+                        }));
+                        if let Some(t) = tw1 {
+                            w_flush_ns.fetch_add(
+                                t.elapsed().as_nanos() as u64,
+                                std::sync::atomic::Ordering::Relaxed,
+                            );
+                        }
+                        match done {
+                            Ok(outcome) => {
+                                let _ = rtx.send(PoolMsg::Flushed(Box::new(outcome)));
+                            }
+                            Err(payload) => {
+                                let _ = rtx.send(PoolMsg::Flushed(Box::new(
+                                    crate::pop_parallel::PromoOutcome::cancelled(i),
+                                )));
+                                std::panic::resume_unwind(payload);
+                            }
+                        }
+                        continue;
+                    }
                     let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         // Results are indexed by the chunk's place in `pending`, so a
                         // worker finishing early cannot change the commit order.
@@ -14050,14 +13937,11 @@ pub fn populate_parallel(g: &mut Gen, pending: &[(i32, i32)], jobs: usize) -> us
         // `pop_wave_spacing()` apart, so their 3x3 write boxes cannot even meet.
         let mut released = 0usize;
         let mut arrived: Vec<PoolMsg> = Vec::with_capacity(32);
-        let mut commit_pref_state: Vec<u8> = Vec::new();
-        let mut commit_pref_secs: Vec<Option<std::sync::Arc<[u32; 4096]>>> = Vec::new();
-        let mut commit_mark_states: Vec<u32> = Vec::new();
         loop {
             if released >= n {
                 break;
             }
-            dispatch_jobs(&queue, &queue_cv, &mut ready, &mut flushes, &tail_depth);
+            dispatch_jobs(&queue, &queue_cv, &mut ready, &mut jobs, &mut boxes, pending, &tail_depth);
             let Ok(msg) = rrx.recv() else { break };
             arrived.push(msg);
             while let Ok(m) = rrx.try_recv() {
@@ -14078,33 +13962,39 @@ pub fn populate_parallel(g: &mut Gen, pending: &[(i32, i32)], jobs: usize) -> us
                 match msg {
                     PoolMsg::Placed(_, None) => {
                         // The worker unwound; release the chunk so the pool stays live.
+                        boxes.release(ci);
                         released += 1;
                         release_dependents(ci, &dependents, &mut dep_left, &mut ready);
                     }
                     PoolMsg::Placed(_, Some(res)) => {
-                        let out = commit_populate(
-                            g,
-                            &view,
-                            pending[ci],
-                            *res,
-                            &mut commit_pref_state,
-                            &mut commit_pref_secs,
-                            &mut commit_mark_states,
-                        );
+                        // The worker is done with the chunk's placement window; the job that
+                        // promotes and flushes it declares its own (wider) box below.
+                        boxes.release(ci);
+                        // Metadata only: land the worker's state, select the chunks this
+                        // commit promotes, and queue the promotion + flush job.
+                        let out = commit_populate(g, &view, pending[ci], ci, *res);
                         ticks[ci] = Some(out.ticks);
                         payloads[ci] = out.payloads;
                         c_chunks += 1;
-                        if idx_in_batch + 1 == batch_len && flushes.is_empty() {
-                            let chunks = view.feat_write_flat_map(&out.wr, flush_min_y, flush_top, flush_gen_min_y);
-                            g.apply_pop_flush(&chunks);
-                            released += 1;
-                            release_dependents(ci, &dependents, &mut dep_left, &mut ready);
-                        } else {
-                            flushes.push(PoolJob::Flush { index: ci, wr: Box::new(out.wr) });
-                        }
+                        jobs.push(out.job);
                     }
-                    PoolMsg::Flushed(_, chunks) => {
-                        g.apply_pop_flush(&chunks);
+                    PoolMsg::Flushed(outcome) => {
+                        let outcome = *outcome;
+                        // The cells and the two maps the wave moved into the view land here,
+                        // before the chunk is released, exactly where the in-line flush filed
+                        // them. Its ticks follow the chunk's placement ticks, in the order the
+                        // serial arm appends them.
+                        g.apply_pop_flush(&view, &outcome.chunks);
+                        if let Some(batch) = ticks[ci].as_mut() {
+                            batch.leaves.extend(outcome.leaves);
+                            batch.fluids.extend(outcome.fluids);
+                        }
+                        payloads[ci].extend(outcome.payloads);
+                        crate::pop_parallel::merge_promo_feat_hm(g, &view, outcome.feat_hm);
+                        // The pass' writes have landed, so the population may be published to
+                        // the save mirror — the same point in the commit the in-line pass used.
+                        g.publish_pop_done(pending[ci].0, pending[ci].1);
+                        boxes.release(ci);
                         released += 1;
                         release_dependents(ci, &dependents, &mut dep_left, &mut ready);
                     }
@@ -14112,7 +14002,15 @@ pub fn populate_parallel(g: &mut Gen, pending: &[(i32, i32)], jobs: usize) -> us
                 // Wake idle workers immediately when a multi-chunk batch unblocks
                 // dependents or queues a flush before the next commit in the batch.
                 if idx_in_batch + 1 < batch_len {
-                    dispatch_jobs(&queue, &queue_cv, &mut ready, &mut flushes, &tail_depth);
+                    dispatch_jobs(
+                        &queue,
+                        &queue_cv,
+                        &mut ready,
+                        &mut jobs,
+                        &mut boxes,
+                        pending,
+                        &tail_depth,
+                    );
                 }
             }
             if let Some(t) = tc0 {
@@ -14126,6 +14024,8 @@ pub fn populate_parallel(g: &mut Gen, pending: &[(i32, i32)], jobs: usize) -> us
         queue_cv.notify_all();
     });
     g.restore_from_pop_read_view(view);
+    // The in-line pass cleared this on every commit; a wave leaves it clear too.
+    g.suppress_generated_ticks = false;
     if prof_on {
         let ml = levels.iter().copied().max().unwrap_or(0);
         eprintln!(
@@ -15659,91 +15559,6 @@ fn mark_above_for_post_processing(ctx: &mut FC<'_>, reg: &BReg, x: i32, y: i32, 
     }
 }
 
-fn promote_full_chunks(ctx: &mut FC<'_>, sx: i32, sz: i32) {
-    let mut mark_states = Vec::new();
-    promote_full_chunks_with_buf(ctx, sx, sz, &mut mark_states);
-}
-
-fn promote_full_chunks_with_buf(
-    ctx: &mut FC<'_>,
-    sx: i32,
-    sz: i32,
-    mark_states: &mut Vec<u32>,
-) {
-    let trace_marks = crate::trace_env::env_str!("MARK_TRACE").is_some();
-    for (x, y, z) in std::mem::take(&mut ctx.shape_marks) {
-        if trace_marks {
-            ctx.g
-                .note_mark_source(x, y, z, crate::worldgen::MarkSrc::Write);
-        }
-        ctx.g.store_shape_mark(x, y, z);
-    }
-    ctx.g.pop_active = None;
-    let Some(reg) = breg() else { return };
-    for dx in -1..=1 {
-        for dz in -1..=1 {
-            let (cx, cz) = (sx + dx, sz + dz);
-            if !ctx.g.promotion_region_contains(cx, cz) {
-                continue;
-            }
-            if !ctx.g.promotion_window_ready(cx, cz) {
-                continue;
-            }
-            // Promotion is a chunk-status transition even when this chunk carries no
-            // post-processing marks. Record it independently of feature completion so a
-            // later FEATURES pass cannot write through vanilla's imposter proto chunk, and
-            // run `LevelChunk.postProcessGeneration` (`dvi.H`) at most once per chunk.
-            if !ctx.g.mark_chunk_promoted(cx, cz) {
-                continue;
-            }
-            // In vanilla 1.21.1 (`ChunkPyramid.GENERATION_PYRAMID`, `dvy.a`), `NOISE` and
-            // `SURFACE` always precede `FULL` (`dvi.H`). Non-prefetched callers (e.g.
-            // `--export-anvil-window`, `ensure_populated`) reach promotion before lazy section
-            // reads run `base_section_rows`, so ensure this chunk's terrain-stage fluid marks
-            // are filed before consuming its mark bucket.
-            ctx.g.ensure_terrain_marks_for_chunk(cx, cz);
-            let mut marks = ctx.g.take_shape_marks(cx, cz);
-            if marks.is_empty() {
-                continue;
-            }
-            ctx.set_pref_anchor(cx, cz);
-            // `MARK_TRACE=<cx>,<cz>|all`: the pass' input, one line per marked cell with the
-            // writer that filed it. This is the port-side counterpart of the reference's
-            // RUNTIME lines: the same window files 106 marks there, and the breakdown by
-            // source is what says whether a missing mark is a missing *site* or a cell the
-            // site is not reached for.
-            let mark_trace = crate::trace_env::env_str!("MARK_TRACE")
-                .is_some_and(|want| want == "all" || want == format!("{cx},{cz}"));
-            if mark_trace {
-                eprintln!("MARKPASS {cx} {cz} marks={}", marks.len());
-                for &(x, y, z) in &marks {
-                    eprintln!(
-                        "MARK {x} {y} {z} chunk={cx},{cz} src={}",
-                        ctx.g.mark_source_of(x, y, z)
-                    );
-                }
-            }
-            // `ProtoChunk.markPosForPostprocessing` buckets by section and native walks the
-            // buckets in ascending order; `sort_by_key` is stable, so a bucket keeps mark order.
-            let min_y = ctx.g.min_y;
-            marks.sort_by_key(|&(_, y, _)| (y - min_y) >> 4);
-            // The chunk is FULL here, i.e. `INITIALIZE_LIGHT`/`LIGHT` have run in vanilla: sample
-            // the light the shape rules read before the pass rewrites anything.
-            ctx.begin_promotion_pass(cx, cz, &marks, mark_states);
-            crate::structure_template::postprocess_shape_marks_with_states(
-                ctx,
-                reg,
-                &marks,
-                mark_states,
-            );
-            // The consumed bucket goes back to the generator's pool so the next
-            // chunk that files marks reuses the allocation.
-            ctx.g.recycle_mark_bucket(marks);
-        }
-    }
-    ctx.end_promotion_pass();
-}
-
 #[cfg(test)]
 mod mark_above_tests {
     #[cfg(megu_vanilla_data)]
@@ -16007,7 +15822,7 @@ mod carver_parity_tests {
             .feat_c_bucket(cx, cz)
             .into_iter()
             .flat_map(|b| {
-                b.iter().map(move |(&k, &st)| {
+                b.iter().map(move |(k, st)| {
                     (
                         (
                             cx * 16 + (k & 15) as i32,
@@ -16564,7 +16379,7 @@ mod a3a_tests {
                     .feat_c_bucket(cx, cz)
                     .into_iter()
                     .flat_map(|b| {
-                        b.iter().map(move |(&k, &st)| {
+                        b.iter().map(move |(k, st)| {
                             (
                                 (
                                     cx * 16 + (k & 15) as i32,

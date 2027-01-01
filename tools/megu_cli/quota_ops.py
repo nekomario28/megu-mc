@@ -740,3 +740,61 @@ def run_commit_buckets_cli(args: Any) -> int:
         ).stdout.strip()
         print(f"  [COMMITTED] {bname} ({len(bfiles)} files) -> {head_line}")
     return 0
+
+
+def run_budget_cli(args) -> int:
+    """Print monotonic file_size_ratchet headroom for target or git-changed Rust files (<=25 lines)."""
+    import json
+
+    baseline_path = ROOT / "tools" / "file_size_ratchet_baseline.json"
+    data = json.loads(baseline_path.read_text(encoding="utf-8"))
+    default_max = int(data.get("max_new_file_lines", 2500))
+    grandfathered: dict[str, int] = data.get("grandfathered", {})
+
+    targets: list[str] = list(getattr(args, "files", []) or [])
+    if not targets:
+        out = subprocess.run(
+            ["git", "status", "--porcelain"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        ).stdout
+        for line in out.splitlines():
+            if len(line) > 3:
+                rel = line[3:].split(" -> ")[-1].strip()
+                if rel.endswith(".rs"):
+                    targets.append(rel)
+
+    if not targets:
+        print("BUDGET OK | no Rust targets specified or modified")
+        return 0
+
+    over = 0
+    rows: list[str] = []
+    for raw in targets[:20]:
+        p = Path(raw)
+        if not p.is_absolute():
+            p = ROOT / raw
+        rel = str(p.resolve().relative_to(ROOT.resolve())) if p.exists() else raw
+        if not p.exists():
+            rows.append(f"  MISSING {rel}")
+            continue
+        lines = sum(1 for _ in p.open("rb"))
+        ceiling = int(grandfathered.get(rel, default_max))
+        headroom = ceiling - lines
+        if headroom < 0:
+            tag = "OVER"
+            over += 1
+        elif headroom <= 25:
+            tag = "TIGHT"
+        else:
+            tag = "OK"
+        rows.append(f"  {tag:5s} {rel}: {lines}/{ceiling} (headroom {headroom:+d})")
+
+    status = "FAIL" if over else "PASS"
+    print(f"BUDGET {status} | checked={len(rows)} over={over} default_max={default_max}")
+    for r in rows:
+        print(r)
+    return 1 if over else 0
+
