@@ -41,6 +41,57 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
+/// Production-path chunk profiling (`MEGU_STREAM_PROFILE=1`).
+///
+/// The `wgdump` harness runs `prefetch -> populate -> take -> materialize` per group on
+/// the calling thread, so it carries barriers production does not have. Production runs
+/// the pure half on workers and then `install -> ensure_populated -> take` on the single
+/// committer thread. Measuring the harness and optimising for it steers work at the wrong
+/// target, so the committer reports its own split here.
+static SP_ON: OnceLock<bool> = OnceLock::new();
+/// nanos for `install_prefetched`, `ensure_populated`, `take_columns_sections_batch`.
+static SP_NS: [AtomicU64; 3] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
+static SP_CHUNKS: AtomicU64 = AtomicU64::new(0);
+static SP_BATCHES: AtomicU64 = AtomicU64::new(0);
+
+fn sp_on() -> bool {
+    *SP_ON.get_or_init(|| std::env::var_os("MEGU_STREAM_PROFILE").is_some())
+}
+
+fn sp_add(phase: usize, ns: u128) {
+    if sp_on() {
+        SP_NS[phase].fetch_add(ns as u64, Ordering::Relaxed);
+    }
+}
+
+/// Report the committer split as chunks accumulate. No-op unless `MEGU_STREAM_PROFILE=1`.
+/// Every batch up to 64 chunks (so a short join still yields numbers), then every 64.
+fn sp_report(chunks: usize) {
+    if !sp_on() {
+        return;
+    }
+    let total = SP_CHUNKS.fetch_add(chunks as u64, Ordering::Relaxed) + chunks as u64;
+    let batches = SP_BATCHES.fetch_add(1, Ordering::Relaxed) + 1;
+    if total > 64 && total % 64 != 0 {
+        return;
+    }
+    let ms = |i: usize| SP_NS[i].load(Ordering::Relaxed) as f64 / 1e6;
+    let sum = ms(0) + ms(1) + ms(2);
+    eprintln!(
+        "[stream-prof] chunks={total} batches={batches} committer={sum:.1}ms \
+         install={:.1} populate={:.1} take={:.1} | {:.3}ms/chunk {:.0}chk/s",
+        ms(0),
+        ms(1),
+        ms(2),
+        sum / total as f64,
+        total as f64 * 1e3 / sum.max(1e-9),
+    );
+}
+
 /// A chunk column in a dimension: the ticket key.
 pub(crate) type GenKey = DimChunkKey;
 
@@ -807,9 +858,18 @@ impl StreamJob for WorldGenJob {
             tickets.push((cx, cz, ticket));
         }
         let batch_sections = worldgen::with_gen_dim(dim, |g| {
+            let t0 = std::time::Instant::now();
             g.install_prefetched(prefetched);
+            let t1 = std::time::Instant::now();
             g.ensure_populated_batch(&coords, crate::feature::populate, worldgen::PopulateMode::Parallel);
-            g.take_columns_sections_batch(&coords, min_y, top, crate::feature::populate)
+            let t2 = std::time::Instant::now();
+            let taken = g.take_columns_sections_batch(&coords, min_y, top, crate::feature::populate);
+            let t3 = std::time::Instant::now();
+            sp_add(0, t1.duration_since(t0).as_nanos());
+            sp_add(1, t2.duration_since(t1).as_nanos());
+            sp_add(2, t3.duration_since(t2).as_nanos());
+            sp_report(coords.len());
+            taken
         });
         let pool = section_pool();
         let mut sections_iter = batch_sections.into_iter().flatten();

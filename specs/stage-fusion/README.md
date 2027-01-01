@@ -38,6 +38,33 @@
 `pop_parallel` の内訳（`[pop-par-prof]`）: `c_view=1.8ms` / `c_commit=10.1ms` /
 `w_work_cpu=1,365ms` / `w_flush_cpu=413ms` / `max_lvl=15`。
 
+### 1.2b 製造経路の実測（初回・2026-01-02）
+
+`MEGU_STREAM_PROFILE=1` を追加し、`src/stream_gen.rs` の committer が
+`install_prefetched` / `ensure_populated_batch` / `take_columns_sections_batch` に
+費やした時間を直接測った。実サーバー（`target/profiling/megu --server`）に
+`megu-client-gpu` を Xvfb 経由で接続し、view distance 8 で 384 chunk 配信。
+
+| 指標 | 製造（live, 384ch, 130 batch） |
+|---|---|
+| committer 合計 | 1,397.7 ms |
+| 1 chunk あたり | **3.640 ms** |
+| スループット | **275 chk/s** |
+| `install` | 1.7 ms 合計（0.0044 ms/chunk） |
+| `ensure_populated` | **1,395.4 ms 合計 = 99.8%**（3.639 ms/chunk） |
+| `take` | 0.6 ms 合計（0.0016 ms/chunk） |
+| バッチあたり | **約 3 chunk** |
+
+**これが製造の律速である。** ハーネスの 0.84 ms/chunk（16 コア集約）に対し、
+製造は committer 単一スレッドで 3.64 ms/chunk。`install` と `take` は無視できる。
+
+注目すべきは **1 バッチ ≈ 3 chunk** という小ささ。`PopulateMode::Parallel` は
+3 chunk のために毎回 `precarve` バリアと pool 起動を払う。バッチを大きくすると
+1 ティックのロック保持が伸びるという設計上のトレードオフがあり（`stream_gen` の
+モジュールコメント）、単純に増やせばよいわけではない。
+
+`MEGU_STREAM_PROFILE=1` は既定 off（env が無ければ `sp_on()` が false で計測ゼロ）。
+
 ### 1.3 prefetch のスレッド数スケーリング
 
 `terrain-only`（`NOFEAT`+`NOCARVE`）。`cols` / `fill` は全ケースで同一セクション数
@@ -203,6 +230,32 @@ colored アーム（1,024ch, 16T）の実測 CPU 合計は
 2. 密度ノイズ `BlendedNoise`/`Perlin` = 全 CPU の 26.7%（§5.1 の D3 は棄却済みだが、
    削る対象としてのノイズ自体は依然最大）
 3. `pop_parallel` 1,778 CPU-ms（feature 配置本体）
+
+### 2.5 実測中に見つけた製造側の欠陥（未修正・要判断）
+
+`MEGU_SAVE_FORMAT=mdw1` で実サーバーを起動したところ、クライアント未接続のまま
+tick スレッドが panic した:
+
+```
+[FATAL] tick thread panicked: encode_chunk_delta contract violated:
+        chunk-delta edit at 4302 is a no-op; exiting so the server restarts
+```
+
+機構は特定済み:
+
+- [`state-store/src/delta_world.rs:499`] の `validate_chunk_delta` は
+  `base_state == new_state` を `DeltaError::NoOpEdit` として拒否する。
+- [`src/persistence/delta_save.rs:85`] は overlay の全エントリについて
+  `base_state: 0` 固定で `BlockDeltaEdit` を作る。
+- overlay に「空気（0）に置き換えた」エントリが入ると `base=0, new=0` になり
+  必ず `NoOpEdit` になる。
+
+**これは単なる番兵の不備ではなく、`base_state: 0` 固定という意味論の問題である。**
+worldgen の石を掘って空気にしたセルは「base=石, new=空気」でなければ復元できないが、
+現状の MDW1 書き出しは base を空気と仮定している。つまり
+**「掘削」を表現できない可能性がある**。既定の保存形式では再現しない（既定形式で
+実サーバー＋実クライアント接続は正常動作）。オプトイン経路の欠陥として記録し、
+保存形式の意味論を決める前に場当たりな patch は入れない。
 
 ---
 
