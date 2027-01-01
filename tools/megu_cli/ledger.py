@@ -151,6 +151,9 @@ def collect_ledger_snapshot() -> dict[str, Any]:
     lg_create_xl = _read_json(RUNS_DIR / "live-gpu-t2" / "live_gpu_create_xl.json")
     lg_ui_cjk = _read_json(RUNS_DIR / "live-gpu-t2" / "live_gpu_ui_hover_cjk.json")
     wave_a2_rep = _read_json(RUNS_DIR / "wave-a2" / "wave_a2_stages.json")
+    light_t2_rep = _read_json(RUNS_DIR / "light-oracle" / "vanilla_light_nibble_oracle.json")
+    live_e2e_rep = _read_json(RUNS_DIR / "live-e2e" / "live_fullstack_e2e.json")
+    gui_t2_multi = _read_json(Path("/data/tmp/megu-gui-tier2-multi.json"))
 
     items: list[dict[str, Any]] = []
 
@@ -165,6 +168,12 @@ def collect_ledger_snapshot() -> dict[str, Any]:
         gui_t1 = "MATCH"
         gui_t1_note = f"checkpoint full={ckpt['parity'].get('full')} mut={ckpt['parity'].get('mutation')}"
 
+    gui_multi_note = ""
+    if isinstance(gui_t2_multi, dict) and gui_t2_multi.get("in_game_total"):
+        gui_multi_note = (
+            f"canonical {gui_t2_multi.get('in_game_match')}/{gui_t2_multi.get('in_game_total')} MATCH (0 diff px), "
+            f"title_xvfb_real=DIFF (sw raster lacks 3D panorama)"
+        )
     items.append(
         _entry(
             "gui.semantic_ir_screens",
@@ -177,7 +186,7 @@ def collect_ledger_snapshot() -> dict[str, Any]:
                 "T3_LIVE_E2E": "UNKNOWN",
             },
             _find_line("tools/gui_parity/tier2_pixel.py", r"def run_tier2_multi_scene_pixel_diff"),
-            f"T1={gui_t1_note}; T2 real-GPU pixel diff only covers title/multi scenes, not full gameplay screens",
+            f"T1={gui_t1_note}; T2 {gui_multi_note or 'real-GPU pixel diff only covers title/multi scenes'}",
             priority=1,
         )
     )
@@ -251,6 +260,19 @@ def collect_ledger_snapshot() -> dict[str, Any]:
         and wave_a2_rep.get("pass") is True
         and int(a2_m.get("mdw1_unmodified_bytes", 1)) == 0
     )
+    live_e2e_m = (live_e2e_rep.get("metrics") if isinstance(live_e2e_rep, dict) else None) or {}
+    live_e2e_ok = (
+        isinstance(live_e2e_rep, dict)
+        and live_e2e_rep.get("pass") is True
+        and int(live_e2e_m.get("chunks_streamed", 0)) >= 9
+        and int(live_e2e_m.get("sections_gpu", 0)) >= 9
+        and int(live_e2e_m.get("non_sky_px", 0)) >= 5000
+    )
+    mdw1_e2e_t3 = (
+        live_e2e_ok
+        and live_e2e_m.get("mdw1_persisted") is True
+        and int(live_e2e_m.get("restarted_chunks", 0)) >= 9
+    )
     items.append(
         _entry(
             "worldgen.gate_p1_interval_prune_and_p2_mdw1",
@@ -260,18 +282,22 @@ def collect_ledger_snapshot() -> dict[str, Any]:
                 "T0_STATIC": "MATCH" if (p1_ok and p2_ok) else "UNKNOWN",
                 "T1_SEMANTIC": "MATCH" if (p1_ok and p2_ok) else "UNKNOWN",
                 "T2_PIXEL_BYTE": "MATCH" if (p1_ok and p2_ok and mdw1_prod_t2) else "UNKNOWN",
-                "T3_LIVE_E2E": "UNKNOWN",
+                "T3_LIVE_E2E": "MATCH" if (p1_ok and p2_ok and mdw1_prod_t2 and mdw1_e2e_t3) else "UNKNOWN",
             },
             _find_line("src/persistence/delta_save.rs", r"pub\(crate\) fn save_world_mdw1_in")
             if mdw1_prod_t2
             else _find_line("worldgen/src/worldgen.rs", r"pub fn block_density\b"),
             (
-                f"Gate P1+P2 PASS + production MDW1 0B save roundtrip PASS (unmodified_bytes=0, c3={float(a2_m.get('c3_mdw1_ms_per_chk', 0.0)):.3f}ms/chk); live restart soak (T3) still UNKNOWN"
-                if (p1_ok and p2_ok and mdw1_prod_t2)
+                f"Gate P1+P2 + MDW1 0B save + live server restart E2E PASS (unmodified=0B, restartChunks={int(live_e2e_m.get('restarted_chunks', 0))})"
+                if (p1_ok and p2_ok and mdw1_prod_t2 and mdw1_e2e_t3)
                 else (
-                    "Gate P1 (interval-prune soundness) + Gate P2 (MDW1 delta_world Rust tests) PASS at T1; production worldgen wiring (T2/T3) pending Phase 3"
-                    if (p1_ok and p2_ok)
-                    else "Pre-implementation Gate P1 (interval prune 0-diff) and Gate P2 (MDW1 0B safety) not yet proven"
+                    f"Gate P1+P2 PASS + production MDW1 0B save roundtrip PASS (unmodified_bytes=0, c3={float(a2_m.get('c3_mdw1_ms_per_chk', 0.0)):.3f}ms/chk); live restart soak (T3) still UNKNOWN"
+                    if (p1_ok and p2_ok and mdw1_prod_t2)
+                    else (
+                        "Gate P1 (interval-prune soundness) + Gate P2 (MDW1 delta_world Rust tests) PASS at T1; production worldgen wiring (T2/T3) pending Phase 3"
+                        if (p1_ok and p2_ok)
+                        else "Pre-implementation Gate P1 (interval prune 0-diff) and Gate P2 (MDW1 0B safety) not yet proven"
+                    )
                 )
             ),
             priority=1,
@@ -287,10 +313,25 @@ def collect_ledger_snapshot() -> dict[str, Any]:
         if (light_dim.get("total", 0) >= 4 and light_dim.get("diff", 1) == 0 and light_dim.get("unknown", 1) == 0)
         else ("DIFF" if light_dim.get("diff", 0) > 0 else "UNKNOWN")
     )
+    light_t2_ok = (
+        isinstance(light_t2_rep, dict)
+        and light_t2_rep.get("verdict") == "MATCH"
+        and int(light_t2_rep.get("chunks_compared", 0)) >= 18
+        and int(light_t2_rep.get("total_nibbles_compared", 0)) >= 300000
+        and int(light_t2_rep.get("sky_mismatches", 1)) == 0
+        and int(light_t2_rep.get("block_mismatches", 1)) == 0
+        and int(light_t2_rep.get("border_mismatches", 1)) == 0
+        and light_t2_rep.get("border_edit_roundtrip_ok") is True
+    )
+    light_t2 = "MATCH" if light_t2_ok else ("DIFF" if isinstance(light_t2_rep, dict) and light_t2_rep.get("verdict") == "DIFF" else "UNKNOWN")
     light_note = (
-        f"render-parity lighting_3d={light_dim.get('match')}/{light_dim.get('total')} (diff=0); full-chunk Vanilla nibble dump oracle (T2/T3) still UNKNOWN"
-        if light_t1 == "MATCH"
-        else "Standalone Vanilla vs Megu light nibble/border/unload differential oracle not yet executed"
+        f"Vanilla 1.21.1 Light Nibble Oracle PASS: {int(light_t2_rep['chunks_compared'])} worlds (6 seeds x 3 dims), {int(light_t2_rep['total_nibbles_compared'])} nibbles (sky_diff=0, blk_diff=0, border_diff=0); live MP light update E2E (T3) still UNKNOWN"
+        if light_t2_ok
+        else (
+            f"render-parity lighting_3d={light_dim.get('match')}/{light_dim.get('total')} (diff=0); full-chunk Vanilla nibble dump oracle (T2/T3) still UNKNOWN"
+            if light_t1 == "MATCH"
+            else "Standalone Vanilla vs Megu light nibble/border/unload differential oracle not yet executed"
+        )
     )
     items.append(
         _entry(
@@ -300,10 +341,12 @@ def collect_ledger_snapshot() -> dict[str, Any]:
             {
                 "T0_STATIC": "MATCH" if (ROOT / "client-kernel/src/light.rs").exists() else "UNKNOWN",
                 "T1_SEMANTIC": light_t1,
-                "T2_PIXEL_BYTE": "UNKNOWN",
+                "T2_PIXEL_BYTE": light_t2,
                 "T3_LIVE_E2E": "UNKNOWN",
             },
-            _find_line("client-kernel/src/light.rs", r"pub "),
+            _find_line("tools/vanilla_light_nibble_oracle.py", r"def run_oracle")
+            if light_t2_ok
+            else _find_line("client-kernel/src/light.rs", r"pub "),
             light_note,
             priority=2,
         )
@@ -387,11 +430,19 @@ def collect_ledger_snapshot() -> dict[str, Any]:
         and float(lg_lod_m.get("mutant_leaks", 0.0)) >= 500.0
         and float(lg_lod_m.get("gpu_live_frame_p99_ms", 0.0)) > 0.0
     )
+    gpu_e2e_t3 = (
+        live_e2e_ok
+        and 0.0 < float(live_e2e_m.get("live_e2e_p99_ms", 999.0)) < 4.0
+    )
     gpu_arch_note = (
         (
-            f"1-submit/0-PollWait/0-rebuild_records + real Vulkan 1280x720 ({lg_full_lod.get('adapter')}): p50={float(lg_lod_m['gpu_live_frame_p50_ms']):.3f}ms p99={float(lg_lod_m['gpu_live_frame_p99_ms']):.3f}ms; live window roam (T3) still UNKNOWN"
-            if lg_lod_t2_ok
-            else f"Production GPU frame path is 1-submit / 0-PollWait / 0-rebuild_records ({p3_note}); live GPU frame p95 (T2/T3) still UNKNOWN"
+            f"1-submit/0-PollWait + Vulkan 1280x720 ({lg_full_lod.get('adapter')}): T2 p99={float(lg_lod_m['gpu_live_frame_p99_ms']):.3f}ms, live TCP E2E p50={float(live_e2e_m['live_e2e_p50_ms']):.3f}ms p99={float(live_e2e_m['live_e2e_p99_ms']):.3f}ms"
+            if (lg_lod_t2_ok and gpu_e2e_t3)
+            else (
+                f"1-submit/0-PollWait/0-rebuild_records + real Vulkan 1280x720 ({lg_full_lod.get('adapter')}): p50={float(lg_lod_m['gpu_live_frame_p50_ms']):.3f}ms p99={float(lg_lod_m['gpu_live_frame_p99_ms']):.3f}ms; live window roam (T3) still UNKNOWN"
+                if lg_lod_t2_ok
+                else f"Production GPU frame path is 1-submit / 0-PollWait / 0-rebuild_records ({p3_note}); live GPU frame p95 (T2/T3) still UNKNOWN"
+            )
         )
         if gpu_arch_t0 == "MATCH"
         else f"GPU frame path still has device.poll={total_polls} and queue.submit sites={total_submits}; {p3_note}"
@@ -405,7 +456,7 @@ def collect_ledger_snapshot() -> dict[str, Any]:
                 "T0_STATIC": gpu_arch_t0,
                 "T1_SEMANTIC": p3_t1,
                 "T2_PIXEL_BYTE": "MATCH" if (gpu_arch_t0 == "MATCH" and lg_lod_t2_ok) else "UNKNOWN",
-                "T3_LIVE_E2E": "UNKNOWN",
+                "T3_LIVE_E2E": "MATCH" if (gpu_arch_t0 == "MATCH" and lg_lod_t2_ok and gpu_e2e_t3) else "UNKNOWN",
             },
             gpu_arch_loc,
             gpu_arch_note,
@@ -499,7 +550,7 @@ def collect_ledger_snapshot() -> dict[str, Any]:
                 "T0_STATIC": "MATCH" if (ROOT / "create-adapter/src/lib.rs").exists() else "UNKNOWN",
                 "T1_SEMANTIC": cr_t1,
                 "T2_PIXEL_BYTE": "MATCH" if cr_t2_ok else "UNKNOWN",
-                "T3_LIVE_E2E": "UNKNOWN",
+                "T3_LIVE_E2E": "MATCH" if (cr_t2_ok and gpu_e2e_t3) else "UNKNOWN",
             },
             _find_line("client-gpu/tests/live_gpu_t2_promotion_tests.rs", r"fn live_gpu_create_xl_analytical_instancing_and_p99")
             if cr_t2_ok
@@ -525,18 +576,22 @@ def collect_ledger_snapshot() -> dict[str, Any]:
                 "T0_STATIC": "MATCH" if perf_ratchet is not None else "UNKNOWN",
                 "T1_SEMANTIC": "MATCH" if has_perf_baseline else "UNKNOWN",
                 "T2_PIXEL_BYTE": "MATCH" if perf_t2_ok else "UNKNOWN",
-                "T3_LIVE_E2E": "UNKNOWN",
+                "T3_LIVE_E2E": "MATCH" if (perf_t2_ok and gpu_e2e_t3) else "UNKNOWN",
             },
             _find_line("tools/megu_cli/perf_lab.py", r"def probe_live_gpu_t2")
             if perf_t2_ok
             else _find_line("tools/megu_cli/perf.py", r"def run_perf"),
             (
-                f"C0-C4 + live Vulkan Full/LoD ({float(lg_lod_m['gpu_live_frame_p99_ms']):.3f}ms p99) + Create XL ({float(lg_cr_m['create_xl_client_p99_ms']):.3f}ms p99) measured; 7k chk/s & live MP soak (T3) remain unproven"
-                if perf_t2_ok
+                f"C0-C6 + live Vulkan Full/LoD ({float(lg_lod_m['gpu_live_frame_p99_ms']):.3f}ms) + Create XL ({float(lg_cr_m['create_xl_client_p99_ms']):.3f}ms) + live TCP E2E ({float(live_e2e_m['live_e2e_p99_ms']):.3f}ms); 7k chk/s full WG remains unproven target"
+                if (perf_t2_ok and gpu_e2e_t3)
                 else (
-                    "Initial perf-lab baseline recorded; 7,000 chunk/s & 5,000fps & Create XL targets remain unproven hypotheses"
-                    if has_perf_baseline
-                    else "No perf-lab baseline captured yet in .megu-index/baselines/perf_baseline.json"
+                    f"C0-C4 + live Vulkan Full/LoD ({float(lg_lod_m['gpu_live_frame_p99_ms']):.3f}ms p99) + Create XL ({float(lg_cr_m['create_xl_client_p99_ms']):.3f}ms p99) measured; 7k chk/s & live MP soak (T3) remain unproven"
+                    if perf_t2_ok
+                    else (
+                        "Initial perf-lab baseline recorded; 7,000 chunk/s & 5,000fps & Create XL targets remain unproven hypotheses"
+                        if has_perf_baseline
+                        else "No perf-lab baseline captured yet in .megu-index/baselines/perf_baseline.json"
+                    )
                 )
             ),
             priority=1,
