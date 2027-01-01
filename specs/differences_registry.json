@@ -1,0 +1,78 @@
+{
+  "schema": "megu-differences-registry/1",
+  "policy": "Every intentional divergence from Pure Vanilla 1.21.1 must be registered here with reason, impact, disable_switch, default_off invariant, and approval. Any unregistered DIFF fails strict ledger verification.",
+  "entries": [
+    {
+      "id": "optin-rich-visuals",
+      "domain": "render-lod",
+      "status": "active_opt_in",
+      "default_off": true,
+      "reason": "Opt-in enhanced optics (MeguNatural shadows, volumetric fog, stylized fluid surface) for users who explicitly enable them in Settings.",
+      "impact": "Alters shading/water visuals when enabled; zero effect when default Pure Vanilla mode is active.",
+      "disable_switch": "Video Settings -> Graphics/Shaders -> Pure Vanilla (default)",
+      "owner": "client-gpu",
+      "approved_by": "megu-architecture",
+      "evidence_file": "client-gpu/src/renderer.rs:1"
+    },
+    {
+      "id": "optin-distant-lod",
+      "domain": "render-lod",
+      "status": "active_opt_in",
+      "default_off": true,
+      "reason": "Opt-in far-terrain LOD beyond Vanilla view distance.",
+      "impact": "Renders simplified distant geometry outside full-chunk radius; zero work when LodMode::Off.",
+      "disable_switch": "LodMode::Off (default)",
+      "owner": "client-gpu",
+      "approved_by": "megu-architecture",
+      "evidence_file": "client-gpu/src/renderer/lod_and_maps.rs:1"
+    },
+    {
+      "id": "optin-vcr1-voice",
+      "domain": "proto",
+      "status": "active_opt_in",
+      "default_off": true,
+      "reason": "Opt-in built-in UDP proximity voice (VCR1/VCFG on megu:voice_v1).",
+      "impact": "Opens loopback UDP relay and advertises VCFG only when MEGU_VOICE_PORT is configured; zero sockets/packets by default.",
+      "disable_switch": "MEGU_VOICE_PORT unset or 0 (default)",
+      "owner": "server-net",
+      "approved_by": "megu-architecture",
+      "evidence_file": "proto/src/voice_relay.rs:1"
+    },
+    {
+      "id": "optin-mgp2-protocol",
+      "domain": "proto",
+      "status": "planned_gated",
+      "default_off": true,
+      "reason": "Opt-in Megu-to-Megu differential/analytical wire channels (CKH1/MDW1/LOD2/KNT2/SW6D) negotiated via minecraft:register after Gate P4 proof.",
+      "impact": "Reduces chunk/LoD/Create bandwidth and CPU only when both peers negotiate MGP2; Vanilla 767 clients/servers always receive Pure Vanilla 767.",
+      "disable_switch": "MEGU_MGP2=off / automatic fail-closed fallback to Vanilla 767",
+      "owner": "proto",
+      "approved_by": "megu-architecture",
+      "evidence_file": "specs/NEXTGEN_UNIFIED_ARCHITECTURE.md:107"
+    },
+    {
+      "id": "optin-frame-budget-governor",
+      "domain": "perf",
+      "status": "planned_gated",
+      "default_off": true,
+      "reason": "Adaptive p95/p99 frame budget governor that scales upload budget, LOD distance, or visual tiers under overload.",
+      "impact": "When active and triggered, logs and displays every active quality downgrade; never silently alters Vanilla rendering.",
+      "disable_switch": "governor=off (default Pure Vanilla)",
+      "owner": "client-gpu",
+      "approved_by": "megu-architecture",
+      "evidence_file": "specs/NEXTGEN_UNIFIED_ARCHITECTURE.md:99"
+    },
+    {
+      "id": "cleanroom-public-asset-strip",
+      "domain": "proto",
+      "status": "active_opt_in",
+      "default_off": false,
+      "reason": "Clean-room LGPL-3.0-or-later repository hygiene: Mojang-derived JARs/extracted facts are excluded from public git and regenerated from operator-supplied official 1.21.1 JAR at runtime/build.",
+      "impact": "Source checkout requires official 1.21.1 JAR for full asset/fact regeneration; runtime behavior matches Vanilla once loaded.",
+      "disable_switch": "N/A (legal/licensing invariant)",
+      "owner": "tools",
+      "approved_by": "megu-licensing",
+      "evidence_file": "tools/export_public_branch.sh:1"
+    }
+  ]
+}

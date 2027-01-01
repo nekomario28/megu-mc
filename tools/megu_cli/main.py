@@ -19,7 +19,13 @@ from .gate import detect_changed_files, run_gate, run_preflight
 from .index import compute_extract_plan, load_or_update_index, locate_symbols, slice_target
 from .oracle import run_catalog, run_doctor, run_oracle
 from .ledger import DOMAINS as LEDGER_DOMAINS, run_ledger_cli
+from .hygiene import run_hygiene_cli
+from .gate_p3_quad8b import run_gate_p3_cli
+from .gates_proof import run_gates_cli
+from .schema_gen import run_schema_gen_cli
 from .perf import run_perf
+from .perf_lab import run_perf_lab_cli
+from .task_pack import run_task_pack_cli
 from .playability_xray import run_playability_xray
 from .ratify import run_ratify
 from .refactor import run_refactor
@@ -178,6 +184,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_pat.add_argument("--fix-op", type=int, default=None, help="Replace only op[IDX] in stashed failed batch and re-apply")
     p_pat.add_argument("--resume", action="store_true", help="Re-apply stashed batch from /data/tmp/megu-patch-stash.json")
     p_pat.add_argument("--check", nargs="*", default=None, help="Run cargo check JSON on crate(s) right after patch + attach def spans on error")
+    p_pat.add_argument("--loop", action="store_true", help="Closed 1-turn loop: patch -> auto-mapped dev-iter check -> optional --auto-fix -> optional --test (<=25 lines)")
+    p_pat.add_argument("--auto-fix", action="store_true", help="With --loop: apply MachineApplicable rustc fixes automatically and recheck once")
+    p_pat.add_argument("--test", action="store_true", help="With --loop: run test-map targeted tests after clean check")
+    p_pat.add_argument("--profile", choices=["dev-iter", "dev-fast"], default="dev-iter", help="Cargo profile for --loop")
     p_pat.add_argument("--dry-run", action="store_true")
     p_pat.add_argument("--no-check", action="store_true", help="Skip syntax check")
     p_pat.add_argument("--diff", action="store_true", help="Print compact unified diff")
@@ -238,6 +248,51 @@ def build_parser() -> argparse.ArgumentParser:
     p_led.add_argument("--check-registry", action="store_true", help="Validate specs/differences_registry.json only")
     p_led.add_argument("--strict", action="store_true", help="Exit non-zero on any DIFF or unregistered diff")
     p_led.add_argument("--json", action="store_true")
+
+    p_pl = sub.add_parser("perf-lab", help="Low-spec-first stage-separated perf telemetry, A/B 4%% noise-floor diff & baseline locking (<=25 lines)")
+    p_pl.add_argument("--snapshot", action="store_true", help="Capture Tier L 2-core server + GPU structural baseline (default)")
+    p_pl.add_argument("--chunk-stages", action="store_true", help="Show canonical C0-C6 chunk pipeline matrix")
+    p_pl.add_argument("--dump-n", type=int, default=8, help="With --chunk-stages: NxN chunk dump window (default 8 = 64ch, 16 = 256ch)")
+    p_pl.add_argument("--gpu-frame", action="store_true", help="Audit GPU frame path submit/poll/cull/patch blockers")
+    p_pl.add_argument("--create", action="store_true", help="Report Create factory benchmark status")
+    p_pl.add_argument("--hotspot", choices=["tier-l", "tier-h"], default=None, help="Run Linux perf --sort=symbol Top-16 CPU hotspot profiler on profiling binary (<=25 lines)")
+    p_pl.add_argument("--ab", nargs=2, metavar=("A_JSON", "B_JSON"), default=None, help="Compare two saved perf JSON snapshots with 4%% noise floor")
+    p_pl.add_argument("--bin", default=None, help="Explicit server binary path")
+    p_pl.add_argument("--baseline", default=None, help="Explicit baseline JSON path for delta")
+    p_pl.add_argument("--save-baseline", action="store_true", help="Pin snapshot to .megu-index/baselines/perf_baseline.json")
+    p_pl.add_argument("--strict", action="store_true", help="Exit non-zero on failure or >4%% regression")
+    p_pl.add_argument("--json", action="store_true")
+
+    p_tp = sub.add_parser("task-pack", help="1-call semantic context compiler (<=25 lines compact, <=120 lines --full)")
+    p_tp.add_argument("target", help="Symbol name, file:line, file:symbol, or ledger item ID")
+    p_tp.add_argument("--vanilla", default=None, help="Optional Vanilla 1.21.1 reference (<Class.Method>)")
+    p_tp.add_argument("--full", action="store_true", help="Print budgeted source slice (up to --max-lines)")
+    p_tp.add_argument("--max-lines", type=int, default=120)
+    p_tp.add_argument("--json", action="store_true")
+
+    p_hy = sub.add_parser("hygiene", help="Read-only tools/ manifest inventory + /data/tmp/megu-* age/content audit (0 deletions, <=25 lines)")
+    p_hy.add_argument("--write-manifest", action="store_true", help="Write tools/tool_manifest.json inventory")
+    p_hy.add_argument("--json", action="store_true")
+
+    p_g3 = sub.add_parser("gate-p3", help="Gate P3: 8B/quad expressiveness prototype against all Vanilla 1.21.1 blockstates & models (<=25 lines)")
+    p_g3.add_argument("--jar", default=None, help="Explicit Vanilla 1.21.1 JAR path (auto-detected by default)")
+    p_g3.add_argument("--save-baseline", action="store_true", help="Pin Gate P3 proof receipt to .megu-index/baselines/gate_p3_baseline.json")
+    p_g3.add_argument("--json", action="store_true")
+
+    p_sg = sub.add_parser("schema-gen", help="Single-source deterministic Rust + WGSL GPU bit-layout & SSBO generator (gated by Gate P3, <=25 lines)")
+    p_sg.add_argument("--schema", default=None, help="Schema JSON path (default: specs/gpu_wire_schema.json)")
+    p_sg.add_argument("--apply", action="store_true", help="Write generated Rust & WGSL outputs (default is --check dry-run)")
+    p_sg.add_argument("--check", action="store_true", help="Verify generated outputs match schema with zero drift")
+    p_sg.add_argument("--json", action="store_true")
+
+    p_gt = sub.add_parser("gates", help="Run all 4 pre-implementation proof gates (P1 interval prune, P2 MDW1, P3 8B/quad, P4 MGP2, <=25 lines)")
+    p_gt.add_argument("--all", action="store_true", help="Run P1 + P2 + P3 + P4 (default)")
+    p_gt.add_argument("--p1", action="store_true", help="Run Gate P1 (interval-arithmetic pruning soundness proof)")
+    p_gt.add_argument("--p2", action="store_true", help="Run Gate P2 (MDW1 0B unmodified chunk safety proof)")
+    p_gt.add_argument("--p3", action="store_true", help="Run Gate P3 (8B/quad Vanilla 1.21.1 expressiveness proof)")
+    p_gt.add_argument("--p4", action="store_true", help="Run Gate P4 (MGP2 negotiation / Vanilla fallback / fuzz proof)")
+    p_gt.add_argument("--save-baseline", action="store_true", help="Pin proof receipt to .megu-index/baselines/gates_baseline.json")
+    p_gt.add_argument("--json", action="store_true")
 
     p_gp = sub.add_parser("gui-parity", help="3-Tier Warm Vanilla 1.21.1 GUI differential parity engine (ledger, diff, mutate, fuzz, triage, compare, pixel, bug-bundle, probe-pixel)")
     p_rp = sub.add_parser("render-parity", help="3D Render & 2D Texture/Model differential parity engine (blocks/items/9-slice/models/culling/lighting + mutations)")
@@ -444,6 +499,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         return run_status_cli(args)
     if sc == "ledger":
         return run_ledger_cli(args)
+    if sc == "perf-lab":
+        return run_perf_lab_cli(args)
+    if sc == "task-pack":
+        return run_task_pack_cli(args)
+    if sc == "hygiene":
+        return run_hygiene_cli(args)
+    if sc == "gate-p3":
+        return run_gate_p3_cli(args)
+    if sc == "schema-gen":
+        return run_schema_gen_cli(args)
+    if sc == "gates":
+        return run_gates_cli(args)
     if sc == "render-parity":
         import subprocess
         import sys

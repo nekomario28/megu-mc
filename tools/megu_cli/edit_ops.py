@@ -525,6 +525,197 @@ def check_crate_with_def_context(crate: str, *, profile: str = "dev-iter", max_e
     return 1, out
 
 
+def _extract_diag_causes(raw_json: str, limit: int = 5) -> list[str]:
+    causes: list[str] = []
+    for line in raw_json.splitlines():
+        if not line.startswith("{"):
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if obj.get("reason") != "compiler-message":
+            continue
+        msg = obj.get("message", {})
+        lvl = str(msg.get("level", "")).upper()
+        if lvl not in ("ERROR", "WARNING"):
+            continue
+        spans = msg.get("spans") or []
+        loc = "unknown:1"
+        for sp in spans:
+            if sp.get("is_primary"):
+                loc = f"{sp.get('file_name', 'unknown')}:{sp.get('line_start', 1)}"
+                break
+        else:
+            if spans:
+                loc = f"{spans[0].get('file_name', 'unknown')}:{spans[0].get('line_start', 1)}"
+        text = str(msg.get("message", "")).strip()[:85]
+        causes.append(f"  [{lvl[:4]}] {loc}: {text}")
+        if len(causes) >= limit:
+            break
+    return causes
+
+
+def run_patch_loop(
+    touched_files: list[str],
+    *,
+    explicit_crates: list[str] | None = None,
+    profile: str = "dev-iter",
+    auto_fix: bool = False,
+    run_tests: bool = False,
+) -> tuple[int, list[str]]:
+    """Closed 1-turn inner loop: check minimal affected crates/scripts -> optional autofix -> targeted tests.
+
+    Guaranteed <=25 lines compact output, delta vs previous run, top causes with file:line.
+    """
+    from datetime import datetime, timezone
+    from .autofix import apply_machine_applicable_from_json, compute_test_map
+    from .index import crate_for_rel, load_or_update_index
+    from .ledger import BASELINES_DIR, RUNS_DIR
+
+    latest_path = BASELINES_DIR / "patch_loop_latest.json"
+    prev: dict[str, Any] | None = None
+    if latest_path.exists():
+        try:
+            prev = json.loads(latest_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            prev = None
+
+    rs_files = [f for f in touched_files if f.endswith(".rs")]
+    py_files = [f for f in touched_files if f.endswith(".py")]
+    json_files = [f for f in touched_files if f.endswith(".json")]
+
+    crates: list[str] = list(explicit_crates or [])
+    filters: list[str] = []
+    if rs_files and not crates:
+        idx, _ = load_or_update_index(rebuild=False)
+        tmap = compute_test_map(idx, rs_files)
+        if isinstance(tmap, dict):
+            crates = list(tmap.get("crates") or [])
+            filters = list(tmap.get("filters") or [])
+        if not crates:
+            crates = sorted({crate_for_rel(f) for f in rs_files})
+
+    total_errs = 0
+    total_warns = 0
+    autofixed = 0
+    tests_run = 0
+    tests_failed = 0
+    causes: list[str] = []
+    steps_summary: list[str] = []
+
+    # 1. Validate Python/JSON files fast (0 cargo)
+    for rel in py_files:
+        p = ROOT / rel
+        if p.is_file():
+            err = _syntax_check(p, p.read_text(encoding="utf-8", errors="replace"))
+            if err:
+                total_errs += 1
+                causes.append(f"  [PY]   {rel}:1: {err[:85]}")
+    for rel in json_files:
+        p = ROOT / rel
+        if p.is_file():
+            err = _syntax_check(p, p.read_text(encoding="utf-8", errors="replace"))
+            if err:
+                total_errs += 1
+                causes.append(f"  [JSON] {rel}:1: {err[:85]}")
+    if py_files or json_files:
+        steps_summary.append(f"syntax({len(py_files)}py/{len(json_files)}json): {'OK' if total_errs == 0 else 'FAIL'}")
+
+    # 2. Check minimal Rust crates
+    for crate in crates:
+        cmd = ["cargo", "check", "--profile", profile, "--offline", "-p", crate, "--tests", "--message-format=json"]
+        rc, raw, dt = run_cargo_offline(cmd, timeout_s=240, env=cargo_env())
+        errs = count_json_errors(raw)
+        warns = count_json_warnings(raw)
+        if auto_fix and (errs > 0 or warns > 0):
+            res = apply_machine_applicable_from_json(raw, ROOT, apply=True)
+            applied = int(res.get("applied", 0)) if isinstance(res, dict) else 0
+            if applied > 0:
+                autofixed += applied
+                rc, raw, dt = run_cargo_offline(cmd, timeout_s=240, env=cargo_env())
+                errs = count_json_errors(raw)
+                warns = count_json_warnings(raw)
+        total_errs += errs + (1 if rc != 0 and errs == 0 else 0)
+        total_warns += warns
+        st = "OK" if (rc == 0 and errs == 0 and warns == 0) else "FAIL"
+        steps_summary.append(f"check[{crate}]({profile}): {st} err={errs} warn={warns} ({dt:.1f}s)")
+        if st != "OK":
+            causes.extend(_extract_diag_causes(raw, limit=5))
+
+    # 3. Targeted tests when check succeeded
+    if run_tests and total_errs == 0:
+        if any(f.startswith("tools/megu_cli/") for f in py_files):
+            tests_run += 1
+            p = subprocess.run(
+                [sys.executable, "-m", "tools.megu_cli.self_test"],
+                cwd=ROOT,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                timeout=60,
+            )
+            if p.returncode != 0:
+                tests_failed += 1
+                total_errs += 1
+                tail = (p.stdout.splitlines() or ["self_test failed"])[-1][:85]
+                causes.append(f"  [TEST] tools/megu_cli/self_test.py:1: {tail}")
+            steps_summary.append(f"test[megu_cli]: {'PASS' if p.returncode == 0 else 'FAIL'}")
+        for crate in crates[:2]:
+            tests_run += 1
+            tcmd = ["cargo", "test", "--profile", profile, "--offline", "-p", crate, "--", "--quiet"]
+            if filters and crate == crates[0]:
+                tcmd = ["cargo", "test", "--profile", profile, "--offline", "-p", crate, filters[0], "--", "--quiet"]
+            trc, tout, tdt = run_cargo_offline(tcmd, timeout_s=240, env=cargo_env())
+            if trc != 0:
+                tests_failed += 1
+                total_errs += 1
+                fail_line = next((l.strip() for l in tout.splitlines() if "FAILED" in l or "panicked at" in l), "cargo test failed")
+                causes.append(f"  [TEST] {crate}/src/lib.rs:1: {fail_line[:85]}")
+            steps_summary.append(f"test[{crate}]: {'PASS' if trc == 0 else 'FAIL'} ({tdt:.1f}s)")
+
+    ok = total_errs == 0 and total_warns == 0 and tests_failed == 0
+    rec = {
+        "schema": "megu-patch-loop/1",
+        "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "ok": ok,
+        "touched_files": touched_files,
+        "crates": crates,
+        "errors": total_errs,
+        "warnings": total_warns,
+        "autofixed": autofixed,
+        "tests_run": tests_run,
+        "tests_failed": tests_failed,
+        "steps": steps_summary,
+        "causes": causes,
+    }
+    RUNS_DIR.mkdir(parents=True, exist_ok=True)
+    BASELINES_DIR.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    run_file = RUNS_DIR / f"patch-loop-{stamp}.json"
+    run_file.write_text(json.dumps(rec, indent=2), encoding="utf-8")
+    latest_path.write_text(json.dumps(rec, indent=2), encoding="utf-8")
+
+    if prev and isinstance(prev.get("errors"), int):
+        de = total_errs - int(prev["errors"])
+        dw = total_warns - int(prev.get("warnings", 0))
+        d_str = f"Δerr={de:+d} Δwarn={dw:+d}"
+    else:
+        d_str = "Δ=first"
+
+    out = [
+        f"MEGU PATCH-LOOP {'PASS' if ok else 'FAIL'} | files={len(touched_files)} crates={len(crates)} err={total_errs} warn={total_warns} fix={autofixed} tests={tests_run - tests_failed}/{tests_run} | {d_str}",
+        f"artifact: {run_file.relative_to(ROOT)}",
+    ]
+    for s in steps_summary[:8]:
+        out.append(f"  {s}")
+    if causes:
+        out.append("TOP CAUSES (file:line):")
+        budget = max(1, 25 - len(out))
+        out.extend(causes[:budget])
+    return (0 if ok else 1), out[:25]
+
+
 def run_patch_cli(args: Any) -> int:
     if getattr(args, "fix_op", None) is not None:
         if not PATCH_STASH_PATH.is_file():
@@ -580,6 +771,20 @@ def run_patch_cli(args: Any) -> int:
         return rc
 
     check_crates = getattr(args, "check", None) or []
+    use_loop = bool(getattr(args, "loop", False))
+    if use_loop and not args.dry_run:
+        touched = sorted({str(op.get("file", "")).lstrip("./") for op in ops if op.get("file")})
+        lrc, llines = run_patch_loop(
+            touched,
+            explicit_crates=check_crates or None,
+            profile=str(getattr(args, "profile", "dev-iter") or "dev-iter"),
+            auto_fix=bool(getattr(args, "auto_fix", False)),
+            run_tests=bool(getattr(args, "test", False)),
+        )
+        for l in llines:
+            print(l)
+        return lrc
+
     if check_crates and not args.dry_run:
         for crate in check_crates:
             crc, clines = check_crate_with_def_context(crate)

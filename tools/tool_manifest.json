@@ -1,0 +1,2925 @@
+{
+  "schema": "megu-tool-manifest/1",
+  "generated_at": "2026-12-31T18:10:47Z",
+  "total_scripts": 400,
+  "by_category": {
+    "archive_legacy": 32,
+    "audit_gate": 69,
+    "bench_perf": 11,
+    "core_cli": 20,
+    "extractor_oracle": 53,
+    "parity_engine": 19,
+    "release_ops": 10,
+    "utility_other": 186
+  },
+  "unreferenced_count": 132,
+  "top_unreferenced": [
+    {
+      "path": "tools/vanilla_edge_suite_92_116.py",
+      "category": "utility_other",
+      "lines": 3124,
+      "bytes": 128251,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_mesh_shadow_oracle.py",
+      "category": "extractor_oracle",
+      "lines": 2391,
+      "bytes": 108412,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_67_91.py",
+      "category": "utility_other",
+      "lines": 2385,
+      "bytes": 127492,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_396_426.py",
+      "category": "utility_other",
+      "lines": 2065,
+      "bytes": 117948,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_lightmap_sky_oracle.py",
+      "category": "extractor_oracle",
+      "lines": 1969,
+      "bytes": 91936,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_148_178.py",
+      "category": "utility_other",
+      "lines": 1943,
+      "bytes": 96875,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_365_395.py",
+      "category": "utility_other",
+      "lines": 1924,
+      "bytes": 105709,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_303_333.py",
+      "category": "utility_other",
+      "lines": 1904,
+      "bytes": 104385,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_117_147.py",
+      "category": "utility_other",
+      "lines": 1885,
+      "bytes": 111591,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_334_364.py",
+      "category": "utility_other",
+      "lines": 1760,
+      "bytes": 91370,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_272_302.py",
+      "category": "utility_other",
+      "lines": 1658,
+      "bytes": 87610,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_210_240.py",
+      "category": "utility_other",
+      "lines": 1594,
+      "bytes": 82943,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_241_271.py",
+      "category": "utility_other",
+      "lines": 1446,
+      "bytes": 84228,
+      "referenced": false
+    },
+    {
+      "path": "tools/parity_corpus/runtime_diff_corpus.py",
+      "category": "utility_other",
+      "lines": 1354,
+      "bytes": 62060,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_fx_facts.py",
+      "category": "extractor_oracle",
+      "lines": 1278,
+      "bytes": 49054,
+      "referenced": false
+    }
+  ],
+  "entries": [
+    {
+      "path": "tools/aquifer_oracle.py",
+      "category": "extractor_oracle",
+      "lines": 153,
+      "bytes": 7179,
+      "referenced": true
+    },
+    {
+      "path": "tools/archive/basalt_pillar_oracle.py",
+      "category": "archive_legacy",
+      "lines": 41,
+      "bytes": 1549,
+      "referenced": false
+    },
+    {
+      "path": "tools/archive/blended_noise_oracle.py",
+      "category": "archive_legacy",
+      "lines": 29,
+      "bytes": 1067,
+      "referenced": false
+    },
+    {
+      "path": "tools/archive/chorus_plant_oracle.py",
+      "category": "archive_legacy",
+      "lines": 29,
+      "bytes": 1071,
+      "referenced": false
+    },
+    {
+      "path": "tools/archive/concentric_rings_oracle.py",
+      "category": "archive_legacy",
+      "lines": 29,
+      "bytes": 1078,
+      "referenced": false
+    },
+    {
+      "path": "tools/archive/end_biome_oracle.py",
+      "category": "archive_legacy",
+      "lines": 29,
+      "bytes": 1051,
+      "referenced": false
+    },
+    {
+      "path": "tools/archive/end_island_feature_oracle.py",
+      "category": "archive_legacy",
+      "lines": 29,
+      "bytes": 1063,
+      "referenced": false
+    },
+    {
+      "path": "tools/archive/end_islands_oracle.py",
+      "category": "archive_legacy",
+      "lines": 29,
+      "bytes": 1041,
+      "referenced": false
+    },
+    {
+      "path": "tools/archive/falling_oracle.py",
+      "category": "archive_legacy",
+      "lines": 169,
+      "bytes": 6233,
+      "referenced": false
+    },
+    {
+      "path": "tools/archive/fluid_trace_vectors.py",
+      "category": "archive_legacy",
+      "lines": 93,
+      "bytes": 3639,
+      "referenced": false
+    },
+    {
+      "path": "tools/archive/fortress_monument_oracle.py",
+      "category": "archive_legacy",
+      "lines": 38,
+      "bytes": 1435,
+      "referenced": false
+    },
+    {
+      "path": "tools/archive/glowstone_oracle.py",
+      "category": "archive_legacy",
+      "lines": 29,
+      "bytes": 1051,
+      "referenced": false
+    },
+    {
+      "path": "tools/archive/leaf_distance_oracle.py",
+      "category": "archive_legacy",
+      "lines": 35,
+      "bytes": 1511,
+      "referenced": false
+    },
+    {
+      "path": "tools/archive/leaf_edge_oracle.py",
+      "category": "archive_legacy",
+      "lines": 31,
+      "bytes": 1270,
+      "referenced": false
+    },
+    {
+      "path": "tools/archive/leaf_tick_compare.py",
+      "category": "archive_legacy",
+      "lines": 47,
+      "bytes": 2158,
+      "referenced": false
+    },
+    {
+      "path": "tools/archive/leaf_tick_oracle.py",
+      "category": "archive_legacy",
+      "lines": 33,
+      "bytes": 1312,
+      "referenced": false
+    },
+    {
+      "path": "tools/archive/leaf_trace_replay.py",
+      "category": "archive_legacy",
+      "lines": 99,
+      "bytes": 4117,
+      "referenced": false
+    },
+    {
+      "path": "tools/archive/light_parity_probe.py",
+      "category": "archive_legacy",
+      "lines": 69,
+      "bytes": 2789,
+      "referenced": false
+    },
+    {
+      "path": "tools/archive/light_update_probe.py",
+      "category": "archive_legacy",
+      "lines": 84,
+      "bytes": 3120,
+      "referenced": false
+    },
+    {
+      "path": "tools/archive/monster_room_oracle.py",
+      "category": "archive_legacy",
+      "lines": 31,
+      "bytes": 1202,
+      "referenced": false
+    },
+    {
+      "path": "tools/archive/multiface_oracle.py",
+      "category": "archive_legacy",
+      "lines": 30,
+      "bytes": 1097,
+      "referenced": false
+    },
+    {
+      "path": "tools/archive/nbt_codec_oracle.py",
+      "category": "archive_legacy",
+      "lines": 30,
+      "bytes": 1119,
+      "referenced": false
+    },
+    {
+      "path": "tools/archive/nether_biome_oracle.py",
+      "category": "archive_legacy",
+      "lines": 32,
+      "bytes": 1273,
+      "referenced": false
+    },
+    {
+      "path": "tools/archive/normal_noise_oracle.py",
+      "category": "archive_legacy",
+      "lines": 30,
+      "bytes": 1130,
+      "referenced": false
+    },
+    {
+      "path": "tools/archive/ore_air_oracle.py",
+      "category": "archive_legacy",
+      "lines": 30,
+      "bytes": 1160,
+      "referenced": false
+    },
+    {
+      "path": "tools/archive/port_runtime_stage_check.py",
+      "category": "archive_legacy",
+      "lines": 95,
+      "bytes": 5605,
+      "referenced": false
+    },
+    {
+      "path": "tools/archive/resumed_stage_check.py",
+      "category": "archive_legacy",
+      "lines": 75,
+      "bytes": 3626,
+      "referenced": false
+    },
+    {
+      "path": "tools/archive/single_piece_oracle.py",
+      "category": "archive_legacy",
+      "lines": 37,
+      "bytes": 1368,
+      "referenced": false
+    },
+    {
+      "path": "tools/archive/template_entity_oracle.py",
+      "category": "archive_legacy",
+      "lines": 90,
+      "bytes": 3600,
+      "referenced": false
+    },
+    {
+      "path": "tools/archive/template_structure_oracle.py",
+      "category": "archive_legacy",
+      "lines": 405,
+      "bytes": 17137,
+      "referenced": false
+    },
+    {
+      "path": "tools/archive/vanilla_chunk_blocks.py",
+      "category": "archive_legacy",
+      "lines": 120,
+      "bytes": 4613,
+      "referenced": false
+    },
+    {
+      "path": "tools/archive/vanilla_ore_isolate.py",
+      "category": "archive_legacy",
+      "lines": 68,
+      "bytes": 2882,
+      "referenced": false
+    },
+    {
+      "path": "tools/archive/wire_census.py",
+      "category": "archive_legacy",
+      "lines": 117,
+      "bytes": 4456,
+      "referenced": false
+    },
+    {
+      "path": "tools/beardifier_pipeline_oracle.py",
+      "category": "extractor_oracle",
+      "lines": 54,
+      "bytes": 2360,
+      "referenced": false
+    },
+    {
+      "path": "tools/biome_carver_oracle.py",
+      "category": "extractor_oracle",
+      "lines": 72,
+      "bytes": 3218,
+      "referenced": true
+    },
+    {
+      "path": "tools/biome_spawn_oracle.py",
+      "category": "extractor_oracle",
+      "lines": 89,
+      "bytes": 4470,
+      "referenced": true
+    },
+    {
+      "path": "tools/biome_tie_oracle.py",
+      "category": "extractor_oracle",
+      "lines": 48,
+      "bytes": 1823,
+      "referenced": true
+    },
+    {
+      "path": "tools/biome_tree_from_jar.py",
+      "category": "utility_other",
+      "lines": 97,
+      "bytes": 4041,
+      "referenced": true
+    },
+    {
+      "path": "tools/block_behaviour_facts.py",
+      "category": "extractor_oracle",
+      "lines": 652,
+      "bytes": 35789,
+      "referenced": true
+    },
+    {
+      "path": "tools/block_entity_facts_from_jar.py",
+      "category": "extractor_oracle",
+      "lines": 251,
+      "bytes": 10964,
+      "referenced": true
+    },
+    {
+      "path": "tools/block_predicate_oracle.py",
+      "category": "extractor_oracle",
+      "lines": 83,
+      "bytes": 3690,
+      "referenced": false
+    },
+    {
+      "path": "tools/block_sound_facts.py",
+      "category": "extractor_oracle",
+      "lines": 311,
+      "bytes": 13187,
+      "referenced": true
+    },
+    {
+      "path": "tools/block_state_facts_from_jar.py",
+      "category": "extractor_oracle",
+      "lines": 104,
+      "bytes": 4725,
+      "referenced": false
+    },
+    {
+      "path": "tools/build_carve_agent.sh",
+      "category": "release_ops",
+      "lines": 136,
+      "bytes": 6028,
+      "referenced": true
+    },
+    {
+      "path": "tools/build_mini_jre.py",
+      "category": "release_ops",
+      "lines": 403,
+      "bytes": 14951,
+      "referenced": true
+    },
+    {
+      "path": "tools/bytecode_probe.sh",
+      "category": "utility_other",
+      "lines": 62,
+      "bytes": 3108,
+      "referenced": true
+    },
+    {
+      "path": "tools/cargo_executable.py",
+      "category": "utility_other",
+      "lines": 42,
+      "bytes": 1420,
+      "referenced": true
+    },
+    {
+      "path": "tools/cargo_memsafe.sh",
+      "category": "utility_other",
+      "lines": 65,
+      "bytes": 1989,
+      "referenced": true
+    },
+    {
+      "path": "tools/cargo_test_contract.py",
+      "category": "utility_other",
+      "lines": 183,
+      "bytes": 7843,
+      "referenced": true
+    },
+    {
+      "path": "tools/carve-agent/native_fixture.sh",
+      "category": "utility_other",
+      "lines": 185,
+      "bytes": 10607,
+      "referenced": true
+    },
+    {
+      "path": "tools/carve-agent/resume_fixture.sh",
+      "category": "utility_other",
+      "lines": 87,
+      "bytes": 3900,
+      "referenced": false
+    },
+    {
+      "path": "tools/carver_diff.py",
+      "category": "utility_other",
+      "lines": 211,
+      "bytes": 8749,
+      "referenced": true
+    },
+    {
+      "path": "tools/carver_fixture.sh",
+      "category": "utility_other",
+      "lines": 105,
+      "bytes": 4887,
+      "referenced": false
+    },
+    {
+      "path": "tools/cf5_pixel_proof.py",
+      "category": "utility_other",
+      "lines": 748,
+      "bytes": 30419,
+      "referenced": true
+    },
+    {
+      "path": "tools/cf5_vanilla_capture.py",
+      "category": "utility_other",
+      "lines": 3114,
+      "bytes": 123931,
+      "referenced": true
+    },
+    {
+      "path": "tools/cfg_fork_audit.py",
+      "category": "audit_gate",
+      "lines": 284,
+      "bytes": 11228,
+      "referenced": true
+    },
+    {
+      "path": "tools/check_layers.py",
+      "category": "audit_gate",
+      "lines": 408,
+      "bytes": 19497,
+      "referenced": true
+    },
+    {
+      "path": "tools/chunk_block_diff.py",
+      "category": "utility_other",
+      "lines": 161,
+      "bytes": 5655,
+      "referenced": true
+    },
+    {
+      "path": "tools/chunk_triage.py",
+      "category": "utility_other",
+      "lines": 1501,
+      "bytes": 59953,
+      "referenced": true
+    },
+    {
+      "path": "tools/ci_playability_gate.py",
+      "category": "audit_gate",
+      "lines": 242,
+      "bytes": 10628,
+      "referenced": true
+    },
+    {
+      "path": "tools/client_diff/parity_client.py",
+      "category": "utility_other",
+      "lines": 611,
+      "bytes": 27332,
+      "referenced": true
+    },
+    {
+      "path": "tools/client_kernel_wire/abi.py",
+      "category": "utility_other",
+      "lines": 162,
+      "bytes": 5877,
+      "referenced": false
+    },
+    {
+      "path": "tools/client_kernel_wire/driver.py",
+      "category": "utility_other",
+      "lines": 234,
+      "bytes": 10043,
+      "referenced": false
+    },
+    {
+      "path": "tools/client_launcher/build_integrated_mod.py",
+      "category": "release_ops",
+      "lines": 154,
+      "bytes": 5903,
+      "referenced": true
+    },
+    {
+      "path": "tools/client_launcher/export_launcher_bundle.py",
+      "category": "release_ops",
+      "lines": 557,
+      "bytes": 26144,
+      "referenced": true
+    },
+    {
+      "path": "tools/client_launcher/gen_launcher_profile.py",
+      "category": "bench_perf",
+      "lines": 165,
+      "bytes": 7193,
+      "referenced": true
+    },
+    {
+      "path": "tools/client_launcher/integrated_bridge.py",
+      "category": "utility_other",
+      "lines": 226,
+      "bytes": 8766,
+      "referenced": true
+    },
+    {
+      "path": "tools/client_lowspec_bench.py",
+      "category": "bench_perf",
+      "lines": 44,
+      "bytes": 1617,
+      "referenced": true
+    },
+    {
+      "path": "tools/client_mesh_wire/mesh_bridge.py",
+      "category": "utility_other",
+      "lines": 298,
+      "bytes": 12786,
+      "referenced": false
+    },
+    {
+      "path": "tools/client_parity_gate.py",
+      "category": "audit_gate",
+      "lines": 462,
+      "bytes": 17350,
+      "referenced": true
+    },
+    {
+      "path": "tools/client_vertical_wiring_audit.py",
+      "category": "audit_gate",
+      "lines": 903,
+      "bytes": 36712,
+      "referenced": true
+    },
+    {
+      "path": "tools/client_visual_smoke.py",
+      "category": "utility_other",
+      "lines": 701,
+      "bytes": 25195,
+      "referenced": true
+    },
+    {
+      "path": "tools/client_wiring_audit.py",
+      "category": "audit_gate",
+      "lines": 668,
+      "bytes": 25634,
+      "referenced": true
+    },
+    {
+      "path": "tools/clippy_ratchet.sh",
+      "category": "audit_gate",
+      "lines": 131,
+      "bytes": 4230,
+      "referenced": true
+    },
+    {
+      "path": "tools/combat_survival_spec_gate.py",
+      "category": "audit_gate",
+      "lines": 1268,
+      "bytes": 54115,
+      "referenced": true
+    },
+    {
+      "path": "tools/component_wire_oracle.py",
+      "category": "extractor_oracle",
+      "lines": 331,
+      "bytes": 15151,
+      "referenced": true
+    },
+    {
+      "path": "tools/container_oracle.py",
+      "category": "extractor_oracle",
+      "lines": 94,
+      "bytes": 4344,
+      "referenced": true
+    },
+    {
+      "path": "tools/container_wire_oracle.py",
+      "category": "extractor_oracle",
+      "lines": 359,
+      "bytes": 16031,
+      "referenced": true
+    },
+    {
+      "path": "tools/debt_ratchet.sh",
+      "category": "audit_gate",
+      "lines": 333,
+      "bytes": 17394,
+      "referenced": true
+    },
+    {
+      "path": "tools/dev_check.py",
+      "category": "audit_gate",
+      "lines": 759,
+      "bytes": 35170,
+      "referenced": true
+    },
+    {
+      "path": "tools/dev_install_local.sh",
+      "category": "release_ops",
+      "lines": 341,
+      "bytes": 11025,
+      "referenced": true
+    },
+    {
+      "path": "tools/docs_link_audit.py",
+      "category": "audit_gate",
+      "lines": 280,
+      "bytes": 11204,
+      "referenced": true
+    },
+    {
+      "path": "tools/docs_sync_audit.py",
+      "category": "audit_gate",
+      "lines": 253,
+      "bytes": 9257,
+      "referenced": true
+    },
+    {
+      "path": "tools/end_city_mansion_oracle.py",
+      "category": "extractor_oracle",
+      "lines": 239,
+      "bytes": 9278,
+      "referenced": true
+    },
+    {
+      "path": "tools/entity_metadata_oracle.py",
+      "category": "extractor_oracle",
+      "lines": 722,
+      "bytes": 33745,
+      "referenced": true
+    },
+    {
+      "path": "tools/entity_physics_oracle.py",
+      "category": "extractor_oracle",
+      "lines": 1670,
+      "bytes": 76690,
+      "referenced": true
+    },
+    {
+      "path": "tools/evidence_receipt.py",
+      "category": "utility_other",
+      "lines": 174,
+      "bytes": 7695,
+      "referenced": true
+    },
+    {
+      "path": "tools/export_public_branch.sh",
+      "category": "release_ops",
+      "lines": 124,
+      "bytes": 6156,
+      "referenced": true
+    },
+    {
+      "path": "tools/fast_qa_loop.py",
+      "category": "utility_other",
+      "lines": 366,
+      "bytes": 12239,
+      "referenced": false
+    },
+    {
+      "path": "tools/feature_candidate_audit.py",
+      "category": "audit_gate",
+      "lines": 447,
+      "bytes": 17785,
+      "referenced": true
+    },
+    {
+      "path": "tools/feature_cases/gen.py",
+      "category": "utility_other",
+      "lines": 133,
+      "bytes": 5730,
+      "referenced": false
+    },
+    {
+      "path": "tools/feature_oracles.py",
+      "category": "extractor_oracle",
+      "lines": 141,
+      "bytes": 6307,
+      "referenced": true
+    },
+    {
+      "path": "tools/feature_type_coverage.py",
+      "category": "utility_other",
+      "lines": 201,
+      "bytes": 8564,
+      "referenced": true
+    },
+    {
+      "path": "tools/feel_parity_xray.py",
+      "category": "audit_gate",
+      "lines": 570,
+      "bytes": 34024,
+      "referenced": true
+    },
+    {
+      "path": "tools/file_size_ratchet.py",
+      "category": "audit_gate",
+      "lines": 172,
+      "bytes": 6521,
+      "referenced": true
+    },
+    {
+      "path": "tools/fixture_base.sh",
+      "category": "utility_other",
+      "lines": 75,
+      "bytes": 3232,
+      "referenced": true
+    },
+    {
+      "path": "tools/fixture_suite.py",
+      "category": "utility_other",
+      "lines": 1678,
+      "bytes": 81426,
+      "referenced": true
+    },
+    {
+      "path": "tools/fluid_trace_diff.py",
+      "category": "utility_other",
+      "lines": 160,
+      "bytes": 6122,
+      "referenced": true
+    },
+    {
+      "path": "tools/forest_stage_check.py",
+      "category": "audit_gate",
+      "lines": 139,
+      "bytes": 5885,
+      "referenced": false
+    },
+    {
+      "path": "tools/fossil_chunk_gate.py",
+      "category": "audit_gate",
+      "lines": 466,
+      "bytes": 21388,
+      "referenced": true
+    },
+    {
+      "path": "tools/fossil_oracle.py",
+      "category": "extractor_oracle",
+      "lines": 102,
+      "bytes": 4884,
+      "referenced": true
+    },
+    {
+      "path": "tools/gen_neoforge_shims.py",
+      "category": "utility_other",
+      "lines": 258,
+      "bytes": 9733,
+      "referenced": true
+    },
+    {
+      "path": "tools/gen_shim_surface.py",
+      "category": "utility_other",
+      "lines": 4028,
+      "bytes": 179253,
+      "referenced": true
+    },
+    {
+      "path": "tools/general_defect_audit.py",
+      "category": "audit_gate",
+      "lines": 1800,
+      "bytes": 73647,
+      "referenced": true
+    },
+    {
+      "path": "tools/gpu_skip_audit.py",
+      "category": "audit_gate",
+      "lines": 284,
+      "bytes": 12786,
+      "referenced": true
+    },
+    {
+      "path": "tools/gui_parity/__init__.py",
+      "category": "parity_engine",
+      "lines": 2,
+      "bytes": 110,
+      "referenced": true
+    },
+    {
+      "path": "tools/gui_parity/diff_engine.py",
+      "category": "parity_engine",
+      "lines": 647,
+      "bytes": 24904,
+      "referenced": true
+    },
+    {
+      "path": "tools/gui_parity/ledger.py",
+      "category": "parity_engine",
+      "lines": 387,
+      "bytes": 15631,
+      "referenced": true
+    },
+    {
+      "path": "tools/gui_parity/megu_daemon.py",
+      "category": "parity_engine",
+      "lines": 98,
+      "bytes": 3478,
+      "referenced": true
+    },
+    {
+      "path": "tools/gui_parity/mutations.py",
+      "category": "parity_engine",
+      "lines": 296,
+      "bytes": 12030,
+      "referenced": true
+    },
+    {
+      "path": "tools/gui_parity/pixel_diff.py",
+      "category": "parity_engine",
+      "lines": 322,
+      "bytes": 12895,
+      "referenced": true
+    },
+    {
+      "path": "tools/gui_parity/runner.py",
+      "category": "parity_engine",
+      "lines": 327,
+      "bytes": 15240,
+      "referenced": true
+    },
+    {
+      "path": "tools/gui_parity/scenarios.py",
+      "category": "parity_engine",
+      "lines": 1047,
+      "bytes": 46672,
+      "referenced": true
+    },
+    {
+      "path": "tools/gui_parity/schema.py",
+      "category": "parity_engine",
+      "lines": 165,
+      "bytes": 4962,
+      "referenced": true
+    },
+    {
+      "path": "tools/gui_parity/self_test.py",
+      "category": "parity_engine",
+      "lines": 136,
+      "bytes": 5579,
+      "referenced": true
+    },
+    {
+      "path": "tools/gui_parity/tier2_pixel.py",
+      "category": "parity_engine",
+      "lines": 366,
+      "bytes": 13958,
+      "referenced": true
+    },
+    {
+      "path": "tools/gui_parity/triage.py",
+      "category": "parity_engine",
+      "lines": 338,
+      "bytes": 15379,
+      "referenced": true
+    },
+    {
+      "path": "tools/gui_parity/vanilla_oracle/vanilla_daemon.py",
+      "category": "parity_engine",
+      "lines": 422,
+      "bytes": 24525,
+      "referenced": true
+    },
+    {
+      "path": "tools/gui_parity/vanilla_screen_extractor.py",
+      "category": "parity_engine",
+      "lines": 215,
+      "bytes": 8046,
+      "referenced": true
+    },
+    {
+      "path": "tools/gui_parity_xray.py",
+      "category": "audit_gate",
+      "lines": 1038,
+      "bytes": 55149,
+      "referenced": true
+    },
+    {
+      "path": "tools/hardcode_guard_audit.py",
+      "category": "audit_gate",
+      "lines": 694,
+      "bytes": 34912,
+      "referenced": true
+    },
+    {
+      "path": "tools/heightmap_diff.py",
+      "category": "utility_other",
+      "lines": 140,
+      "bytes": 5396,
+      "referenced": true
+    },
+    {
+      "path": "tools/idle_compare.sh",
+      "category": "bench_perf",
+      "lines": 103,
+      "bytes": 4491,
+      "referenced": true
+    },
+    {
+      "path": "tools/input_basis_audit.py",
+      "category": "audit_gate",
+      "lines": 204,
+      "bytes": 8317,
+      "referenced": true
+    },
+    {
+      "path": "tools/install_linux.sh",
+      "category": "release_ops",
+      "lines": 513,
+      "bytes": 18973,
+      "referenced": true
+    },
+    {
+      "path": "tools/install_macos.sh",
+      "category": "release_ops",
+      "lines": 312,
+      "bytes": 11206,
+      "referenced": true
+    },
+    {
+      "path": "tools/installer_e2e.py",
+      "category": "release_ops",
+      "lines": 3606,
+      "bytes": 135777,
+      "referenced": true
+    },
+    {
+      "path": "tools/inventory_oracle.py",
+      "category": "extractor_oracle",
+      "lines": 86,
+      "bytes": 3827,
+      "referenced": true
+    },
+    {
+      "path": "tools/item_interaction_audit.py",
+      "category": "audit_gate",
+      "lines": 312,
+      "bytes": 12283,
+      "referenced": true
+    },
+    {
+      "path": "tools/java_toolchain.py",
+      "category": "utility_other",
+      "lines": 110,
+      "bytes": 4414,
+      "referenced": false
+    },
+    {
+      "path": "tools/jlink_minimal_jre.py",
+      "category": "utility_other",
+      "lines": 293,
+      "bytes": 10811,
+      "referenced": true
+    },
+    {
+      "path": "tools/jvm_eval/bench_jvm_baseline.py",
+      "category": "bench_perf",
+      "lines": 285,
+      "bytes": 12996,
+      "referenced": false
+    },
+    {
+      "path": "tools/layer_merge_audit.py",
+      "category": "audit_gate",
+      "lines": 383,
+      "bytes": 19010,
+      "referenced": true
+    },
+    {
+      "path": "tools/layers_check.sh",
+      "category": "audit_gate",
+      "lines": 25,
+      "bytes": 1225,
+      "referenced": true
+    },
+    {
+      "path": "tools/level_event_sounds.py",
+      "category": "utility_other",
+      "lines": 1535,
+      "bytes": 65634,
+      "referenced": true
+    },
+    {
+      "path": "tools/license_spdx_audit.py",
+      "category": "audit_gate",
+      "lines": 149,
+      "bytes": 6237,
+      "referenced": true
+    },
+    {
+      "path": "tools/live_invariants_qa.py",
+      "category": "utility_other",
+      "lines": 1763,
+      "bytes": 67177,
+      "referenced": true
+    },
+    {
+      "path": "tools/live_playability_e2e.py",
+      "category": "utility_other",
+      "lines": 1324,
+      "bytes": 53777,
+      "referenced": true
+    },
+    {
+      "path": "tools/live_runtime_seam_audit.py",
+      "category": "audit_gate",
+      "lines": 1024,
+      "bytes": 44749,
+      "referenced": true
+    },
+    {
+      "path": "tools/live_vanilla_diff.py",
+      "category": "utility_other",
+      "lines": 3378,
+      "bytes": 144787,
+      "referenced": true
+    },
+    {
+      "path": "tools/load_client.py",
+      "category": "utility_other",
+      "lines": 385,
+      "bytes": 16262,
+      "referenced": true
+    },
+    {
+      "path": "tools/load_compare.sh",
+      "category": "bench_perf",
+      "lines": 228,
+      "bytes": 10919,
+      "referenced": true
+    },
+    {
+      "path": "tools/lock_nest_audit.py",
+      "category": "audit_gate",
+      "lines": 597,
+      "bytes": 24206,
+      "referenced": true
+    },
+    {
+      "path": "tools/lock_order_audit.py",
+      "category": "audit_gate",
+      "lines": 854,
+      "bytes": 34390,
+      "referenced": true
+    },
+    {
+      "path": "tools/lowspec_bench.py",
+      "category": "bench_perf",
+      "lines": 183,
+      "bytes": 7046,
+      "referenced": true
+    },
+    {
+      "path": "tools/m2_chunk_diff_inspector.py",
+      "category": "utility_other",
+      "lines": 1200,
+      "bytes": 52534,
+      "referenced": true
+    },
+    {
+      "path": "tools/m2_worldgen_parity_proof.py",
+      "category": "utility_other",
+      "lines": 2251,
+      "bytes": 109456,
+      "referenced": true
+    },
+    {
+      "path": "tools/m3_order_contract.py",
+      "category": "utility_other",
+      "lines": 892,
+      "bytes": 38868,
+      "referenced": true
+    },
+    {
+      "path": "tools/m3_worldgen_perf_proof.py",
+      "category": "bench_perf",
+      "lines": 2526,
+      "bytes": 124196,
+      "referenced": true
+    },
+    {
+      "path": "tools/map_colors_from_jar.py",
+      "category": "utility_other",
+      "lines": 235,
+      "bytes": 10021,
+      "referenced": false
+    },
+    {
+      "path": "tools/megu",
+      "category": "core_cli",
+      "lines": 14,
+      "bytes": 369,
+      "referenced": true
+    },
+    {
+      "path": "tools/megu_bench.py",
+      "category": "bench_perf",
+      "lines": 479,
+      "bytes": 19724,
+      "referenced": true
+    },
+    {
+      "path": "tools/megu_cli/__init__.py",
+      "category": "core_cli",
+      "lines": 1,
+      "bytes": 80,
+      "referenced": true
+    },
+    {
+      "path": "tools/megu_cli/autofix.py",
+      "category": "core_cli",
+      "lines": 432,
+      "bytes": 14582,
+      "referenced": true
+    },
+    {
+      "path": "tools/megu_cli/cargo_ops.py",
+      "category": "core_cli",
+      "lines": 491,
+      "bytes": 17810,
+      "referenced": true
+    },
+    {
+      "path": "tools/megu_cli/edit_ops.py",
+      "category": "core_cli",
+      "lines": 1197,
+      "bytes": 48661,
+      "referenced": true
+    },
+    {
+      "path": "tools/megu_cli/extract_v2.py",
+      "category": "core_cli",
+      "lines": 253,
+      "bytes": 9387,
+      "referenced": true
+    },
+    {
+      "path": "tools/megu_cli/gate.py",
+      "category": "core_cli",
+      "lines": 521,
+      "bytes": 21214,
+      "referenced": true
+    },
+    {
+      "path": "tools/megu_cli/hygiene.py",
+      "category": "core_cli",
+      "lines": 350,
+      "bytes": 13480,
+      "referenced": true
+    },
+    {
+      "path": "tools/megu_cli/index.py",
+      "category": "core_cli",
+      "lines": 485,
+      "bytes": 19475,
+      "referenced": true
+    },
+    {
+      "path": "tools/megu_cli/ledger.py",
+      "category": "core_cli",
+      "lines": 563,
+      "bytes": 22714,
+      "referenced": true
+    },
+    {
+      "path": "tools/megu_cli/main.py",
+      "category": "core_cli",
+      "lines": 525,
+      "bytes": 29049,
+      "referenced": true
+    },
+    {
+      "path": "tools/megu_cli/oracle.py",
+      "category": "core_cli",
+      "lines": 139,
+      "bytes": 5592,
+      "referenced": true
+    },
+    {
+      "path": "tools/megu_cli/perf.py",
+      "category": "core_cli",
+      "lines": 462,
+      "bytes": 17642,
+      "referenced": true
+    },
+    {
+      "path": "tools/megu_cli/perf_lab.py",
+      "category": "core_cli",
+      "lines": 458,
+      "bytes": 20412,
+      "referenced": true
+    },
+    {
+      "path": "tools/megu_cli/playability_xray.py",
+      "category": "core_cli",
+      "lines": 232,
+      "bytes": 8986,
+      "referenced": true
+    },
+    {
+      "path": "tools/megu_cli/quota_ops.py",
+      "category": "core_cli",
+      "lines": 742,
+      "bytes": 28173,
+      "referenced": true
+    },
+    {
+      "path": "tools/megu_cli/ratify.py",
+      "category": "core_cli",
+      "lines": 242,
+      "bytes": 8712,
+      "referenced": true
+    },
+    {
+      "path": "tools/megu_cli/refactor.py",
+      "category": "core_cli",
+      "lines": 192,
+      "bytes": 8516,
+      "referenced": true
+    },
+    {
+      "path": "tools/megu_cli/self_test.py",
+      "category": "core_cli",
+      "lines": 310,
+      "bytes": 12261,
+      "referenced": true
+    },
+    {
+      "path": "tools/megu_cli/task_pack.py",
+      "category": "core_cli",
+      "lines": 358,
+      "bytes": 14576,
+      "referenced": true
+    },
+    {
+      "path": "tools/megu_gate.py",
+      "category": "audit_gate",
+      "lines": 12,
+      "bytes": 356,
+      "referenced": false
+    },
+    {
+      "path": "tools/megu_mod_dev.py",
+      "category": "utility_other",
+      "lines": 2546,
+      "bytes": 113543,
+      "referenced": true
+    },
+    {
+      "path": "tools/megu_mods.py",
+      "category": "utility_other",
+      "lines": 1542,
+      "bytes": 61269,
+      "referenced": true
+    },
+    {
+      "path": "tools/megu_port_mod.py",
+      "category": "utility_other",
+      "lines": 1426,
+      "bytes": 56488,
+      "referenced": true
+    },
+    {
+      "path": "tools/megu_shell.py",
+      "category": "utility_other",
+      "lines": 877,
+      "bytes": 29905,
+      "referenced": true
+    },
+    {
+      "path": "tools/megu_start.py",
+      "category": "utility_other",
+      "lines": 785,
+      "bytes": 36365,
+      "referenced": true
+    },
+    {
+      "path": "tools/megu_translate.py",
+      "category": "utility_other",
+      "lines": 604,
+      "bytes": 23436,
+      "referenced": true
+    },
+    {
+      "path": "tools/megu_tui.py",
+      "category": "utility_other",
+      "lines": 2161,
+      "bytes": 79231,
+      "referenced": true
+    },
+    {
+      "path": "tools/megu_xray.py",
+      "category": "audit_gate",
+      "lines": 12,
+      "bytes": 360,
+      "referenced": false
+    },
+    {
+      "path": "tools/mod_compat_audit/audit.py",
+      "category": "audit_gate",
+      "lines": 286,
+      "bytes": 11507,
+      "referenced": true
+    },
+    {
+      "path": "tools/mod_compat_audit/test_audit.py",
+      "category": "audit_gate",
+      "lines": 190,
+      "bytes": 10254,
+      "referenced": true
+    },
+    {
+      "path": "tools/mod_compat_matrix.py",
+      "category": "utility_other",
+      "lines": 307,
+      "bytes": 15182,
+      "referenced": true
+    },
+    {
+      "path": "tools/mod_launcher.py",
+      "category": "utility_other",
+      "lines": 2471,
+      "bytes": 104200,
+      "referenced": true
+    },
+    {
+      "path": "tools/mod_tier_classifier.py",
+      "category": "utility_other",
+      "lines": 7725,
+      "bytes": 393955,
+      "referenced": true
+    },
+    {
+      "path": "tools/modloader_parity_audit.py",
+      "category": "audit_gate",
+      "lines": 1122,
+      "bytes": 44665,
+      "referenced": true
+    },
+    {
+      "path": "tools/mutation_check.sh",
+      "category": "audit_gate",
+      "lines": 4117,
+      "bytes": 218784,
+      "referenced": true
+    },
+    {
+      "path": "tools/native_cargo_gate.py",
+      "category": "audit_gate",
+      "lines": 54,
+      "bytes": 2043,
+      "referenced": true
+    },
+    {
+      "path": "tools/native_chunk_capture.py",
+      "category": "utility_other",
+      "lines": 84,
+      "bytes": 3347,
+      "referenced": true
+    },
+    {
+      "path": "tools/native_launcher_qa.py",
+      "category": "utility_other",
+      "lines": 1150,
+      "bytes": 45085,
+      "referenced": true
+    },
+    {
+      "path": "tools/native_neighbor_trace.py",
+      "category": "utility_other",
+      "lines": 182,
+      "bytes": 9190,
+      "referenced": true
+    },
+    {
+      "path": "tools/native_support_inventory.py",
+      "category": "utility_other",
+      "lines": 101,
+      "bytes": 3863,
+      "referenced": true
+    },
+    {
+      "path": "tools/native_survival_oracle.py",
+      "category": "extractor_oracle",
+      "lines": 118,
+      "bytes": 5172,
+      "referenced": true
+    },
+    {
+      "path": "tools/nextint_oracle.py",
+      "category": "extractor_oracle",
+      "lines": 45,
+      "bytes": 1754,
+      "referenced": true
+    },
+    {
+      "path": "tools/nofeat_pack.py",
+      "category": "utility_other",
+      "lines": 76,
+      "bytes": 2762,
+      "referenced": true
+    },
+    {
+      "path": "tools/offload_ffi_probe/run_probe.py",
+      "category": "utility_other",
+      "lines": 39,
+      "bytes": 1265,
+      "referenced": true
+    },
+    {
+      "path": "tools/offscreen_visual_qa.py",
+      "category": "utility_other",
+      "lines": 576,
+      "bytes": 21104,
+      "referenced": true
+    },
+    {
+      "path": "tools/opt_wiring_audit.py",
+      "category": "audit_gate",
+      "lines": 1019,
+      "bytes": 41544,
+      "referenced": true
+    },
+    {
+      "path": "tools/ore_diff.py",
+      "category": "utility_other",
+      "lines": 125,
+      "bytes": 5038,
+      "referenced": false
+    },
+    {
+      "path": "tools/ore_fixture.sh",
+      "category": "utility_other",
+      "lines": 99,
+      "bytes": 4221,
+      "referenced": false
+    },
+    {
+      "path": "tools/ore_oracle.py",
+      "category": "extractor_oracle",
+      "lines": 275,
+      "bytes": 9263,
+      "referenced": false
+    },
+    {
+      "path": "tools/p0_2_audit.py",
+      "category": "audit_gate",
+      "lines": 917,
+      "bytes": 44229,
+      "referenced": true
+    },
+    {
+      "path": "tools/packet_angles_oracle.py",
+      "category": "extractor_oracle",
+      "lines": 85,
+      "bytes": 3880,
+      "referenced": true
+    },
+    {
+      "path": "tools/parity_cache.py",
+      "category": "utility_other",
+      "lines": 619,
+      "bytes": 26545,
+      "referenced": true
+    },
+    {
+      "path": "tools/parity_corpus/__init__.py",
+      "category": "utility_other",
+      "lines": 68,
+      "bytes": 2088,
+      "referenced": false
+    },
+    {
+      "path": "tools/parity_corpus/bytecode.py",
+      "category": "utility_other",
+      "lines": 342,
+      "bytes": 13016,
+      "referenced": false
+    },
+    {
+      "path": "tools/parity_corpus/chunk_light_corpus.py",
+      "category": "utility_other",
+      "lines": 268,
+      "bytes": 13169,
+      "referenced": false
+    },
+    {
+      "path": "tools/parity_corpus/corpus.py",
+      "category": "utility_other",
+      "lines": 290,
+      "bytes": 8809,
+      "referenced": false
+    },
+    {
+      "path": "tools/parity_corpus/entity_save_corpus.py",
+      "category": "utility_other",
+      "lines": 342,
+      "bytes": 16487,
+      "referenced": false
+    },
+    {
+      "path": "tools/parity_corpus/jar.py",
+      "category": "utility_other",
+      "lines": 136,
+      "bytes": 5034,
+      "referenced": true
+    },
+    {
+      "path": "tools/parity_corpus/loot_recipe_corpus.py",
+      "category": "utility_other",
+      "lines": 290,
+      "bytes": 14241,
+      "referenced": false
+    },
+    {
+      "path": "tools/parity_corpus/megusrc.py",
+      "category": "utility_other",
+      "lines": 351,
+      "bytes": 13626,
+      "referenced": false
+    },
+    {
+      "path": "tools/parity_corpus/pins.py",
+      "category": "utility_other",
+      "lines": 141,
+      "bytes": 5783,
+      "referenced": true
+    },
+    {
+      "path": "tools/parity_corpus/runner.py",
+      "category": "utility_other",
+      "lines": 246,
+      "bytes": 9340,
+      "referenced": true
+    },
+    {
+      "path": "tools/parity_corpus/runtime_diff_corpus.py",
+      "category": "utility_other",
+      "lines": 1354,
+      "bytes": 62060,
+      "referenced": false
+    },
+    {
+      "path": "tools/parity_corpus/scoreboard_cmd_corpus.py",
+      "category": "utility_other",
+      "lines": 237,
+      "bytes": 11479,
+      "referenced": false
+    },
+    {
+      "path": "tools/parity_corpus/texture_atlas_corpus.py",
+      "category": "utility_other",
+      "lines": 281,
+      "bytes": 12131,
+      "referenced": false
+    },
+    {
+      "path": "tools/payload_wiring_audit.py",
+      "category": "audit_gate",
+      "lines": 83,
+      "bytes": 4159,
+      "referenced": true
+    },
+    {
+      "path": "tools/perf_antipattern_audit.py",
+      "category": "audit_gate",
+      "lines": 772,
+      "bytes": 33242,
+      "referenced": true
+    },
+    {
+      "path": "tools/perf_bench.py",
+      "category": "bench_perf",
+      "lines": 774,
+      "bytes": 29600,
+      "referenced": true
+    },
+    {
+      "path": "tools/pgo_build.sh",
+      "category": "utility_other",
+      "lines": 484,
+      "bytes": 19332,
+      "referenced": true
+    },
+    {
+      "path": "tools/pixel_parity.py",
+      "category": "utility_other",
+      "lines": 688,
+      "bytes": 26548,
+      "referenced": true
+    },
+    {
+      "path": "tools/play_survival_basics.py",
+      "category": "utility_other",
+      "lines": 257,
+      "bytes": 9966,
+      "referenced": true
+    },
+    {
+      "path": "tools/play_wire_roundtrip_audit.py",
+      "category": "audit_gate",
+      "lines": 380,
+      "bytes": 13592,
+      "referenced": true
+    },
+    {
+      "path": "tools/playblocker_guard_audit.py",
+      "category": "audit_gate",
+      "lines": 236,
+      "bytes": 13404,
+      "referenced": true
+    },
+    {
+      "path": "tools/port_ledger.py",
+      "category": "utility_other",
+      "lines": 1437,
+      "bytes": 62165,
+      "referenced": true
+    },
+    {
+      "path": "tools/port_triage.py",
+      "category": "utility_other",
+      "lines": 507,
+      "bytes": 23218,
+      "referenced": true
+    },
+    {
+      "path": "tools/prepare_vanilla_1211.py",
+      "category": "utility_other",
+      "lines": 923,
+      "bytes": 41290,
+      "referenced": true
+    },
+    {
+      "path": "tools/primitives_oracle.py",
+      "category": "extractor_oracle",
+      "lines": 123,
+      "bytes": 5982,
+      "referenced": true
+    },
+    {
+      "path": "tools/provenance_check.py",
+      "category": "audit_gate",
+      "lines": 759,
+      "bytes": 34346,
+      "referenced": true
+    },
+    {
+      "path": "tools/redstone_fluid_spec_gate.py",
+      "category": "audit_gate",
+      "lines": 1115,
+      "bytes": 48274,
+      "referenced": true
+    },
+    {
+      "path": "tools/registry_cell_guard.py",
+      "category": "audit_gate",
+      "lines": 117,
+      "bytes": 4542,
+      "referenced": true
+    },
+    {
+      "path": "tools/registry_table_parity.py",
+      "category": "utility_other",
+      "lines": 286,
+      "bytes": 10434,
+      "referenced": true
+    },
+    {
+      "path": "tools/release_bundle.py",
+      "category": "release_ops",
+      "lines": 1119,
+      "bytes": 52961,
+      "referenced": true
+    },
+    {
+      "path": "tools/render_parity/__init__.py",
+      "category": "parity_engine",
+      "lines": 2,
+      "bytes": 142,
+      "referenced": true
+    },
+    {
+      "path": "tools/render_parity/diff_engine.py",
+      "category": "parity_engine",
+      "lines": 282,
+      "bytes": 12759,
+      "referenced": true
+    },
+    {
+      "path": "tools/render_parity/mutations.py",
+      "category": "parity_engine",
+      "lines": 161,
+      "bytes": 5783,
+      "referenced": true
+    },
+    {
+      "path": "tools/render_parity/runner.py",
+      "category": "parity_engine",
+      "lines": 146,
+      "bytes": 5913,
+      "referenced": true
+    },
+    {
+      "path": "tools/render_parity/vanilla_jar_oracle.py",
+      "category": "parity_engine",
+      "lines": 223,
+      "bytes": 9625,
+      "referenced": true
+    },
+    {
+      "path": "tools/run_ci_gates.py",
+      "category": "audit_gate",
+      "lines": 235,
+      "bytes": 9292,
+      "referenced": true
+    },
+    {
+      "path": "tools/run_fast_gates.py",
+      "category": "audit_gate",
+      "lines": 195,
+      "bytes": 8985,
+      "referenced": true
+    },
+    {
+      "path": "tools/rust_module_files.py",
+      "category": "utility_other",
+      "lines": 564,
+      "bytes": 22817,
+      "referenced": false
+    },
+    {
+      "path": "tools/rust_module_graph.py",
+      "category": "utility_other",
+      "lines": 271,
+      "bytes": 11236,
+      "referenced": true
+    },
+    {
+      "path": "tools/saved_tick_inventory.py",
+      "category": "utility_other",
+      "lines": 83,
+      "bytes": 3610,
+      "referenced": true
+    },
+    {
+      "path": "tools/scheduled_tick_oracle.py",
+      "category": "extractor_oracle",
+      "lines": 82,
+      "bytes": 3779,
+      "referenced": true
+    },
+    {
+      "path": "tools/score_1211_features.py",
+      "category": "utility_other",
+      "lines": 1944,
+      "bytes": 74289,
+      "referenced": true
+    },
+    {
+      "path": "tools/sculk_gate.py",
+      "category": "audit_gate",
+      "lines": 271,
+      "bytes": 12321,
+      "referenced": true
+    },
+    {
+      "path": "tools/sculk_trace.py",
+      "category": "utility_other",
+      "lines": 1064,
+      "bytes": 48456,
+      "referenced": true
+    },
+    {
+      "path": "tools/security_invariants_audit.py",
+      "category": "audit_gate",
+      "lines": 326,
+      "bytes": 21300,
+      "referenced": true
+    },
+    {
+      "path": "tools/server_files_parity.py",
+      "category": "utility_other",
+      "lines": 596,
+      "bytes": 21980,
+      "referenced": true
+    },
+    {
+      "path": "tools/server_parity_audit.py",
+      "category": "audit_gate",
+      "lines": 500,
+      "bytes": 18398,
+      "referenced": true
+    },
+    {
+      "path": "tools/shimcheck.py",
+      "category": "audit_gate",
+      "lines": 62,
+      "bytes": 2480,
+      "referenced": true
+    },
+    {
+      "path": "tools/spawning_village_spec_gate.py",
+      "category": "audit_gate",
+      "lines": 1693,
+      "bytes": 68793,
+      "referenced": true
+    },
+    {
+      "path": "tools/startup_bench.py",
+      "category": "bench_perf",
+      "lines": 341,
+      "bytes": 11903,
+      "referenced": true
+    },
+    {
+      "path": "tools/strict_vanilla_parity_audit.py",
+      "category": "audit_gate",
+      "lines": 958,
+      "bytes": 38797,
+      "referenced": true
+    },
+    {
+      "path": "tools/structure_capture.py",
+      "category": "utility_other",
+      "lines": 930,
+      "bytes": 43616,
+      "referenced": true
+    },
+    {
+      "path": "tools/structure_placement_oracle.py",
+      "category": "extractor_oracle",
+      "lines": 38,
+      "bytes": 1500,
+      "referenced": true
+    },
+    {
+      "path": "tools/structure_transform_oracle.py",
+      "category": "extractor_oracle",
+      "lines": 74,
+      "bytes": 3203,
+      "referenced": false
+    },
+    {
+      "path": "tools/suite_compare.py",
+      "category": "bench_perf",
+      "lines": 53,
+      "bytes": 2316,
+      "referenced": false
+    },
+    {
+      "path": "tools/surface_condition_oracle.py",
+      "category": "extractor_oracle",
+      "lines": 71,
+      "bytes": 3171,
+      "referenced": true
+    },
+    {
+      "path": "tools/surface_extension_oracle.py",
+      "category": "extractor_oracle",
+      "lines": 83,
+      "bytes": 3968,
+      "referenced": false
+    },
+    {
+      "path": "tools/surface_oracle.py",
+      "category": "extractor_oracle",
+      "lines": 111,
+      "bytes": 5212,
+      "referenced": true
+    },
+    {
+      "path": "tools/surface_scan_oracle.py",
+      "category": "extractor_oracle",
+      "lines": 65,
+      "bytes": 2911,
+      "referenced": true
+    },
+    {
+      "path": "tools/survival_playthrough_qa.py",
+      "category": "utility_other",
+      "lines": 4763,
+      "bytes": 214825,
+      "referenced": true
+    },
+    {
+      "path": "tools/template_init_oracle.py",
+      "category": "extractor_oracle",
+      "lines": 142,
+      "bytes": 6483,
+      "referenced": true
+    },
+    {
+      "path": "tools/template_neighbor_oracle.py",
+      "category": "extractor_oracle",
+      "lines": 87,
+      "bytes": 3479,
+      "referenced": true
+    },
+    {
+      "path": "tools/template_processor_oracle.py",
+      "category": "extractor_oracle",
+      "lines": 115,
+      "bytes": 6350,
+      "referenced": true
+    },
+    {
+      "path": "tools/terrain_chunk_dump.py",
+      "category": "utility_other",
+      "lines": 109,
+      "bytes": 4148,
+      "referenced": true
+    },
+    {
+      "path": "tools/test_megu_autofix.py",
+      "category": "utility_other",
+      "lines": 426,
+      "bytes": 17795,
+      "referenced": false
+    },
+    {
+      "path": "tools/test_megu_cli.py",
+      "category": "utility_other",
+      "lines": 312,
+      "bytes": 13814,
+      "referenced": false
+    },
+    {
+      "path": "tools/tick_spike_gate.py",
+      "category": "audit_gate",
+      "lines": 192,
+      "bytes": 7905,
+      "referenced": true
+    },
+    {
+      "path": "tools/tmp_hygiene.sh",
+      "category": "utility_other",
+      "lines": 247,
+      "bytes": 10459,
+      "referenced": true
+    },
+    {
+      "path": "tools/trademark_hygiene_audit.py",
+      "category": "audit_gate",
+      "lines": 506,
+      "bytes": 19416,
+      "referenced": true
+    },
+    {
+      "path": "tools/ui_consistency_audit.py",
+      "category": "audit_gate",
+      "lines": 239,
+      "bytes": 8079,
+      "referenced": true
+    },
+    {
+      "path": "tools/v767_total_parity_audit.py",
+      "category": "audit_gate",
+      "lines": 1496,
+      "bytes": 70160,
+      "referenced": true
+    },
+    {
+      "path": "tools/vanilla_block_hook_completeness_audit.py",
+      "category": "audit_gate",
+      "lines": 879,
+      "bytes": 35498,
+      "referenced": true
+    },
+    {
+      "path": "tools/vanilla_bytecode_lookup.py",
+      "category": "utility_other",
+      "lines": 1269,
+      "bytes": 49424,
+      "referenced": true
+    },
+    {
+      "path": "tools/vanilla_data/build_vanilla_data.py",
+      "category": "extractor_oracle",
+      "lines": 753,
+      "bytes": 43917,
+      "referenced": true
+    },
+    {
+      "path": "tools/vanilla_data/capture_config_packets.py",
+      "category": "extractor_oracle",
+      "lines": 151,
+      "bytes": 5048,
+      "referenced": true
+    },
+    {
+      "path": "tools/vanilla_data/export_block_registry_assets.py",
+      "category": "extractor_oracle",
+      "lines": 273,
+      "bytes": 12174,
+      "referenced": true
+    },
+    {
+      "path": "tools/vanilla_data/extract_entity_models.py",
+      "category": "extractor_oracle",
+      "lines": 336,
+      "bytes": 14684,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_data/gen_item_component_tables.py",
+      "category": "extractor_oracle",
+      "lines": 189,
+      "bytes": 7675,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_data/gen_vanilla_data.py",
+      "category": "extractor_oracle",
+      "lines": 1039,
+      "bytes": 42512,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_data/gen_vanilla_data.sh",
+      "category": "extractor_oracle",
+      "lines": 173,
+      "bytes": 9985,
+      "referenced": true
+    },
+    {
+      "path": "tools/vanilla_data/verify_pack.py",
+      "category": "extractor_oracle",
+      "lines": 250,
+      "bytes": 10190,
+      "referenced": true
+    },
+    {
+      "path": "tools/vanilla_data/version_pack.py",
+      "category": "extractor_oracle",
+      "lines": 1351,
+      "bytes": 61704,
+      "referenced": true
+    },
+    {
+      "path": "tools/vanilla_edge_suite_1020_1050.py",
+      "category": "utility_other",
+      "lines": 311,
+      "bytes": 117646,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_1051_1081.py",
+      "category": "utility_other",
+      "lines": 311,
+      "bytes": 103679,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_1082_1112.py",
+      "category": "utility_other",
+      "lines": 311,
+      "bytes": 67916,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_1113_1143.py",
+      "category": "utility_other",
+      "lines": 311,
+      "bytes": 86581,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_1144_1174.py",
+      "category": "utility_other",
+      "lines": 311,
+      "bytes": 85110,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_1175_1205.py",
+      "category": "utility_other",
+      "lines": 311,
+      "bytes": 120424,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_117_147.py",
+      "category": "utility_other",
+      "lines": 1885,
+      "bytes": 111591,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_1206_1236.py",
+      "category": "utility_other",
+      "lines": 311,
+      "bytes": 118090,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_1237_1267.py",
+      "category": "utility_other",
+      "lines": 311,
+      "bytes": 102612,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_1268_1298.py",
+      "category": "utility_other",
+      "lines": 311,
+      "bytes": 102252,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_1299_1329.py",
+      "category": "utility_other",
+      "lines": 311,
+      "bytes": 107357,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_1330_1360.py",
+      "category": "utility_other",
+      "lines": 311,
+      "bytes": 133979,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_1361_1391.py",
+      "category": "utility_other",
+      "lines": 311,
+      "bytes": 118583,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_1392_1426.py",
+      "category": "utility_other",
+      "lines": 311,
+      "bytes": 103843,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_1427_1457.py",
+      "category": "utility_other",
+      "lines": 262,
+      "bytes": 13301,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_1458_1488.py",
+      "category": "utility_other",
+      "lines": 256,
+      "bytes": 15363,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_1489_1519.py",
+      "category": "utility_other",
+      "lines": 238,
+      "bytes": 12952,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_148_178.py",
+      "category": "utility_other",
+      "lines": 1943,
+      "bytes": 96875,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_1520_1550.py",
+      "category": "utility_other",
+      "lines": 237,
+      "bytes": 12688,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_1551_1581.py",
+      "category": "utility_other",
+      "lines": 237,
+      "bytes": 11805,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_1582_1612.py",
+      "category": "utility_other",
+      "lines": 196,
+      "bytes": 9589,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_1613_1643.py",
+      "category": "utility_other",
+      "lines": 246,
+      "bytes": 13819,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_1644_1674.py",
+      "category": "utility_other",
+      "lines": 246,
+      "bytes": 11526,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_1675_1705.py",
+      "category": "utility_other",
+      "lines": 212,
+      "bytes": 10704,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_1706_1736.py",
+      "category": "utility_other",
+      "lines": 240,
+      "bytes": 12181,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_1737_1767.py",
+      "category": "utility_other",
+      "lines": 189,
+      "bytes": 10913,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_1768_1798.py",
+      "category": "utility_other",
+      "lines": 212,
+      "bytes": 10216,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_1799_1829.py",
+      "category": "utility_other",
+      "lines": 249,
+      "bytes": 14671,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_179_209.py",
+      "category": "utility_other",
+      "lines": 1196,
+      "bytes": 71895,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_1830_1860.py",
+      "category": "utility_other",
+      "lines": 170,
+      "bytes": 8459,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_1861_1891.py",
+      "category": "utility_other",
+      "lines": 188,
+      "bytes": 9789,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_1892_1926.py",
+      "category": "utility_other",
+      "lines": 269,
+      "bytes": 12872,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_1927_1957.py",
+      "category": "utility_other",
+      "lines": 207,
+      "bytes": 11216,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_1958_1988.py",
+      "category": "utility_other",
+      "lines": 154,
+      "bytes": 7590,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_1989_2019.py",
+      "category": "utility_other",
+      "lines": 174,
+      "bytes": 9482,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_2020_2050.py",
+      "category": "utility_other",
+      "lines": 162,
+      "bytes": 10021,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_2051_2081.py",
+      "category": "utility_other",
+      "lines": 143,
+      "bytes": 7010,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_2082_2112.py",
+      "category": "utility_other",
+      "lines": 176,
+      "bytes": 9328,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_210_240.py",
+      "category": "utility_other",
+      "lines": 1594,
+      "bytes": 82943,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_2113_2143.py",
+      "category": "utility_other",
+      "lines": 141,
+      "bytes": 7622,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_2144_2174.py",
+      "category": "utility_other",
+      "lines": 171,
+      "bytes": 7873,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_2175_2205.py",
+      "category": "utility_other",
+      "lines": 159,
+      "bytes": 8726,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_2206_2236.py",
+      "category": "utility_other",
+      "lines": 132,
+      "bytes": 6409,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_2237_2267.py",
+      "category": "utility_other",
+      "lines": 144,
+      "bytes": 7582,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_2268_2298.py",
+      "category": "utility_other",
+      "lines": 140,
+      "bytes": 8229,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_2299_2329.py",
+      "category": "utility_other",
+      "lines": 143,
+      "bytes": 8066,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_2330_2360.py",
+      "category": "utility_other",
+      "lines": 191,
+      "bytes": 10219,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_2361_2391.py",
+      "category": "utility_other",
+      "lines": 133,
+      "bytes": 6844,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_2392_2426.py",
+      "category": "utility_other",
+      "lines": 183,
+      "bytes": 10334,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_241_271.py",
+      "category": "utility_other",
+      "lines": 1446,
+      "bytes": 84228,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_2427_2457.py",
+      "category": "utility_other",
+      "lines": 210,
+      "bytes": 11489,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_2458_2488.py",
+      "category": "utility_other",
+      "lines": 217,
+      "bytes": 10783,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_2489_2519.py",
+      "category": "utility_other",
+      "lines": 214,
+      "bytes": 9716,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_2520_2550.py",
+      "category": "utility_other",
+      "lines": 193,
+      "bytes": 10043,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_2551_2581.py",
+      "category": "utility_other",
+      "lines": 183,
+      "bytes": 8523,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_2582_2612.py",
+      "category": "utility_other",
+      "lines": 204,
+      "bytes": 9614,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_2613_2643.py",
+      "category": "utility_other",
+      "lines": 189,
+      "bytes": 9541,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_2644_2676.py",
+      "category": "utility_other",
+      "lines": 206,
+      "bytes": 10582,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_272_302.py",
+      "category": "utility_other",
+      "lines": 1658,
+      "bytes": 87610,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_303_333.py",
+      "category": "utility_other",
+      "lines": 1904,
+      "bytes": 104385,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_334_364.py",
+      "category": "utility_other",
+      "lines": 1760,
+      "bytes": 91370,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_365_395.py",
+      "category": "utility_other",
+      "lines": 1924,
+      "bytes": 105709,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_396_426.py",
+      "category": "utility_other",
+      "lines": 2065,
+      "bytes": 117948,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_427_457.py",
+      "category": "utility_other",
+      "lines": 327,
+      "bytes": 93454,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_458_488.py",
+      "category": "utility_other",
+      "lines": 327,
+      "bytes": 91929,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_489_519.py",
+      "category": "utility_other",
+      "lines": 327,
+      "bytes": 99596,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_520_550.py",
+      "category": "utility_other",
+      "lines": 327,
+      "bytes": 97052,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_551_581.py",
+      "category": "utility_other",
+      "lines": 327,
+      "bytes": 108832,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_582_612.py",
+      "category": "utility_other",
+      "lines": 327,
+      "bytes": 87082,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_613_643.py",
+      "category": "utility_other",
+      "lines": 327,
+      "bytes": 83573,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_644_676.py",
+      "category": "utility_other",
+      "lines": 327,
+      "bytes": 91790,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_677_707.py",
+      "category": "utility_other",
+      "lines": 327,
+      "bytes": 87857,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_67_91.py",
+      "category": "utility_other",
+      "lines": 2385,
+      "bytes": 127492,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_708_738.py",
+      "category": "utility_other",
+      "lines": 327,
+      "bytes": 105115,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_739_769.py",
+      "category": "utility_other",
+      "lines": 327,
+      "bytes": 89908,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_770_800.py",
+      "category": "utility_other",
+      "lines": 327,
+      "bytes": 116351,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_801_831.py",
+      "category": "utility_other",
+      "lines": 327,
+      "bytes": 116987,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_832_862.py",
+      "category": "utility_other",
+      "lines": 327,
+      "bytes": 111597,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_863_893.py",
+      "category": "utility_other",
+      "lines": 327,
+      "bytes": 101266,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_894_926.py",
+      "category": "utility_other",
+      "lines": 327,
+      "bytes": 101691,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_927_957.py",
+      "category": "utility_other",
+      "lines": 311,
+      "bytes": 110428,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_92_116.py",
+      "category": "utility_other",
+      "lines": 3124,
+      "bytes": 128251,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_958_988.py",
+      "category": "utility_other",
+      "lines": 311,
+      "bytes": 119244,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_edge_suite_989_1019.py",
+      "category": "utility_other",
+      "lines": 311,
+      "bytes": 109528,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_fx_facts.py",
+      "category": "extractor_oracle",
+      "lines": 1278,
+      "bytes": 49054,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_graphics_facts.py",
+      "category": "extractor_oracle",
+      "lines": 3417,
+      "bytes": 152491,
+      "referenced": true
+    },
+    {
+      "path": "tools/vanilla_graphics_facts_gate.py",
+      "category": "extractor_oracle",
+      "lines": 189,
+      "bytes": 8290,
+      "referenced": true
+    },
+    {
+      "path": "tools/vanilla_interaction_completeness_audit.py",
+      "category": "audit_gate",
+      "lines": 1328,
+      "bytes": 55508,
+      "referenced": true
+    },
+    {
+      "path": "tools/vanilla_java.py",
+      "category": "utility_other",
+      "lines": 89,
+      "bytes": 4171,
+      "referenced": true
+    },
+    {
+      "path": "tools/vanilla_lightmap_sky_oracle.py",
+      "category": "extractor_oracle",
+      "lines": 1969,
+      "bytes": 91936,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_live_diff.py",
+      "category": "utility_other",
+      "lines": 23793,
+      "bytes": 1145461,
+      "referenced": true
+    },
+    {
+      "path": "tools/vanilla_mechanics_completeness_audit.py",
+      "category": "audit_gate",
+      "lines": 1245,
+      "bytes": 50225,
+      "referenced": true
+    },
+    {
+      "path": "tools/vanilla_mechanics_coverage_audit.py",
+      "category": "audit_gate",
+      "lines": 1243,
+      "bytes": 47067,
+      "referenced": true
+    },
+    {
+      "path": "tools/vanilla_mesh_shadow_oracle.py",
+      "category": "extractor_oracle",
+      "lines": 2391,
+      "bytes": 108412,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_nofeat_pack.py",
+      "category": "utility_other",
+      "lines": 76,
+      "bytes": 2979,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_pack_from_jar.sh",
+      "category": "utility_other",
+      "lines": 110,
+      "bytes": 5485,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_parity_audit.py",
+      "category": "audit_gate",
+      "lines": 2324,
+      "bytes": 94617,
+      "referenced": true
+    },
+    {
+      "path": "tools/vanilla_ref.py",
+      "category": "extractor_oracle",
+      "lines": 1627,
+      "bytes": 59813,
+      "referenced": true
+    },
+    {
+      "path": "tools/vanilla_region_blocks.py",
+      "category": "utility_other",
+      "lines": 170,
+      "bytes": 6147,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_src.sh",
+      "category": "utility_other",
+      "lines": 92,
+      "bytes": 4843,
+      "referenced": true
+    },
+    {
+      "path": "tools/vanilla_structure_assets.py",
+      "category": "utility_other",
+      "lines": 95,
+      "bytes": 4259,
+      "referenced": false
+    },
+    {
+      "path": "tools/vanilla_world_facts.py",
+      "category": "extractor_oracle",
+      "lines": 5700,
+      "bytes": 262886,
+      "referenced": true
+    },
+    {
+      "path": "tools/version_constant_audit.py",
+      "category": "audit_gate",
+      "lines": 276,
+      "bytes": 10719,
+      "referenced": true
+    },
+    {
+      "path": "tools/villager_type_facts.py",
+      "category": "extractor_oracle",
+      "lines": 298,
+      "bytes": 12436,
+      "referenced": true
+    },
+    {
+      "path": "tools/visual_fx_xray.py",
+      "category": "audit_gate",
+      "lines": 1300,
+      "bytes": 53694,
+      "referenced": true
+    },
+    {
+      "path": "tools/visual_parity_ci_gate.py",
+      "category": "audit_gate",
+      "lines": 690,
+      "bytes": 29075,
+      "referenced": true
+    },
+    {
+      "path": "tools/visual_smoke.sh",
+      "category": "utility_other",
+      "lines": 201,
+      "bytes": 6540,
+      "referenced": true
+    },
+    {
+      "path": "tools/voxel_face_oracle.py",
+      "category": "extractor_oracle",
+      "lines": 41,
+      "bytes": 2034,
+      "referenced": false
+    },
+    {
+      "path": "tools/wave_preflight.py",
+      "category": "audit_gate",
+      "lines": 671,
+      "bytes": 29205,
+      "referenced": false
+    },
+    {
+      "path": "tools/weird_sampler_oracle.py",
+      "category": "extractor_oracle",
+      "lines": 229,
+      "bytes": 10184,
+      "referenced": true
+    },
+    {
+      "path": "tools/wiring_audit.py",
+      "category": "audit_gate",
+      "lines": 761,
+      "bytes": 32104,
+      "referenced": true
+    },
+    {
+      "path": "tools/wiring_connectivity_audit.py",
+      "category": "audit_gate",
+      "lines": 1760,
+      "bytes": 71542,
+      "referenced": true
+    },
+    {
+      "path": "tools/world_diff.py",
+      "category": "utility_other",
+      "lines": 127,
+      "bytes": 4438,
+      "referenced": false
+    },
+    {
+      "path": "tools/worldgen_parity_defect_audit.py",
+      "category": "audit_gate",
+      "lines": 860,
+      "bytes": 44868,
+      "referenced": true
+    }
+  ]
+}

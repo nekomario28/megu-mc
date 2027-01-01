@@ -1,0 +1,103 @@
+{
+  "schema": "megu-gpu-schema/1",
+  "gate_requirement": "gate_p3_quad8b",
+  "targets": {
+    "rust": "client-port/src/generated_gpu_schema.rs",
+    "wgsl": "client-gpu/src/shaders/generated_gpu_schema.wgsl"
+  },
+  "constants": [
+    { "name": "SECTION_LIGHT_DIM", "type": "u32", "value": 18, "doc": "16x16x16 section + 1-block halo on each side" },
+    { "name": "SECTION_LIGHT_VOXELS", "type": "u32", "value": 5832, "doc": "18 * 18 * 18 = 5,832 bytes per section light volume" },
+    { "name": "QUAD_BUCKET_A_MAX_MATERIALS", "type": "u32", "value": 65536, "doc": "16-bit material_id address space (Vanilla uses 547, leaving 64,989 mod slots)" },
+    { "name": "QUAD_8B_BYTES", "type": "u32", "value": 8, "doc": "Primary Bucket A quad record (8B-GpuLight, 0B IB/VB)" },
+    { "name": "QUAD_12B_BYTES", "type": "u32", "value": 12, "doc": "Fallback Bucket A quad record (12B-SelfContained, inline 4-corner smooth light)" }
+  ],
+  "bit_records": [
+    {
+      "name": "Quad8bGpuLight",
+      "doc": "Primary Bucket A 64-bit (8 B/quad) face-pulling record (per-face bucketed, 0B Index/Vertex Buffer, paired with 18x18x18 GPU section light volume for exact Fancy 4-corner smooth lighting).",
+      "words": 2,
+      "size_bytes": 8,
+      "align_bytes": 4,
+      "fields": [
+        { "name": "x", "word": 0, "shift": 0, "bits": 4, "doc": "Section-local X coordinate (0..15)" },
+        { "name": "y", "word": 0, "shift": 4, "bits": 4, "doc": "Section-local Y coordinate (0..15)" },
+        { "name": "z", "word": 0, "shift": 8, "bits": 4, "doc": "Section-local Z coordinate (0..15)" },
+        { "name": "w_m1", "word": 0, "shift": 12, "bits": 4, "doc": "Greedy width minus 1 (0..15 -> 1..16 blocks)" },
+        { "name": "h_m1", "word": 0, "shift": 16, "bits": 4, "doc": "Greedy height minus 1 (0..15 -> 1..16 blocks)" },
+        { "name": "ao4", "word": 0, "shift": 20, "bits": 8, "doc": "4 corners x 2-bit Vanilla AO (ao0..ao3 in 0..3)" },
+        { "name": "uv_rot", "word": 0, "shift": 28, "bits": 2, "doc": "D4 UV quarter-turn rotation (0, 90, 180, 270 deg)" },
+        { "name": "flip_u", "word": 0, "shift": 30, "bits": 1, "doc": "D4 UV horizontal reflection flag (0 or 1)" },
+        { "name": "aux", "word": 0, "shift": 31, "bits": 1, "doc": "Auxiliary flag (bit0: force_flat_light / double_sided)" },
+        { "name": "material_id", "word": 1, "shift": 0, "bits": 16, "doc": "Index into GPU GpuMaterialEntry SSBO (0..65535)" },
+        { "name": "tint_idx", "word": 1, "shift": 16, "bits": 8, "doc": "Section biome-tint palette index (0..255)" },
+        { "name": "block_light", "word": 1, "shift": 24, "bits": 4, "doc": "Flat block light (0..15) for Fast/uniform faces" },
+        { "name": "sky_light", "word": 1, "shift": 28, "bits": 4, "doc": "Flat sky light (0..15) for Fast/uniform faces" }
+      ]
+    },
+    {
+      "name": "Quad12bSelfContained",
+      "doc": "Fallback Bucket A 96-bit (12 B/quad) self-contained face-pulling record with inline 32-bit 4-corner smooth lighting (zero GPU light-volume auxiliary memory).",
+      "words": 3,
+      "size_bytes": 12,
+      "align_bytes": 4,
+      "fields": [
+        { "name": "x", "word": 0, "shift": 0, "bits": 4, "doc": "Section-local X coordinate (0..15)" },
+        { "name": "y", "word": 0, "shift": 4, "bits": 4, "doc": "Section-local Y coordinate (0..15)" },
+        { "name": "z", "word": 0, "shift": 8, "bits": 4, "doc": "Section-local Z coordinate (0..15)" },
+        { "name": "w_m1", "word": 0, "shift": 12, "bits": 4, "doc": "Greedy width minus 1 (0..15 -> 1..16 blocks)" },
+        { "name": "h_m1", "word": 0, "shift": 16, "bits": 4, "doc": "Greedy height minus 1 (0..15 -> 1..16 blocks)" },
+        { "name": "ao4", "word": 0, "shift": 20, "bits": 8, "doc": "4 corners x 2-bit Vanilla AO (ao0..ao3 in 0..3)" },
+        { "name": "uv_rot", "word": 0, "shift": 28, "bits": 2, "doc": "D4 UV quarter-turn rotation (0, 90, 180, 270 deg)" },
+        { "name": "flip_u", "word": 0, "shift": 30, "bits": 1, "doc": "D4 UV horizontal reflection flag (0 or 1)" },
+        { "name": "aux", "word": 0, "shift": 31, "bits": 1, "doc": "Auxiliary flag" },
+        { "name": "material_id", "word": 1, "shift": 0, "bits": 16, "doc": "Index into GPU GpuMaterialEntry SSBO (0..65535)" },
+        { "name": "tint_idx", "word": 1, "shift": 16, "bits": 8, "doc": "Section biome-tint palette index (0..255)" },
+        { "name": "block_light", "word": 1, "shift": 24, "bits": 4, "doc": "Flat block light (0..15)" },
+        { "name": "sky_light", "word": 1, "shift": 28, "bits": 4, "doc": "Flat sky light (0..15)" },
+        { "name": "c0_bl", "word": 2, "shift": 0, "bits": 4, "doc": "Corner 0 smooth block light (0..15)" },
+        { "name": "c0_sl", "word": 2, "shift": 4, "bits": 4, "doc": "Corner 0 smooth sky light (0..15)" },
+        { "name": "c1_bl", "word": 2, "shift": 8, "bits": 4, "doc": "Corner 1 smooth block light (0..15)" },
+        { "name": "c1_sl", "word": 2, "shift": 12, "bits": 4, "doc": "Corner 1 smooth sky light (0..15)" },
+        { "name": "c2_bl", "word": 2, "shift": 16, "bits": 4, "doc": "Corner 2 smooth block light (0..15)" },
+        { "name": "c2_sl", "word": 2, "shift": 20, "bits": 4, "doc": "Corner 2 smooth sky light (0..15)" },
+        { "name": "c3_bl", "word": 2, "shift": 24, "bits": 4, "doc": "Corner 3 smooth block light (0..15)" },
+        { "name": "c3_sl", "word": 2, "shift": 28, "bits": 4, "doc": "Corner 3 smooth sky light (0..15)" }
+      ]
+    }
+  ],
+  "ssbo_structs": [
+    {
+      "name": "GpuMaterialEntry",
+      "doc": "32-byte GPU-resident block face material descriptor indexed by Quad8bGpuLight.material_id.",
+      "size_bytes": 32,
+      "align_bytes": 16,
+      "fields": [
+        { "name": "uv_min_u", "type": "f32", "doc": "Atlas min U" },
+        { "name": "uv_min_v", "type": "f32", "doc": "Atlas min V" },
+        { "name": "uv_max_u", "type": "f32", "doc": "Atlas max U" },
+        { "name": "uv_max_v", "type": "f32", "doc": "Atlas max V" },
+        { "name": "flags", "type": "u32", "doc": "[render_layer:3][tint_mode:3][shade:1][emissive:1][anim_interp:1]" },
+        { "name": "fixed_tint_rgb", "type": "u32", "doc": "24-bit RGB fixed tint when tint_mode==FIXED (else 0x00FFFFFF)" },
+        { "name": "anim_frames_frametime", "type": "u32", "doc": "[frame_count:16][frametime_ticks:16] for GPU-side analytical animation" },
+        { "name": "anim_stride_v_bits", "type": "u32", "doc": "f32::to_bits(v_stride) per animation frame" }
+      ]
+    },
+    {
+      "name": "GpuSectionResidencyRecord",
+      "doc": "32-byte dirty-patchable unified Full+LoD GPU section residency & culling SSBO slot (replaces CPU rebuild_records).",
+      "size_bytes": 32,
+      "align_bytes": 16,
+      "fields": [
+        { "name": "origin_x", "type": "i32", "doc": "Section origin X in chunk coords" },
+        { "name": "origin_y", "type": "i32", "doc": "Section origin Y in section coords" },
+        { "name": "origin_z", "type": "i32", "doc": "Section origin Z in chunk coords" },
+        { "name": "resident_mask", "type": "u32", "doc": "Atomic Full(bit0) + LoD(bits1..4) residency bitmask" },
+        { "name": "quad_offset", "type": "u32", "doc": "First quad index in GPU face-pulling arena" },
+        { "name": "quad_count", "type": "u32", "doc": "Number of quads in this section/face slice" },
+        { "name": "vis_and_lod", "type": "u32", "doc": "[face_dir:3][lod_level:3][bucket_kind:2][vis_connectivity:24]" },
+        { "name": "light_vol_offset", "type": "u32", "doc": "Byte offset into GPU 18x18x18 section light volume (u32::MAX if uniform/none)" }
+      ]
+    }
+  ]
+}
