@@ -114,6 +114,30 @@ pub const BUILTIN_SUPERSEDED_PERF_MODS: &[&str] = &[
     "servercore",
 ];
 
+/// Native subsystem category for an entry in [`BUILTIN_SUPERSEDED_PERF_MODS`].
+/// Keeping the category alongside the catalog prevents router modules from
+/// duplicating mod-id `match` lists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SupersededPerfCategory {
+    RenderBackend,
+    LightEngine,
+    ServerChunkAndNet,
+    CompactRegistryAndMemory,
+}
+
+/// Native subsystem category for a canonicalized catalog id from
+/// [`BUILTIN_SUPERSEDED_PERF_MODS`].
+pub fn superseded_perf_category(known_catalog_id: &str) -> SupersededPerfCategory {
+    match known_catalog_id {
+        "starlight" | "scalablelux" | "phosphor" => SupersededPerfCategory::LightEngine,
+        "c2me" | "krypton" | "servercore" => SupersededPerfCategory::ServerChunkAndNet,
+        "ferritecore" | "modernfix" | "memoryleakfix" => {
+            SupersededPerfCategory::CompactRegistryAndMemory
+        }
+        _ => SupersededPerfCategory::RenderBackend,
+    }
+}
+
 /// Reason attached to [`ExecutionTier::BuiltInSuperseded`] assignments.
 /// `tools/mod_launcher.py` mirrors this string so CLI output matches the
 /// Rust startup report 1:1.

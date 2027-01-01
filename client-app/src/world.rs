@@ -1228,17 +1228,19 @@ impl BlockTable {
     pub fn mesh_block(&self, state_id: u32) -> Block {
         if !self.dynamic_states.is_empty() && state_id >= STATE_COUNT {
             if let Some(dynamic) = self.dynamic_states.get(&state_id) {
-                if dynamic.opacity >= 15 {
+                let wl = state_property(dynamic.name.as_str(), "waterlogged") == Some("true");
+                if dynamic.opacity >= 15 && !wl {
                     return Block::opaque_cube(state_id);
                 }
+                let (fluid_flags, fluid_tint) = if wl { (WATERLOGGED | FLUID_TINTED, 0x3f76e4) } else { (0, 0) };
                 return Block {
                     state_id,
-                    flags: CUTOUT,
+                    flags: CUTOUT | fluid_flags,
                     occlusion: 0,
                     fluid_kind: NO_FLUID,
                     fluid_level: 0,
                     tint: 0,
-                    fluid_tint: 0,
+                    fluid_tint,
                 };
             }
         }
@@ -2297,14 +2299,9 @@ pub struct StoredSection {
 
 impl StoredSection {
     fn palette_state(state: u32, bound: u32) -> (u32, Option<u32>) {
-        if state >= 0x8000 {
-            // Values at/above the 15-bit direct-encoding limit are dynamic
-            // mod states in this protocol. Store air in the legacy palette
-            // and retain the exact state in the sparse overlay.
-            (0, Some(state))
-        } else {
-            (state.min(bound), None)
-        }
+        // Every id >= STATE_COUNT is a dynamic mod state: keep air in the dense
+        // vanilla palette and retain the exact id in the sparse overlay.
+        if state >= STATE_COUNT { (0, Some(state)) } else { (state.min(bound), None) }
     }
 
     fn state_at(&self, index: usize, dynamic: &BTreeMap<usize, u32>) -> u32 {
@@ -2338,7 +2335,7 @@ impl StoredSection {
         state: u32,
         dynamic: &mut BTreeMap<usize, u32>,
     ) -> Result<(), String> {
-        if state >= 0x8000 {
+        if state >= STATE_COUNT {
             dynamic.insert(index, state);
             self.palette
                 .set(index, 0)
@@ -5933,7 +5930,7 @@ impl WorldState {
         let ly = (y64 - min_y).rem_euclid(16) as usize;
         let lz = z.rem_euclid(16) as usize;
         let cell_idx = section_index(lx, ly, lz);
-        let clamped = if state_id >= 0x8000 {
+        let clamped = if state_id >= STATE_COUNT {
             state_id
         } else {
             state_id.min(u32::try_from(self.state_count.saturating_sub(1)).unwrap_or(u32::MAX))
@@ -5971,7 +5968,7 @@ impl WorldState {
             _ => base_block,
         };
         let has_dynamic_entry =
-            clamped >= 0x8000 || self.section_dynamic_states.contains_key(&coord);
+            clamped >= STATE_COUNT || self.section_dynamic_states.contains_key(&coord);
         let Some(col) = self.columns.get_mut(&(cx, cz)) else {
             return Ok(());
         };

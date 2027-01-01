@@ -2145,9 +2145,13 @@ fn find_placement<'a>(atlas: &'a PackedAtlas, texture: &str) -> Option<&'a Sprit
     if let Some(placement) = atlas.placement(texture) {
         return Some(placement);
     }
-    if let Some((_, path)) = texture.split_once(':') {
-        if let Some(placement) = atlas.placement(path) {
-            return Some(placement);
+    // Only `minecraft:<path>` may fall back to a bare `<path>` sprite key;
+    // foreign mod namespaces must never silently resolve to a Vanilla sprite.
+    if let Some((ns, path)) = texture.split_once(':') {
+        if ns == "minecraft" {
+            if let Some(placement) = atlas.placement(path) {
+                return Some(placement);
+            }
         }
     }
     if !texture.contains(':') {

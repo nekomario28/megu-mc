@@ -6,7 +6,9 @@
 
 use std::collections::BTreeSet;
 
-use crate::fallback::BUILTIN_SUPERSEDED_PERF_MODS;
+use crate::fallback::{
+    superseded_perf_category, SupersededPerfCategory, BUILTIN_SUPERSEDED_PERF_MODS,
+};
 use crate::modpack::{read_zip_member, zip_member_list};
 
 /// Production mod JARs routinely carry thousands of classes and tens of
@@ -335,15 +337,15 @@ pub fn route_mod_jar(
                         .any(|t| t.kind == SecurityThreatKind::EmbeddedNativeOrExecutable)
             );
             if !hostile_archive {
-                let subsystem = match *known {
-                    "starlight" | "scalablelux" | "phosphor" => NativeSubsystem::LightEngine,
-                    "c2me" | "krypton" | "servercore" => {
+                let subsystem = match superseded_perf_category(known) {
+                    SupersededPerfCategory::LightEngine => NativeSubsystem::LightEngine,
+                    SupersededPerfCategory::ServerChunkAndNet => {
                         NativeSubsystem::ServerChunkAndNetEngine
                     }
-                    "ferritecore" | "modernfix" | "memoryleakfix" => {
+                    SupersededPerfCategory::CompactRegistryAndMemory => {
                         NativeSubsystem::CompactRegistryAndMemory
                     }
-                    _ => NativeSubsystem::WgpuRenderBackend,
+                    SupersededPerfCategory::RenderBackend => NativeSubsystem::WgpuRenderBackend,
                 };
                 report.decision = ModRouteDecision::RouteToNativeSubsystem {
                     subsystem,
@@ -765,9 +767,6 @@ fn collect_signals(
         "GlStateManager",
         "BufferBuilder",
         "GameRenderer",
-        "sodium",
-        "vulkanmod",
-        "iris",
     ];
     const LIGHT: &[&str] = &[
         "LevelLightEngine",
