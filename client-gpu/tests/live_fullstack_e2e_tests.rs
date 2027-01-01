@@ -142,6 +142,21 @@ fn percentile_ms(samples: &mut [f64], p: f64) -> f64 {
 
 #[test]
 fn live_multiprocess_server_client_vulkan_mgp2_mdw1_e2e() {
+    // The client must opt into MGP2 channel registration before the first
+    // poll processes the Connected message (flush_channel_registration reads
+    // MEGU_MGP2 at that point). Scope the var so parallel tests are unaffected.
+    struct Mgp2EnvGuard(Option<String>);
+    impl Drop for Mgp2EnvGuard {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(prev) => std::env::set_var("MEGU_MGP2", prev),
+                None => std::env::remove_var("MEGU_MGP2"),
+            }
+        }
+    }
+    let _mgp2_guard = Mgp2EnvGuard(std::env::var("MEGU_MGP2").ok());
+    std::env::set_var("MEGU_MGP2", "1");
+
     let root = repo_root();
     let bin = find_server_bin(&root);
     let world_dir = std::env::temp_dir().join(format!(
