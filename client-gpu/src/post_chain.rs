@@ -1556,19 +1556,15 @@ impl PostChainRuntime {
     /// no `device.poll` happens — so the frame composites
     /// [`Self::output_view`] in a later GPU pass instead of parking the render
     /// thread on an 8 MiB readback.
-    pub fn run_resident(
-        &self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        inputs: &[PostChainInput<'_>],
-    ) -> Result<(), PostChainError> {
-        self.upload_inputs(queue, inputs)?;
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("post-chain-resident"),
-        });
-        self.encode_chain(&mut encoder, inputs)?;
+    pub fn run_resident(&self, device: &wgpu::Device, queue: &wgpu::Queue, inputs: &[PostChainInput<'_>]) -> Result<(), PostChainError> {
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("post-chain-resident") });
+        self.encode_resident(queue, &mut encoder, inputs)?;
         queue.submit([encoder.finish()]);
         Ok(())
+    }
+    pub fn encode_resident(&self, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, inputs: &[PostChainInput<'_>]) -> Result<(), PostChainError> {
+        self.upload_inputs(queue, inputs)?;
+        self.encode_chain(encoder, inputs)
     }
 
     /// Upload `inputs` into their targets. Targets without an input are left

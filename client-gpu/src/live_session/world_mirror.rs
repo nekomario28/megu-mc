@@ -1868,25 +1868,25 @@ impl LiveSession {
         self.lod_full_detail_epoch
     }
 
-    /// Chunk columns the full-detail section meshes currently cover — the
-    /// `loaded_full` set `LodManager::active_lod_columns` needs so a coarse
-    /// summary is never drawn over terrain the regular meshes already render.
-    ///
-    /// A column counts once any of its sections carries full-detail geometry
-    /// from either mesh producer (see
-    /// [`Self::section_has_full_detail_geometry`]), so a fully meshed column
-    /// costs one lookup per section until the first hit.
+    /// Chunk columns fully covered by full-detail section meshes (`loaded_full`
+    /// for `LodManager`): requires at least one meshed section AND zero
+    /// unmeshed `has_non_air` sections so partially-meshed columns stay covered
+    /// by LOD instead of opening surface black holes.
     pub fn active_full_detail_columns(&self) -> HashSet<(i32, i32)> {
         let min_section = self.world.dimension.min_section_y();
         let mut columns = HashSet::with_capacity(self.world.columns.len());
         for (&(cx, cz), column) in self.world.columns.iter() {
-            let meshed = column.sections.iter().enumerate().any(|(index, _)| {
+            let (mut any_meshed, mut missing_non_air) = (false, false);
+            for (index, sec) in column.sections.iter().enumerate() {
                 let sy = min_section.saturating_add(i32::try_from(index).unwrap_or(i32::MAX));
-                self.section_has_full_detail_geometry(SectionCoord(cx, sy, cz))
-            });
-            if meshed {
-                columns.insert((cx, cz));
+                if self.section_has_full_detail_geometry(SectionCoord(cx, sy, cz)) {
+                    any_meshed = true;
+                } else if sec.has_non_air {
+                    missing_non_air = true;
+                    break;
+                }
             }
+            if any_meshed && !missing_non_air { columns.insert((cx, cz)); }
         }
         columns
     }

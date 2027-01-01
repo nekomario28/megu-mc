@@ -371,13 +371,39 @@ impl MenuBlur {
         output: &wgpu::TextureView,
         output_size: (u32, u32),
     ) -> Result<(), MenuBlurError> {
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("menu-blur-encoder"),
+        });
+        self.encode_into(
+            device,
+            queue,
+            &mut encoder,
+            input,
+            input_size,
+            output,
+            output_size,
+        )?;
+        queue.submit([encoder.finish()]);
+        Ok(())
+    }
+
+    /// Encode the SCR-BG-1 menu blur passes into the caller's frame `encoder`
+    /// without submitting a separate command buffer.
+    #[expect(clippy::too_many_arguments)]
+    pub fn encode_into(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        input: &wgpu::TextureView,
+        input_size: (u32, u32),
+        output: &wgpu::TextureView,
+        output_size: (u32, u32),
+    ) -> Result<(), MenuBlurError> {
         if input_size.0 == 0 || input_size.1 == 0 || output_size.0 == 0 || output_size.1 == 0 {
             return Err(MenuBlurError::InvalidSize);
         }
         let radius = self.effective_radius();
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("menu-blur-encoder"),
-        });
 
         if radius <= 0.0 {
             // SCR-BG-1 radius 0: passthrough — copy the frame through the blit
@@ -397,8 +423,7 @@ impl MenuBlur {
                 bytemuck::bytes_of(&uniforms),
             );
             let bind_group = self.bind_group(device, 0, input);
-            self.encode_pass(&mut encoder, &self.blit_pipeline, output, &bind_group);
-            queue.submit([encoder.finish()]);
+            self.encode_pass(encoder, &self.blit_pipeline, output, &bind_group);
             return Ok(());
         }
 
@@ -440,7 +465,7 @@ impl MenuBlur {
             } else {
                 &view_b
             };
-            self.encode_pass(&mut encoder, &self.blur_pipeline, dst_view, &bind_group);
+            self.encode_pass(encoder, &self.blur_pipeline, dst_view, &bind_group);
             // Advance the ping-pong: the texture just written becomes the
             // next pass's source.
             if index == MENU_BLUR_PASSES.len() - 1 {
@@ -454,7 +479,6 @@ impl MenuBlur {
             src_size = work_size;
             dst_is_a = !dst_is_a;
         }
-        queue.submit([encoder.finish()]);
         Ok(())
     }
 }

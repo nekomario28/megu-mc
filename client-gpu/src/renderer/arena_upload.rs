@@ -102,9 +102,13 @@ pub(super) struct RegionArena {
     /// Per-bucket `(coord, start, end)` draw records in shared-index
     /// space, covering only slots whose vertex bytes are GPU-resident.
     pub(super) bucket_records: [Vec<ArenaDrawRecord>; DIRECTION_BUCKETS],
+    /// O(1) index of each published slot inside `bucket_records` (`u32::MAX`
+    /// when a bucket is empty for that slot) for incremental swap-remove
+    /// residency updates without full-arena repacking.
+    pub(super) slot_record_pos: BTreeMap<SectionCoord, [u32; DIRECTION_BUCKETS]>,
     /// Vertex buffer contents changed since the last GPU write.
     pub(super) vertex_dirty: bool,
-    /// Slots or staged writes changed since the last record rebuild.
+    /// Slots or staged writes still pending GPU publication.
     pub(super) index_dirty: bool,
     pub(super) vertex_buffer: wgpu::Buffer,
     pub(super) vertex_capacity: usize,
@@ -181,6 +185,7 @@ impl RegionArena {
             pending_vertex_writes: BTreeMap::new(),
             flushed_vertex_len: 0,
             bucket_records: Default::default(),
+            slot_record_pos: BTreeMap::new(),
             vertex_dirty: false,
             index_dirty: false,
             vertex_buffer,
@@ -259,6 +264,7 @@ impl RegionArena {
         bucket_ranges: [(u32, u32); DIRECTION_BUCKETS],
     ) -> u64 {
         if let Some(old) = self.slots.remove(&coord) {
+            self.remove_slot_records(coord);
             self.release_vertices(old.vertex_offset, old.vertex_count);
         }
         let vertex_count = vertices.len() as u32;
@@ -299,36 +305,56 @@ impl RegionArena {
     /// the idle-slab reclaim grace.
     pub(in crate::renderer) fn remove(&mut self, coord: SectionCoord) {
         if let Some(old) = self.slots.remove(&coord) {
+            self.remove_slot_records(coord);
             self.release_vertices(old.vertex_offset, old.vertex_count);
-            self.index_dirty = true;
+            self.index_dirty = !self.pending_vertex_writes.is_empty();
         }
         self.pending_vertex_writes.remove(&coord);
     }
 
-    /// Recompute the per-bucket draw records from slot state only: a
-    /// slot's bucket span in shared-index space is its local index range
-    /// shifted by `vertex_offset / 4 * 6`. Slots whose vertex payload is
-    /// still queued behind the DMA cap emit no records yet — drawing them
-    /// would sample unwritten vertex data.
-    fn rebuild_records(&mut self) {
-        for records in &mut self.bucket_records {
-            records.clear();
-        }
-        for (&coord, slot) in &self.slots {
-            if self.pending_vertex_writes.contains_key(&coord) {
-                continue;
-            }
-            let global = slot.vertex_offset / 4 * 6;
-            for (bucket, &(first, count)) in slot.bucket_ranges.iter().enumerate() {
-                if count == 0 {
+    /// O(1) incremental unpublish of one slot's bucket records via swap-remove.
+    fn remove_slot_records(&mut self, coord: SectionCoord) {
+        if let Some(positions) = self.slot_record_pos.remove(&coord) {
+            for (bucket, pos) in positions.into_iter().enumerate() {
+                if pos == u32::MAX {
                     continue;
                 }
-                self.bucket_records[bucket].push(ArenaDrawRecord {
-                    coord,
-                    start: global + first,
-                    end: global + first + count,
-                });
+                let idx = pos as usize;
+                let records = &mut self.bucket_records[bucket];
+                records.swap_remove(idx);
+                if let Some(moved) = records.get(idx) {
+                    if let Some(moved_pos) = self.slot_record_pos.get_mut(&moved.coord) {
+                        moved_pos[bucket] = pos;
+                    }
+                }
             }
+        }
+    }
+
+    /// O(1) incremental publish of one DMA-committed slot's bucket records.
+    fn publish_slot_records(&mut self, coord: SectionCoord) {
+        self.remove_slot_records(coord);
+        let Some(slot) = self.slots.get(&coord).copied() else {
+            return;
+        };
+        let global = slot.vertex_offset / 4 * 6;
+        let mut positions = [u32::MAX; DIRECTION_BUCKETS];
+        let mut any = false;
+        for (bucket, &(first, count)) in slot.bucket_ranges.iter().enumerate() {
+            if count == 0 {
+                continue;
+            }
+            let pos = self.bucket_records[bucket].len() as u32;
+            self.bucket_records[bucket].push(ArenaDrawRecord {
+                coord,
+                start: global + first,
+                end: global + first + count,
+            });
+            positions[bucket] = pos;
+            any = true;
+        }
+        if any {
+            self.slot_record_pos.insert(coord, positions);
         }
     }
 
@@ -437,17 +463,14 @@ impl RegionArena {
             }
             for coord in committed {
                 self.pending_vertex_writes.remove(&coord);
+                self.publish_slot_records(coord);
             }
             if self.pending_vertex_writes.is_empty() {
                 self.flushed_vertex_len = self.flushed_vertex_len.max(self.vertex_high_water);
                 self.vertex_dirty = false;
             }
         }
-        if self.index_dirty || staged > 0 {
-            self.rebuild_records();
-            // Uncommitted inserts still owe records — keep the flag set.
-            self.index_dirty = !self.pending_vertex_writes.is_empty();
-        }
+        self.index_dirty = !self.pending_vertex_writes.is_empty();
         (staged, buffers_replaced)
     }
 }
@@ -537,20 +560,13 @@ impl TransferTopologyBudget {
     }
 }
 
-/// Bound on one [`UploadStagingRing::stage_copy`] map wait: the slot's
-/// prior submitted copies normally finish in microseconds, so a slot
-/// still busy after this budget means the GPU queue is behind — the
-/// write falls back to `queue.write_buffer` instead of parking the
-/// render thread. Per batch at most `staging_ring_slots` calls can burn
-/// it before the no-free-slot path takes over.
-pub(super) const STAGE_COPY_MAP_WAIT: std::time::Duration = std::time::Duration::from_millis(1);
-
 /// Persistent `MAP_WRITE | COPY_SRC` staging ring backing chunk uploads:
 /// `slot_count` fixed-size staging buffers rotate through staged copies
 /// so steady-state uploads issue zero `create_buffer` calls. Each
-/// [`Self::stage_copy`] maps the next slot, memcpy's the payload, unmaps
-/// and records a `copy_buffer_to_buffer` in the caller's encoder, so
-/// device-local destinations only ever see DMA traffic.
+/// [`Self::stage_copy`] uses a strictly non-blocking `PollType::Poll`
+/// (zero `PollType::Wait` render-thread stalls); if a slot is still in
+/// flight on the GPU, the pending map is cancelled via `unmap()` and the
+/// write falls back immediately to `queue.write_buffer`.
 pub struct UploadStagingRing {
     pub(super) slots: Vec<wgpu::Buffer>,
     /// Slots already carrying a recorded copy in the caller's current
@@ -682,26 +698,16 @@ impl UploadStagingRing {
         slice.map_async(wgpu::MapMode::Write, move |result| {
             let _ = tx.send(result);
         });
-        // The map resolves once this slot's prior submitted copies finish —
-        // under GPU backlog that is real frame time parked on the render
-        // thread, once per staged section write. Bound the wait and let the
-        // designed `write_buffer` fallback serve instead of stalling on
-        // `wait_indefinitely`.
+        // Strictly non-blocking poll: complete any already-finished GPU copies
+        // without ever parking the render thread on `PollType::Wait`. If this
+        // slot is still in flight, cancel the pending map via `unmap()` and
+        // immediately use the non-blocking `queue.write_buffer` path.
         let poll_start = std::time::Instant::now();
-        let mapped = device
-            .poll(wgpu::PollType::Wait {
-                submission_index: None,
-                timeout: Some(STAGE_COPY_MAP_WAIT),
-            })
-            .ok()
-            .and_then(|_| rx.recv_timeout(STAGE_COPY_MAP_WAIT).ok())
-            .and_then(|result| result.ok());
-        self.staging_ring_poll_waits += 1;
+        let _ = device.poll(wgpu::PollType::Poll);
+        let mapped = rx.try_recv().ok().and_then(|result| result.ok());
         self.staging_ring_poll_wait_us += poll_start.elapsed().as_micros() as u64;
         if mapped.is_none() {
-            // A staging slot that will not map inside its budget must never
-            // stall uploads: fall back to the queue's own staging path and
-            // count it.
+            slot.unmap();
             self.staging_ring_fallbacks += 1;
             queue.write_buffer(dst, dst_offset, bytes);
             return;

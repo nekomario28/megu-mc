@@ -30,6 +30,7 @@ pub mod entity_rig;
 pub mod entity_rig_vanilla;
 pub mod ffi;
 pub mod firework_particles;
+pub mod generated_gpu_schema;
 pub mod glint;
 pub mod gpu_pipeline;
 pub mod inflate;

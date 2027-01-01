@@ -8,6 +8,7 @@ use megu_client::shaders::{TERRAIN_OPAQUE_WGSL, TERRAIN_TRANSLUCENT_WGSL};
 use megu_client_gpu::renderer::{
     compact_caster_wgsl, compact_pack_terrain_wgsl, compact_terrain_wgsl, composed_shadow_wgsl,
     region_opaque_wgsl, sky_wgsl_f16, terrain_wgsl, terrain_wgsl_f16, GAMEPLAY_OVERLAY_WGSL,
+    GENERATED_GPU_SCHEMA_WGSL,
 };
 use megu_client_gpu::crack_overlay_pass::CRACK_OVERLAY_WGSL;
 use megu_client_gpu::entity_overlay_pass::ENTITY_OVERLAY_WGSL;
@@ -321,6 +322,34 @@ fn every_compact_vertex_shader_variant_validates_with_naga() {
             );
         }
     }
+}
+
+#[test]
+fn generated_gpu_schema_wgsl_validates_in_naga() {
+    let harness = format!(
+        "{GENERATED_GPU_SCHEMA_WGSL}\n\
+         @group(0) @binding(0) var<storage, read> quads8: array<Quad8bGpuLight>;\n\
+         @group(0) @binding(1) var<storage, read> quads12: array<Quad12bSelfContained>;\n\
+         @group(0) @binding(2) var<storage, read> mats: array<GpuMaterialEntry>;\n\
+         @group(0) @binding(3) var<storage, read> sections: array<GpuSectionResidencyRecord>;\n\
+         @group(0) @binding(4) var<storage, read_write> out_buf: array<u32>;\n\
+         @compute @workgroup_size(1)\n\
+         fn validate_schema(@builtin(global_invocation_id) gid: vec3<u32>) {{\n\
+             let i = gid.x;\n\
+             let f8 = unpack_quad8b_gpu_light(quads8[i]);\n\
+             let f12 = unpack_quad12b_self_contained(quads12[i]);\n\
+             let m = mats[f8.material_id];\n\
+             let s = sections[i];\n\
+             let flip = select(0u, 1u, quad_diagonal_flip(f8.ao4));\n\
+             let lidx = section_light_index(i32(f8.x), i32(f8.y), i32(f8.z));\n\
+             out_buf[i] = f8.x + f12.c0_bl + m.flags + s.resident_mask + flip + lidx;\n\
+         }}\n"
+    );
+    let module = compile_and_validate("generated_gpu_schema.wgsl", &harness);
+    assert!(
+        has_entry_point(&module, ShaderStage::Compute, "validate_schema"),
+        "validate_schema compute entry point missing"
+    );
 }
 
 /// Pack-authored `gbuffers_terrain` modules are written against the

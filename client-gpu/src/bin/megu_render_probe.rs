@@ -13,7 +13,11 @@ use std::env;
 use std::fs;
 use std::path::Path;
 
+use megu_client::lod::{LodConfig, LodManager, LodTier};
 use megu_client::world::{block_state_base_name, BlockTable};
+use megu_client_mesh::generated_gpu_schema::{
+    GpuSectionResidencyRecord, Quad8bGpuLight, Quad8bGpuLightFields,
+};
 use megu_client_gpu::lightmap::{lightmap_rgba, LightTextureParams};
 use megu_client_gpu::vanilla_assets_bridge::load_runtime_assets;
 use megu_client_gpu::vanilla_gui_sprites::{load_gui_stack, ALL_GUI_SPRITES};
@@ -325,6 +329,85 @@ fn run_culling_3d_probes(block_table: &BlockTable, out: &mut String) {
             &format!("Production BlockTable stone +X vs {state_pat}: expected={expect_face}, got={got}"),
         );
     }
+
+    // 6. Full/LoD boundary seam & black-hole prevention + single-source GPU residency schema
+    let mut lod = LodManager::new(LodConfig {
+        full_detail_radius: 4,
+        fine_lod_radius: 12,
+        coarse_lod_radius: 24,
+        ..LodConfig::default()
+    });
+    let mut solid_sec = Section::filled(Block::AIR, lit);
+    solid_sec.set(8, 8, 8, real_stone, lit);
+    let view = solid_sec.view();
+    let _ = lod.insert_column(1, 0, &[view]);
+    let _ = lod.insert_column(2, 0, &[view]);
+    let _ = lod.insert_column(6, 0, &[view]);
+    let loaded_full: std::collections::HashSet<(i32, i32)> = [(1, 0)].into_iter().collect();
+    let active = lod.active_lod_columns((0, 0), &loaded_full);
+    let has_loaded_dup = active.iter().any(|c| (c.cx, c.cz) == (1, 0));
+    let has_unloaded_fill = active.iter().any(|c| (c.cx, c.cz) == (2, 0) && c.tier == LodTier::Fine);
+    let has_horizon = active.iter().any(|c| (c.cx, c.cz) == (6, 0) && c.tier == LodTier::Fine);
+    check_entry(
+        out,
+        &mut first,
+        "lod_full_detail_strictly_excluded",
+        !has_loaded_dup,
+        "lod_z_fighting",
+        "excluded",
+        if has_loaded_dup { "duplicate_drawn" } else { "excluded" },
+        "Full-detail resident column (1,0) must never emit duplicate LOD geometry",
+    );
+    check_entry(
+        out,
+        &mut first,
+        "lod_unloaded_in_radius_no_black_hole",
+        has_unloaded_fill && has_horizon,
+        "black_hole_chunk_seam",
+        "fine_lod_covered",
+        if has_unloaded_fill && has_horizon { "fine_lod_covered" } else { "black_hole" },
+        "Unmeshed column (2,0) inside full radius and horizon column (6,0) must stay LOD-covered",
+    );
+    let q_in = Quad8bGpuLightFields {
+        x: 15,
+        y: 14,
+        z: 13,
+        w_m1: 7,
+        h_m1: 3,
+        ao4: 0xA5,
+        uv_rot: 2,
+        flip_u: 1,
+        aux: 0,
+        material_id: 546,
+        tint_idx: 12,
+        block_light: 14,
+        sky_light: 15,
+    };
+    let q_out = Quad8bGpuLight::try_pack(q_in).map(Quad8bGpuLight::unpack);
+    let res = GpuSectionResidencyRecord {
+        origin_x: 16,
+        origin_y: 64,
+        origin_z: -32,
+        resident_mask: 0x0001_0001,
+        quad_offset: 0,
+        quad_count: 128,
+        vis_and_lod: 0,
+        light_vol_offset: u32::MAX,
+    };
+    let schema_ok = std::mem::size_of::<Quad8bGpuLight>() == 8
+        && std::mem::size_of::<GpuSectionResidencyRecord>() == 32
+        && q_out == Some(q_in)
+        && (res.resident_mask & 1) == 1;
+    check_entry(
+        out,
+        &mut first,
+        "gpu_schema_quad8b_and_residency_parity",
+        schema_ok,
+        "gpu_schema_drift",
+        "8B_quad_32B_residency_ok",
+        if schema_ok { "8B_quad_32B_residency_ok" } else { "drift" },
+        "Generated Quad8bGpuLight (8B) and GpuSectionResidencyRecord (32B) bit-exact round-trip",
+    );
     out.push(']');
 }
 

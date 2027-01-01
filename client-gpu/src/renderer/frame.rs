@@ -251,6 +251,7 @@ impl GpuRenderer {
             });
         let panorama_blur =
             self.title_panorama_active && self.panorama_pass.has_panorama() && self.post_frame.blur;
+        let mut arm_hdr_hist = false;
         if panorama_blur {
             // Vanilla 1.21.1 `Screen.renderBackground` renders the rotating
             // panorama and then runs `GameRenderer.processBlurEffect` behind
@@ -270,80 +271,63 @@ impl GpuRenderer {
                 .src_view
                 .clone();
             let _ = self.encode_title_panorama_if_active(&mut encoder, &src_view, width, height);
-            self.ctx.queue.submit([encoder.finish()]);
-            self.encode_window_post_chain(view, (width, height), world_time_ticks);
-            let mut overlay_encoder =
-                self.ctx
-                    .device
-                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                        label: Some("panorama-blur-ui"),
-                    });
-            self.encode_gameplay_screen_overlay(&mut overlay_encoder, view, width, height);
-            self.record_ui_overlay(&mut overlay_encoder, view, width, height);
-            self.encode_inventory_paper_doll(&mut overlay_encoder, view, width, height);
-            self.ctx.queue.submit([overlay_encoder.finish()]);
-            return;
-        }
-        let title_panorama =
-            self.encode_title_panorama_if_active(&mut encoder, view, width, height);
-        if !title_panorama && self.window_camera.get().is_some() {
-            if self.post_frame.offscreen {
-                // World renders into the post-fx `src` target (created in
-                // `self.target_format` — same format the surface would
-                // have taken); the post chain (HDR/volumetric/outline/
-                // blur) + present blit run in `encode_window_post_chain`
-                // after this encoder is submitted.
-                self.ensure_post_fx(width, height, self.post_frame);
-                let src_view = self
-                    .post_fx.as_ref()
-                    .expect("post fx ensured")
-                    .src_view
-                    .clone();
-                self.encode_window_composed_world(
-                    &mut encoder,
-                    &src_view,
-                    self.target_format,
-                    (width, height),
-                    sky,
-                    atmosphere,
-                    chunk_fades,
-                    world_time_ticks,
-                    lights,
-                    rain_wetness,
-                );
-                self.ctx.queue.submit([encoder.finish()]);
-                self.encode_window_post_chain(view, (width, height), world_time_ticks);
-                let mut overlay_encoder =
-                    self.ctx
-                        .device
-                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                            label: Some("post-fx-ui"),
-                        });
-                self.encode_gameplay_screen_overlay(&mut overlay_encoder, view, width, height);
-                self.record_ui_overlay(&mut overlay_encoder, view, width, height);
-                self.encode_inventory_paper_doll(&mut overlay_encoder, view, width, height);
-                self.ctx.queue.submit([overlay_encoder.finish()]);
-                return;
+            arm_hdr_hist =
+                self.encode_window_post_chain(&mut encoder, view, (width, height), world_time_ticks);
+        } else {
+            let title_panorama =
+                self.encode_title_panorama_if_active(&mut encoder, view, width, height);
+            if !title_panorama && self.window_camera.get().is_some() {
+                if self.post_frame.offscreen {
+                    // World renders into the post-fx `src` target and the post
+                    // chain (HDR/volumetric/outline/blur) + present blit + UI
+                    // overlay all record into the same single frame encoder.
+                    self.ensure_post_fx(width, height, self.post_frame);
+                    let src_view = self
+                        .post_fx
+                        .as_ref()
+                        .expect("post fx ensured")
+                        .src_view
+                        .clone();
+                    self.encode_window_composed_world(
+                        &mut encoder,
+                        &src_view,
+                        self.target_format,
+                        (width, height),
+                        sky,
+                        atmosphere,
+                        chunk_fades,
+                        world_time_ticks,
+                        lights,
+                        rain_wetness,
+                    );
+                    arm_hdr_hist = self.encode_window_post_chain(
+                        &mut encoder,
+                        view,
+                        (width, height),
+                        world_time_ticks,
+                    );
+                } else {
+                    self.encode_window_composed_world(
+                        &mut encoder,
+                        view,
+                        self.target_format,
+                        (width, height),
+                        sky,
+                        atmosphere,
+                        chunk_fades,
+                        world_time_ticks,
+                        lights,
+                        rain_wetness,
+                    );
+                }
+            } else if !title_panorama {
+                // No camera => no composed pass; still run the per-frame upload
+                // boundary so queued section uploads keep draining, and stage the
+                // shared translucent batch this fallback now draws from.
+                self.begin_render_upload_frame();
+                self.prepare_neutral_translucent_batches();
+                self.record_world_without_camera(&mut encoder, view, sky);
             }
-            self.encode_window_composed_world(
-                &mut encoder,
-                view,
-                self.target_format,
-                (width, height),
-                sky,
-                atmosphere,
-                chunk_fades,
-                world_time_ticks,
-                lights,
-                rain_wetness,
-            );
-        } else if !title_panorama {
-            // No camera => no composed pass; still run the per-frame upload
-            // boundary so queued section uploads keep draining, and stage the
-            // shared translucent batch this fallback now draws from.
-            self.begin_render_upload_frame();
-            self.prepare_neutral_translucent_batches();
-            self.record_world_without_camera(&mut encoder, view, sky);
         }
         self.encode_gameplay_screen_overlay(&mut encoder, view, width, height);
         self.record_ui_overlay(&mut encoder, view, width, height);
@@ -351,6 +335,11 @@ impl GpuRenderer {
         // lands inside the well on top of it — never behind the panel.
         self.encode_inventory_paper_doll(&mut encoder, view, width, height);
         self.ctx.queue.submit([encoder.finish()]);
+        if arm_hdr_hist {
+            if let Some(hdr) = self.hdr_pipeline.as_mut() {
+                hdr.arm_histogram_readback();
+            }
+        }
     }
 
     /// Capture one production frame offscreen: the exact window sequence

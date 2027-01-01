@@ -269,20 +269,19 @@ impl GpuRenderer {
         frame
     }
 
-    /// Run the post stages between the offscreen world image and the
-    /// surface: HDR ingest + volumetric shafts + AgX/bloom tonemap
-    /// (`MeguNatural`), the `entity_outline` chain overlay, SCR-BG-1
-    /// menu blur, then the present blit onto `view`. `MenuBlur`,
-    /// `HdrPostPipeline` and `PostChainRuntime::run` submit their own
-    /// encoders internally — call order IS submission order, so this
-    /// function is invoked only after the world encoder has been
-    /// submitted.
+    /// Record all post stages between the offscreen world image and the
+    /// surface directly into the caller's single frame `encoder`: HDR ingest +
+    /// volumetric shafts + AgX/bloom tonemap (`MeguNatural`), the
+    /// `entity_outline` chain overlay, SCR-BG-1 menu blur, the present blit
+    /// onto `view`, and deferred viewmodels. Returns `true` when the HDR
+    /// histogram readback must be armed right after submitting `encoder`.
     pub(in crate::renderer) fn encode_window_post_chain(
         &mut self,
+        encoder: &mut wgpu::CommandEncoder,
         view: &wgpu::TextureView,
         size: (u32, u32),
         world_time_ticks: u64,
-    ) {
+    ) -> bool {
         let plan = self.post_frame;
         debug_assert!(plan.offscreen);
         let (width, height) = (size.0.max(1), size.1.max(1));
@@ -301,10 +300,10 @@ impl GpuRenderer {
             // `ensure_post_fx` just built the stages; a frame without them
             // is reported instead of asserted.
             self.notice = Some("post stages unavailable for this frame".to_owned());
-            return;
+            return false;
         }
         let Some(post_fx) = self.post_fx.as_ref() else {
-            return;
+            return false;
         };
 
         // Stage 1: world -> HDR ingest (+ volumetric shafts) under
@@ -312,12 +311,6 @@ impl GpuRenderer {
         let src_view = post_fx.src_view.clone();
         let src_bg = post_fx.bind_group(&self.ctx.device, &src_view);
         {
-            let mut encoder =
-                self.ctx
-                    .device
-                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                        label: Some("post-fx-ingest"),
-                    });
             if plan.hdr {
                 if let (Some(hdr_view), Some(to_hdr_pipeline)) = (
                     post_fx.hdr_view.as_ref().cloned(),
@@ -356,7 +349,7 @@ impl GpuRenderer {
                         let frame = self.volumetric_frame(&camera, world_time_ticks, aspect);
                         volumetric.encode_with_clip_planes(
                             &self.ctx.device,
-                            &mut encoder,
+                            encoder,
                             &self.ctx.queue,
                             &frame,
                             &shadow.array_view,
@@ -391,14 +384,11 @@ impl GpuRenderer {
                 pass.set_bind_group(0, &src_bg, &[]);
                 pass.draw(0..3, 0..1);
             }
-            self.ctx.queue.submit([encoder.finish()]);
         }
 
         // Stage 2 (MeguNatural): AgX + auto-exposure + dual-Kawase bloom
-        // HDR -> LDR. `apply` submits internally (histogram dispatch plus
-        // the composite encoder), which is why this stage sits between
-        // submits; its histogram readback is pipelined through
-        // `map_async` and never parks the render thread.
+        // HDR -> LDR, encoded into the same frame encoder.
+        let mut arm_hdr_hist = false;
         if plan.hdr {
             if let Some(hdr_view) = post_fx.hdr_view.as_ref().cloned() {
                 let ldr_a_view = post_fx.ldr_a_view.clone();
@@ -408,16 +398,20 @@ impl GpuRenderer {
                     .unwrap_or(1.0 / 60.0)
                     .clamp(0.0, 0.5);
                 if let Some(hdr) = self.hdr_pipeline.as_mut() {
-                    if let Err(err) = hdr.apply(
+                    match hdr.encode_into(
                         &self.ctx.device,
                         &self.ctx.queue,
+                        encoder,
                         &hdr_view,
                         (width, height),
                         &ldr_a_view,
                         (width, height),
                         dt,
                     ) {
-                        self.notice = Some(format!("HDR post chain failed: {err}"));
+                        Ok(arm) => arm_hdr_hist = arm,
+                        Err(err) => {
+                            self.notice = Some(format!("HDR post chain failed: {err}"));
+                        }
                     }
                 }
             }
@@ -448,16 +442,11 @@ impl GpuRenderer {
             };
             let device = &self.ctx.device;
             if let Some(runtime) = self.entity_outline.as_ref() {
-                match runtime.run_resident(device, &self.ctx.queue, inputs) {
+                match runtime.encode_resident(&self.ctx.queue, encoder, inputs) {
                     Ok(()) => {
                         if let Some(output_view) = runtime.output_view().cloned() {
                             let ldr_a_view = post_fx.ldr_a_view.clone();
                             let outline_bg = post_fx.bind_group(device, &output_view);
-                            let mut encoder = device.create_command_encoder(
-                                &wgpu::CommandEncoderDescriptor {
-                                    label: Some("post-fx-outline"),
-                                },
-                            );
                             let mut pass =
                                 encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                                     label: Some("post-fx-outline-overlay"),
@@ -478,8 +467,6 @@ impl GpuRenderer {
                             pass.set_pipeline(&post_fx.overlay_pipeline);
                             pass.set_bind_group(0, &outline_bg, &[]);
                             pass.draw(0..3, 0..1);
-                            drop(pass);
-                            self.ctx.queue.submit([encoder.finish()]);
                         }
                     }
                     Err(err) => {
@@ -489,16 +476,17 @@ impl GpuRenderer {
             }
         }
 
-        // Stage 4: SCR-BG-1 menu blur, LDR A -> LDR B (its own submit).
+        // Stage 4: SCR-BG-1 menu blur, LDR A -> LDR B in the same frame encoder.
         let mut present_view = post_fx.ldr_a_view.clone();
         if plan.blur {
             if let Some(blur) = self.menu_blur.as_mut() {
                 blur.set_blurriness(self.menu_blur_radius as f32);
                 let input = post_fx.ldr_a_view.clone();
                 let output = post_fx.ldr_b_view.clone();
-                if let Err(err) = blur.apply(
+                if let Err(err) = blur.encode_into(
                     &self.ctx.device,
                     &self.ctx.queue,
+                    encoder,
                     &input,
                     (width, height),
                     &output,
@@ -511,14 +499,8 @@ impl GpuRenderer {
             }
         }
 
-        // Stage 5: present LDR -> surface.
+        // Stage 5: present LDR -> surface in the same frame encoder.
         let present_bg = post_fx.bind_group(&self.ctx.device, &present_view);
-        let mut encoder = self
-            .ctx
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("post-fx-present"),
-            });
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("post-fx-present"),
@@ -548,7 +530,7 @@ impl GpuRenderer {
         if plan.hdr && !self.title_panorama_active {
             let aspect = width.max(1) as f32 / height.max(1) as f32;
             self.encode_viewmodels(
-                &mut encoder,
+                encoder,
                 view,
                 self.target_format,
                 width,
@@ -557,7 +539,7 @@ impl GpuRenderer {
                 true,
             );
         }
-        self.ctx.queue.submit([encoder.finish()]);
+        arm_hdr_hist
     }
 
     /// `MEGU_SPATIAL_SHARPEN_WGSL` resources, created on first sub-native

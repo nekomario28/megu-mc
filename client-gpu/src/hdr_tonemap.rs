@@ -1210,6 +1210,42 @@ impl HdrPostPipeline {
         output_size: (u32, u32),
         dt_secs: f32,
     ) -> Result<(), HdrTonemapError> {
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("hdr-tonemap-encoder"),
+        });
+        let arm_hist = self.encode_into(
+            device,
+            queue,
+            &mut encoder,
+            input,
+            input_size,
+            output,
+            output_size,
+            dt_secs,
+        )?;
+        queue.submit([encoder.finish()]);
+        if arm_hist {
+            self.arm_histogram_readback();
+        }
+        Ok(())
+    }
+
+    /// Encode histogram + bloom + composite passes into the caller's frame
+    /// `encoder` without submitting. Returns `true` when the histogram readback
+    /// buffer was written in `encoder` and [`Self::arm_histogram_readback`]
+    /// must be called immediately after the caller submits `encoder`.
+    #[expect(clippy::too_many_arguments)]
+    pub fn encode_into(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        input: &wgpu::TextureView,
+        input_size: (u32, u32),
+        output: &wgpu::TextureView,
+        output_size: (u32, u32),
+        dt_secs: f32,
+    ) -> Result<bool, HdrTonemapError> {
         // Collect the in-flight histogram readback WITHOUT blocking —
         // runs even while the HDR path is off or this call early-returns,
         // so a pending map cannot linger across a preset toggle or an
@@ -1228,6 +1264,7 @@ impl HdrPostPipeline {
             .build_frame_bindings(device, input)
             .ok_or(HdrTonemapError::TargetsMissing)?;
 
+        let mut arm_hist = false;
         if self.config.hdr_path_active() {
             // Eye adaptation consumes the newest LANDED histogram — at
             // least one frame old. The meter is an exponential smoother,
@@ -1251,7 +1288,7 @@ impl HdrPostPipeline {
                         step_adapted_exposure(self.adapted_ev, target, dt_secs, &self.config);
                 }
             }
-            self.submit_histogram(device, queue, &frame.histogram, input_size);
+            arm_hist = self.encode_histogram(encoder, queue, &frame.histogram, input_size);
         }
 
         let exposure = if self.config.hdr_path_active() {
@@ -1276,16 +1313,11 @@ impl HdrPostPipeline {
         }
         self.write_composite_uniform(exposure, mode_index, queue);
 
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("hdr-tonemap-encoder"),
-        });
-        if self.config.hdr_path_active() && self.encode_bloom(&mut encoder, &frame.down0).is_none()
-        {
+        if self.config.hdr_path_active() && self.encode_bloom(encoder, &frame.down0).is_none() {
             return Err(HdrTonemapError::TargetsMissing);
         }
-        self.encode_composite(&mut encoder, output, &frame.composite);
-        queue.submit([encoder.finish()]);
-        Ok(())
+        self.encode_composite(encoder, output, &frame.composite);
+        Ok(arm_hist)
     }
 
     fn ensure_targets(&mut self, device: &wgpu::Device, width: u32, height: u32) {
@@ -1713,24 +1745,21 @@ impl HdrPostPipeline {
     /// a previous readback is still in flight the submit is skipped
     /// entirely: piling histogram work onto an already-backed-up queue is
     /// exactly the stall this path exists to remove.
-    fn submit_histogram(
+    fn encode_histogram(
         &mut self,
-        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
         queue: &wgpu::Queue,
         histogram_bind: &wgpu::BindGroup,
         input_size: (u32, u32),
-    ) {
+    ) -> bool {
         if self.hist_pending.is_some() {
             self.hist_counters.skipped_in_flight += 1;
-            return;
+            return false;
         }
         // Zero the bin counters, dispatch, copy to the readback buffer.
         queue.write_buffer(&self.hist_storage, 0, &HISTOGRAM_ZERO_BYTES);
         self.write_histogram_uniform(input_size, queue);
 
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("hdr-histogram-encoder"),
-        });
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("hdr-histogram-pass"),
@@ -1751,8 +1780,15 @@ impl HdrPostPipeline {
             0,
             (TONEMAP_HISTOGRAM_BINS * 4) as u64,
         );
-        queue.submit([encoder.finish()]);
+        true
+    }
 
+    /// Arm the asynchronous readback map for a histogram copy encoded by
+    /// [`Self::encode_into`]; call immediately after submitting that encoder.
+    pub fn arm_histogram_readback(&mut self) {
+        if self.hist_pending.is_some() {
+            return;
+        }
         let slice = self.hist_readback.slice(..);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |result| {
