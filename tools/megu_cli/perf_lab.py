@@ -57,6 +57,15 @@ METRIC_SPECS: dict[str, tuple[str, str, str]] = {
     "client.lod_4x4_us": ("lower", "us/col", "client-port/src/lod.rs:1"),
     "client.lod_16x16_us": ("lower", "us/col", "client-port/src/lod.rs:1"),
     "client.s4_upload_evict_us": ("lower", "us", "client-gpu/src/renderer/arena_upload.rs:372"),
+    "create.settled_10k_ns_per_tick": ("lower", "ns/t", "create-adapter/src/factory.rs:1258"),
+    "create.active_500_chains_us": ("lower", "us/2t", "create-adapter/src/factory.rs:1258"),
+    "create.edit_1node_in_1k_us": ("lower", "us", "mod-offload/src/kinetic_graph.rs:122"),
+    "create.gpu_kinetic_2000_steady_ns": ("lower", "ns", "create-adapter/src/gpu_instance_arena.rs:240"),
+    "create.cpu_ber_2000_us": ("lower", "us", "create-adapter/src/gpu_instance_arena.rs:240"),
+    "create.contraption_32x256_pose_us": ("lower", "us", "create-adapter/src/gpu_instance_arena.rs:340"),
+    "create.model_dedup_ram_saved_pct": ("higher", "%", "create-adapter/src/gpu_instance_arena.rs:95"),
+    "create.asset_ram_mib": ("lower", "MiB", "create-adapter/src/gpu_instance_arena.rs:95"),
+    "create.xl_client_p99_ms": ("lower", "ms", "client-gpu/src/renderer/frame.rs:1"),
 }
 
 
@@ -519,6 +528,108 @@ def probe_perf_hotspots(
         return bool(rows), rows, rel_bin
 
 
+def probe_create_xl(
+    explicit_bin: str | None = None,
+) -> tuple[bool, dict[str, float | None], list[dict[str, str]], str]:
+    """Run deterministic Create XL Comfort Benchmark (`create_bench`) and parse all real metrics."""
+    candidates: list[Path] = []
+    if explicit_bin:
+        candidates.append(Path(explicit_bin))
+    else:
+        for rel in (
+            "target/profiling/create_bench",
+            "target/release/create_bench",
+            "target/dev-iter/create_bench",
+            "target/debug/create_bench",
+        ):
+            candidates.append(ROOT / rel)
+
+    bench_bin = next((p for p in candidates if p.exists() and os.access(p, os.X_OK)), None)
+    if bench_bin is None:
+        return (
+            False,
+            {
+                "create.settled_10k_ns_per_tick": None,
+                "create.active_500_chains_us": None,
+                "create.edit_1node_in_1k_us": None,
+                "create.gpu_kinetic_2000_steady_ns": None,
+                "create.cpu_ber_2000_us": None,
+                "create.contraption_32x256_pose_us": None,
+                "create.model_dedup_ram_saved_pct": None,
+                "create.asset_ram_mib": None,
+                "create.xl_client_p99_ms": None,
+            },
+            [{
+                "file_line": "create-adapter/src/bin/create_bench.rs:1",
+                "metric": "create.settled_10k_ns_per_tick",
+                "note": "create_bench binary missing; build via `bash tools/cargo_memsafe.sh build --profile profiling -p create-adapter --bin create_bench`",
+            }],
+            "missing",
+        )
+
+    proc = subprocess.run(
+        [str(bench_bin)],
+        cwd=ROOT,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        timeout=60,
+    )
+    out = proc.stdout or ""
+    rel_bin = str(bench_bin.relative_to(ROOT)) if bench_bin.is_relative_to(ROOT) else str(bench_bin)
+    if proc.returncode != 0:
+        tail = (out.splitlines() or ["create_bench failed"])[-1][:85]
+        return (
+            False,
+            {"create.xl_client_p99_ms": None},
+            [{"file_line": "create-adapter/src/bin/create_bench.rs:1", "metric": "create.bench", "note": tail}],
+            rel_bin,
+        )
+
+    kv: dict[str, float] = {}
+    for m in re.finditer(r"([a-zA-Z0-9_]+)=([0-9]+(?:\.[0-9]+)?)", out):
+        try:
+            kv[m.group(1)] = float(m.group(2))
+        except ValueError:
+            pass
+
+    metrics: dict[str, float | None] = {
+        "create.settled_10k_ns_per_tick": kv.get("settled_10k_ns_per_tick"),
+        "create.active_500_chains_us": kv.get("active_500_chains_us_per_2tick_cycle"),
+        "create.edit_1node_in_1k_us": kv.get("edit_1node_in_1k_us"),
+        "create.gpu_kinetic_2000_steady_ns": kv.get("gpu_kinetic_2000_steady_ns"),
+        "create.cpu_ber_2000_us": kv.get("cpu_ber_2000_us"),
+        "create.contraption_32x256_pose_us": kv.get("contraption_32x256_pose_us"),
+        "create.model_dedup_ram_saved_pct": kv.get("model_dedup_ram_saved_pct"),
+        "create.asset_ram_mib": kv.get("asset_ram_mib"),
+        "create.xl_client_p99_ms": None,  # Honestly UNMEASURED until live GPU Create scene
+    }
+    issues: list[dict[str, str]] = []
+    if metrics["create.edit_1node_in_1k_us"] is not None and metrics["create.edit_1node_in_1k_us"] > 500.0:
+        issues.append({
+            "file_line": "create-adapter/src/factory.rs:1258",
+            "metric": "create.edit_1node_in_1k_us",
+            "note": f"1-node edit in 1k crowded region took {metrics['create.edit_1node_in_1k_us']:.1f}us (>500us budget)",
+        })
+    issues.append({
+        "file_line": "client-gpu/src/renderer/frame.rs:1",
+        "metric": "create.xl_client_p99_ms",
+        "note": "Live client-gpu Create XL viewport p99 remains UNMEASURED (CPU+arena bench measured)",
+    })
+    ok = all(
+        metrics[k] is not None
+        for k in (
+            "create.settled_10k_ns_per_tick",
+            "create.active_500_chains_us",
+            "create.edit_1node_in_1k_us",
+            "create.gpu_kinetic_2000_steady_ns",
+            "create.contraption_32x256_pose_us",
+            "create.model_dedup_ram_saved_pct",
+        )
+    )
+    return ok, metrics, issues, rel_bin
+
+
 def format_perf_lab_compact(
     snap: dict[str, Any],
     cmp: dict[str, Any],
@@ -654,15 +765,12 @@ def run_perf_lab_cli(args: Any) -> int:
         bottlenecks.extend(g_issues)
 
     if want_create:
-        metrics["create.xl_mspt_p99_ms"] = None
-        metrics["create.xl_client_p99_ms"] = None
-        metrics["create.asset_ram_mib"] = None
-        metrics["create.startup_ms"] = None
-        bottlenecks.append({
-            "file_line": "create-adapter/src/contraption_adapter.rs:36",
-            "metric": "create.xl_mspt_p99_ms",
-            "note": "Create XL deterministic factory benchmark harness pending Phase 4 (honestly UNMEASURED)",
-        })
+        cr_ok, cr_metrics, cr_issues, cr_bin = probe_create_xl(getattr(args, "bin", None))
+        ok &= cr_ok
+        metrics.update(cr_metrics)
+        bottlenecks.extend(cr_issues)
+        if server_bin == "n/a":
+            server_bin = cr_bin
 
     chunk_stages = build_chunk_stage_matrix(metrics, raw_stages)
     snap: dict[str, Any] = {
@@ -680,8 +788,11 @@ def run_perf_lab_cli(args: Any) -> int:
 
     base_arg = getattr(args, "baseline", None)
     mode_latest_path = BASELINES_DIR / f"perf_latest_{mode}.json"
+    mode_base_path = BASELINES_DIR / f"perf_baseline_{mode}.json"
     prev_path = Path(base_arg) if base_arg else (
-        mode_latest_path if mode_latest_path.exists() else PERF_BASELINE_PATH
+        mode_latest_path
+        if mode_latest_path.exists()
+        else (mode_base_path if mode_base_path.exists() else PERF_BASELINE_PATH)
     )
     prev_snap: dict[str, Any] | None = None
     if prev_path.exists():
@@ -714,7 +825,12 @@ def run_perf_lab_cli(args: Any) -> int:
     mode_latest_path.write_text(json.dumps(snap, indent=2), encoding="utf-8")
     if mode in ("snapshot", "chunk-stages"):
         PERF_LATEST_PATH.write_text(json.dumps(snap, indent=2), encoding="utf-8")
-    if save_baseline or not PERF_BASELINE_PATH.exists():
+    if save_baseline:
+        if mode == "snapshot":
+            PERF_BASELINE_PATH.write_text(json.dumps(snap, indent=2), encoding="utf-8")
+        else:
+            mode_base_path.write_text(json.dumps(snap, indent=2), encoding="utf-8")
+    elif mode == "snapshot" and not PERF_BASELINE_PATH.exists():
         PERF_BASELINE_PATH.write_text(json.dumps(snap, indent=2), encoding="utf-8")
 
     if as_json:

@@ -142,6 +142,7 @@ def collect_ledger_snapshot() -> dict[str, Any]:
     rp_rep = _read_json(Path("/data/tmp/megu-render-parity-report.json"))
     m2_receipt = _read_json(Path("/data/m2/unified-full-proof/receipt-unified-pass.json"))
     perf_base = _read_json(PERF_BASELINE_PATH)
+    perf_create = _read_json(BASELINES_DIR / "perf_latest_create.json") or _read_json(BASELINES_DIR / "perf_baseline_create.json")
     perf_ratchet = _read_json(ROOT / "tools" / "perf_baselines.json")
     gate_p3_rep = _read_json(BASELINES_DIR / "gate_p3_latest.json")
     gates_rep = _read_json(BASELINES_DIR / "gates_latest.json")
@@ -390,6 +391,32 @@ def collect_ledger_snapshot() -> dict[str, Any]:
     )
 
     # 7. Create domain
+    cr_m = (perf_create.get("metrics") if isinstance(perf_create, dict) else None) or {}
+    cr_settled = cr_m.get("create.settled_10k_ns_per_tick")
+    cr_edit = cr_m.get("create.edit_1node_in_1k_us")
+    cr_gpu_steady = cr_m.get("create.gpu_kinetic_2000_steady_ns")
+    cr_contraption = cr_m.get("create.contraption_32x256_pose_us")
+    cr_dedup = cr_m.get("create.model_dedup_ram_saved_pct")
+    cr_all_measured = all(v is not None for v in (cr_settled, cr_edit, cr_gpu_steady, cr_contraption, cr_dedup))
+    if cr_all_measured:
+        cr_ok = (
+            float(cr_settled) < 1000.0
+            and float(cr_edit) < 500.0
+            and float(cr_gpu_steady) < 1000.0
+            and float(cr_contraption) < 50.0
+            and float(cr_dedup) >= 90.0
+        )
+        cr_t1 = "MATCH" if cr_ok else "DIFF"
+        cr_note = (
+            f"Create XL bench PASS: settled10k={float(cr_settled):.1f}ns/t, edit1in1k={float(cr_edit):.1f}us, "
+            f"gpuSteady2k={float(cr_gpu_steady):.1f}ns, contraption32x256={float(cr_contraption):.2f}us, "
+            f"dedupSaved={float(cr_dedup):.1f}%; live GPU/E2E (T2/T3) still UNKNOWN"
+            if cr_ok
+            else f"Create XL bench exceeded comfort budget (edit1in1k={cr_edit}, dedup={cr_dedup})"
+        )
+    else:
+        cr_t1 = "UNKNOWN"
+        cr_note = "Create differential correctness (kinetic/contraption/logistics) and XL factory comfort benchmark are UNKNOWN"
     items.append(
         _entry(
             "create.kinetics_contraptions_logistics_ui",
@@ -397,12 +424,14 @@ def collect_ledger_snapshot() -> dict[str, Any]:
             "Create kinetic graph, contraption sub-arena, belt/fluid logistics, lazy models & XL comfort",
             {
                 "T0_STATIC": "MATCH" if (ROOT / "create-adapter/src/lib.rs").exists() else "UNKNOWN",
-                "T1_SEMANTIC": "UNKNOWN",
+                "T1_SEMANTIC": cr_t1,
                 "T2_PIXEL_BYTE": "UNKNOWN",
                 "T3_LIVE_E2E": "UNKNOWN",
             },
-            _find_line("create-adapter/src/contraption_adapter.rs", r"pub "),
-            "Create differential correctness (kinetic/contraption/logistics) and XL factory comfort benchmark are UNKNOWN",
+            _find_line("create-adapter/src/gpu_instance_arena.rs", r"pub struct AnalyticalKineticInstanceArena")
+            if (ROOT / "create-adapter/src/gpu_instance_arena.rs").exists()
+            else _find_line("create-adapter/src/contraption_adapter.rs", r"pub "),
+            cr_note,
             priority=1,
         )
     )
