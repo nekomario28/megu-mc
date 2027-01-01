@@ -289,6 +289,46 @@ def compare_mod_traces(
         record("sec:generic_no_mod_hardcodes", "mod_isolation_sec", VERDICT_MATCH)
 
     # ------------------------------------------------------------------
+    # 8. mod_substrate_connect: ModSpineHost + BlockCapabilityBus + mod-offload
+    # ------------------------------------------------------------------
+    sub_checks: list[dict[str, Any]] = probe.get("mod_substrate_connect", [])
+    if not sub_checks:
+        record("substrate:suite", "mod_substrate_connect", VERDICT_UNKNOWN, "not_probed")
+    for chk in sub_checks:
+        lid = f"substrate:{chk['id']}"
+        if not bool(chk.get("ok")):
+            cat = str(chk.get("failure_category") or "substrate_autobind_bug")
+            record(lid, "mod_substrate_connect", VERDICT_DIFF, str(chk.get("detail", "")))
+            findings.append(
+                ModFinding(
+                    "mod_substrate_connect", lid, cat, f"substrate.{chk['id']}",
+                    chk.get("expected"), chk.get("actual"), str(chk.get("detail", "")),
+                )
+            )
+        else:
+            record(lid, "mod_substrate_connect", VERDICT_MATCH)
+
+    # ------------------------------------------------------------------
+    # 9. mod_hybrid_tiering: Per-Mod Hybrid Lane assignment & unique ownership
+    # ------------------------------------------------------------------
+    hy_checks: list[dict[str, Any]] = probe.get("mod_hybrid_tiering", [])
+    if not hy_checks:
+        record("hybrid:suite", "mod_hybrid_tiering", VERDICT_UNKNOWN, "not_probed")
+    for chk in hy_checks:
+        lid = f"hybrid:{chk['id']}"
+        if not bool(chk.get("ok")):
+            cat = str(chk.get("failure_category") or "hybrid_tier_bug")
+            record(lid, "mod_hybrid_tiering", VERDICT_DIFF, str(chk.get("detail", "")))
+            findings.append(
+                ModFinding(
+                    "mod_hybrid_tiering", lid, cat, f"hybrid.{chk['id']}",
+                    chk.get("expected"), chk.get("actual"), str(chk.get("detail", "")),
+                )
+            )
+        else:
+            record(lid, "mod_hybrid_tiering", VERDICT_MATCH)
+
+    # ------------------------------------------------------------------
     # Rollup by dimension, 4-tier ledger compatibility, and clusters
     # ------------------------------------------------------------------
     by_dim: dict[str, dict[str, int]] = defaultdict(lambda: {"total": 0, "match": 0, "diff": 0, "unknown": 0})
@@ -315,9 +355,9 @@ def compare_mod_traces(
 
     tiers = {
         "T0_STATIC": VERDICT_DIFF if hc_violations else VERDICT_MATCH,
-        "T1_SEMANTIC": _dim_verdict(("loader_meta", "mod_data_gameplay", "mod_wire_sync", "mod_isolation_sec")),
+        "T1_SEMANTIC": _dim_verdict(("loader_meta", "mod_data_gameplay", "mod_wire_sync", "mod_isolation_sec", "mod_hybrid_tiering")),
         "T2_PIXEL_BYTE": _dim_verdict(("mod_assets_2d", "mod_models_3d", "mod_btable_3d")),
-        "T3_LIVE_E2E": _dim_verdict(("mod_btable_3d", "mod_wire_sync")),
+        "T3_LIVE_E2E": _dim_verdict(("mod_btable_3d", "mod_wire_sync", "mod_substrate_connect", "mod_hybrid_tiering")),
     }
 
     clusters_map: dict[str, list[ModFinding]] = defaultdict(list)

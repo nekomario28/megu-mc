@@ -12,7 +12,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use megu_client::protocol::{DecodedChunk, DecodedLightData, DecodedSection, DimensionMeta};
-use megu_client::world::{BlockTable, WorldState};
+use megu_client::world::{BiomeTintKind, BlockTable, WorldState};
 use megu_client_gpu::live_session::{
     compute_live_mod_sync_diff, live_mod_sync_root_hash, LiveModSyncEntry,
 };
@@ -21,11 +21,24 @@ use megu_client_gpu::vanilla_jar::{load_mod_jar_layers, vanilla_jar_texture_laye
 use megu_client_mesh::atlas::AtlasBuilder;
 use megu_client_mesh::vanilla_block_models::VanillaBlockModelCatalog;
 use megu_client_mesh::{
-    mesh_section, ALL_FACES, Block, Direction, FLUID_TINTED, Light, OPAQUE, Section, WATERLOGGED,
+    mesh_section, ALL_FACES, Block, Direction, FLUID_TINTED, Light, OPAQUE, SAME_STATE_CULL,
+    Section, TINTED, TRANSLUCENT, WATERLOGGED,
 };
+use megu_core::coords::{BlockPos, DimIndex, SectionKey};
 use megu_core::json::{parse_json, JsonValue};
 use megu_kernel::{LightEdit, LightEngine, LightFact, LightKind};
+use megu_proto::mod_wire::{
+    decode_mrs1_frame, encode_mrs1_frame_v3, Mrs1BlockStateEntry, Mrs1Registry, Mrs1VisualFacts,
+    MRS1_FLAG_SAME_STATE_CULL, MRS1_LAYER_CUTOUT, MRS1_LAYER_CUTOUT_MIPPED, MRS1_LAYER_TRANSLUCENT,
+    MRS1_OCC_HAS_COLLISION, MRS1_TINT_FOLIAGE, MRS1_TINT_NONE,
+};
 use mod_adapter_core::auto_adapter::{auto_adapt_jar, extract_mod_data, AutoAdaptOptions};
+use mod_adapter_core::capability_bus::{
+    BlockCoord, FaceDirection, SimpleEnergyBuffer, SimpleFluidTank, SimpleSlotInventory,
+};
+use mod_adapter_core::hard_mod_primitives::{
+    classify_mod_compat_by_signals, EngineCompatDisposition, ModCompatSignals,
+};
 use mod_adapter_core::mod_sync::{
     decode_sync_manifest, encode_sync_manifest, validate_download_url, ModSyncEntry, SyncManifest,
     SyncPolicy,
@@ -34,6 +47,11 @@ use mod_adapter_core::neoforge_wire::{
     decode_frozen_registry_payload, encode_frozen_registry_payload,
     frozen_registry_snapshot_from_entries,
 };
+use mod_adapter_core::substrate_connector::{
+    plan_hybrid_mod_lanes, HybridModDescriptor, HybridModLane, UniversalModSubstrate,
+};
+use mod_offload::kernel_router::UniversalKernelKind;
+use mod_offload::recipe_processor::Stack;
 
 fn j_esc(s: &str, out: &mut String) {
     out.push('"');
@@ -633,6 +651,88 @@ fn main() {
         &format!("vanilla={vanilla_hits} foreign_is_none={foreign_misses}"),
         "Missing foreign mod texture synth_alpha:block/stone must never silently fall back to bare Vanilla block/stone",
     );
+
+    // MRS1 v3 lossless roundtrip + translucent/tinted/partial-slab/foliage-tint BlockTable E2E
+    let sid_amber: u32 = 1_000_050;
+    let sid_tinted: u32 = 1_000_051;
+    let sid_slab: u32 = 1_000_052;
+    let sid_leaves: u32 = 1_000_053;
+    let mrs3_reg = Mrs1Registry {
+        base_block_state_id: 1_000_050,
+        base_item_id: 50_000,
+        block_states: vec![
+            Mrs1BlockStateEntry { state_id: sid_amber, block_id: "synth_alpha:amber_glass".into(), properties: vec![] },
+            Mrs1BlockStateEntry { state_id: sid_tinted, block_id: "synth_alpha:dark_tinted_glass".into(), properties: vec![] },
+            Mrs1BlockStateEntry { state_id: sid_slab, block_id: "synth_alpha:ruby_slab".into(), properties: vec![("type".into(), "bottom".into())] },
+            Mrs1BlockStateEntry { state_id: sid_leaves, block_id: "synth_alpha:maple_leaves".into(), properties: vec![] },
+        ],
+        items: BTreeMap::from([(50_000, "synth_alpha:ruby_ingot".into())]),
+    };
+    let mrs3_fb = [0u8, 15u8, 0u8, 1u8];
+    let mrs3_vf = [
+        Mrs1VisualFacts { visual_flags: MRS1_LAYER_TRANSLUCENT | MRS1_FLAG_SAME_STATE_CULL, occlusion_mask: MRS1_OCC_HAS_COLLISION, tint_lane: MRS1_TINT_NONE },
+        Mrs1VisualFacts { visual_flags: MRS1_LAYER_TRANSLUCENT | MRS1_FLAG_SAME_STATE_CULL, occlusion_mask: MRS1_OCC_HAS_COLLISION, tint_lane: MRS1_TINT_NONE },
+        Mrs1VisualFacts { visual_flags: MRS1_LAYER_CUTOUT_MIPPED, occlusion_mask: 0x01 | MRS1_OCC_HAS_COLLISION, tint_lane: MRS1_TINT_NONE },
+        Mrs1VisualFacts { visual_flags: MRS1_LAYER_CUTOUT, occlusion_mask: MRS1_OCC_HAS_COLLISION, tint_lane: MRS1_TINT_FOLIAGE },
+    ];
+    let mrs3_wire_ok = encode_mrs1_frame_v3(&mrs3_reg, &mrs3_fb, &mrs3_vf)
+        .and_then(|bytes| decode_mrs1_frame(&bytes))
+        .is_ok_and(|dec| {
+            dec.version == 3
+                && dec.facts_bytes == mrs3_fb
+                && dec.visual_facts == mrs3_vf
+                && {
+                    let rows: Vec<_> = dec
+                        .block_states
+                        .iter()
+                        .zip(&dec.facts_bytes)
+                        .zip(&dec.visual_facts)
+                        .map(|((e, &fb), &vf)| (e.state_id, e.block_id.clone(), fb, vf.visual_flags, vf.occlusion_mask, vf.tint_lane))
+                        .collect();
+                    bt2.install_dynamic_mod_states_v3(&rows) == 4
+                }
+        });
+    let amber_b = bt2.mesh_block(sid_amber);
+    let tinted_b = bt2.mesh_block(sid_tinted);
+    let tinted_lf = bt2.dynamic_light_fact(sid_tinted);
+    let mut sec_tinted = Section::filled(Block::AIR, lit);
+    sec_tinted.set(8, 8, 8, stone_blk, lit);
+    sec_tinted.set(9, 8, 8, tinted_b, lit);
+    let tinted_keeps_face = has_east_face_at(&mesh_section(&sec_tinted.view()), 8, 8, 8);
+    check_entry(
+        &mut out,
+        &mut bt_first,
+        "mrs1_v3_translucent_and_tinted_no_black_hole",
+        mrs3_wire_ok
+            && (amber_b.flags & (TRANSLUCENT | SAME_STATE_CULL)) == (TRANSLUCENT | SAME_STATE_CULL)
+            && (tinted_b.flags & TRANSLUCENT) != 0
+            && (tinted_b.occlusion & ALL_FACES) == 0
+            && tinted_keeps_face
+            && tinted_lf.is_some_and(|lf| lf.opacity == 15),
+        "mrs1_v3_translucent_bug",
+        "v3_wire && TRANSLUCENT && no_black_hole && opacity=15",
+        &format!("wire={mrs3_wire_ok} amber=0x{:x} tinted=0x{:x} keeps={tinted_keeps_face}", amber_b.flags, tinted_b.flags),
+        "MRS1 v3 preserves translucent/tinted_glass (opacity=15 without black-hole neighbor culling)",
+    );
+
+    let slab_b = bt2.mesh_block(sid_slab);
+    let leaves_b = bt2.mesh_block(sid_leaves);
+    let leaves_tint = bt2.biome_tint_kind(sid_leaves);
+    check_entry(
+        &mut out,
+        &mut bt_first,
+        "mrs1_v3_partial_slab_and_foliage_tint",
+        mrs3_wire_ok
+            && (slab_b.flags & OPAQUE) == 0
+            && (slab_b.occlusion & ALL_FACES) == 0x01
+            && (leaves_b.flags & TINTED) != 0
+            && (leaves_b.occlusion & ALL_FACES) == 0
+            && leaves_tint == Some(BiomeTintKind::Foliage),
+        "mrs1_v3_partial_or_tint_bug",
+        "slab_occ=0x01 && leaves_tint=Foliage",
+        &format!("slab_occ=0x{:x} leaves_flags=0x{:x} tint={leaves_tint:?}", slab_b.occlusion, leaves_b.flags),
+        "MRS1 v3 preserves partial-face slab occlusion (DOWN only) and mod foliage biome tint",
+    );
     out.push(']');
 
     // ------------------------------------------------------------------
@@ -835,6 +935,182 @@ fn main() {
         "rejected_by_both",
         &format!("layer_rej={corrupt_layer_rejected} adapt_rej={corrupt_adapt_rejected}"),
         "Corrupt non-ZIP JAR is rejected cleanly by both asset loader and auto-adapter without panic",
+    );
+    out.push(']');
+
+    // ------------------------------------------------------------------
+    // 8. mod_substrate_connect: UniversalModSubstrate (ModSpineHost +
+    //    BlockCapabilityBus + mod_offload RecipeProcessor + signal compat)
+    // ------------------------------------------------------------------
+    out.push_str(",\"mod_substrate_connect\":[");
+    let mut sb_first = true;
+    let mut substrate = UniversalModSubstrate::new();
+    let watch_sec = SectionKey::from_block_pos(DimIndex::OVERWORLD, 2, 64, 3);
+    let bind_ok = if let Ok(ref bundle) = alpha_data {
+        let rep = substrate.bind_mod_bundle("synth_alpha", bundle, Some(watch_sec));
+        let has_kernels = rep.kernels.contains(&UniversalKernelKind::DueProcessMachine)
+            && rep.kernels.contains(&UniversalKernelKind::ConservationTransfer);
+        substrate.notify_block_changed(DimIndex::OVERWORLD, BlockPos::new(2, 64, 3));
+        let wakes = substrate.drain_wakes_for("synth_alpha").len();
+        let machine_events = rep
+            .machine_id
+            .and_then(|mid| {
+                let first_in = bundle.recipes.first()?.recipe.inputs.first()?;
+                substrate
+                    .insert_and_run_machine(
+                        mid,
+                        Stack {
+                            resource: first_in.resource,
+                            amount: first_in.amount.max(1),
+                        },
+                        1000,
+                    )
+                    .ok()
+            })
+            .map(|evs| evs.len())
+            .unwrap_or(0);
+        has_kernels && wakes == 1 && machine_events >= 1
+    } else {
+        false
+    };
+    check_entry(
+        &mut out,
+        &mut sb_first,
+        "unknown_mod_auto_binds_spine_and_offload_kernel",
+        bind_ok,
+        "substrate_autobind_bug",
+        "kernels && o1_wakeup && due_event_recipe",
+        &bind_ok.to_string(),
+        "Unknown mod JAR auto-binds to mod_offload DueProcessMachine + O(1) ModSpineHost wakeup",
+    );
+
+    // Cross-mod atomic Item (with Data Components) + Fluid + Energy transfer via BlockCapabilityBus
+    let pos_a = BlockCoord::new("minecraft:overworld", 10, 64, 10);
+    let pos_b = BlockCoord::new("minecraft:overworld", 11, 64, 10);
+    let mut inv_a = SimpleSlotInventory::new(1, 64);
+    inv_a.set_slot(
+        0,
+        Some(UniversalModSubstrate::probe_component_item_stack(
+            "synth_alpha:ruby_ingot",
+            8,
+            vec![0xDE, 0xAD, 0xBE, 0xEF],
+        )),
+    );
+    substrate.register_item_endpoint(pos_a.clone(), Box::new(inv_a));
+    substrate.register_item_endpoint(pos_b.clone(), Box::new(SimpleSlotInventory::new(1, 64)));
+    let moved_items = substrate.transfer_item_between(
+        &pos_a,
+        Some(FaceDirection::East),
+        &pos_b,
+        Some(FaceDirection::West),
+        8,
+    );
+    let mut tank_a = SimpleFluidTank::new(4000);
+    tank_a.set_fluid(Some(UniversalModSubstrate::probe_fluid_stack("synth_alpha:liquid_ruby", 1000)));
+    substrate.register_fluid_endpoint(pos_a.clone(), Box::new(tank_a));
+    substrate.register_fluid_endpoint(pos_b.clone(), Box::new(SimpleFluidTank::new(4000)));
+    let moved_mb = substrate.transfer_fluid_between(&pos_a, None, &pos_b, None, 750);
+    let mut bat_a = SimpleEnergyBuffer::new(10_000);
+    bat_a.set_stored(4000);
+    substrate.register_energy_endpoint(pos_a.clone(), Box::new(bat_a));
+    substrate.register_energy_endpoint(pos_b.clone(), Box::new(SimpleEnergyBuffer::new(10_000)));
+    let moved_fe = substrate.transfer_energy_between(&pos_a, None, &pos_b, None, 1500);
+    check_entry(
+        &mut out,
+        &mut sb_first,
+        "cross_mod_capability_bus_item_fluid_energy",
+        moved_items == 8 && moved_mb == 750 && moved_fe == 1500,
+        "substrate_cross_mod_transfer_bug",
+        "items=8 mb=750 fe=1500",
+        &format!("items={moved_items} mb={moved_mb} fe={moved_fe}"),
+        "Cross-mod atomic Item+Fluid+Energy transfers between unknown mods succeed via BlockCapabilityBus",
+    );
+
+    let sig_render = classify_mod_compat_by_signals(&ModCompatSignals {
+        render_engine_dominant: true,
+        ..Default::default()
+    });
+    let sig_logistics = classify_mod_compat_by_signals(&ModCompatSignals {
+        logistics_network_machine: true,
+        ..Default::default()
+    });
+    let sig_generic = classify_mod_compat_by_signals(&ModCompatSignals::default());
+    let sig_ok = matches!(sig_render, EngineCompatDisposition::NativeAccelerated { .. })
+        && matches!(sig_logistics, EngineCompatDisposition::NativeGameplayPrimitive { .. })
+        && sig_generic == EngineCompatDisposition::StandardModAdapter;
+    check_entry(
+        &mut out,
+        &mut sb_first,
+        "signal_driven_compat_classifier_zero_mod_names",
+        sig_ok,
+        "substrate_signal_classifier_bug",
+        "NativeAccelerated && NativeGameplayPrimitive && StandardModAdapter",
+        &sig_ok.to_string(),
+        "Behavioral signal classifier routes unknown mods without relying on hardcoded mod IDs",
+    );
+    out.push(']');
+
+    // ------------------------------------------------------------------
+    // 9. mod_hybrid_tiering: Per-Mod Hybrid Lane assignment & unique ownership
+    // ------------------------------------------------------------------
+    out.push_str(",\"mod_hybrid_tiering\":[");
+    let mut hy_first = true;
+    let mixed_pack = vec![
+        HybridModDescriptor {
+            mod_id: "synth_perf_mod".into(),
+            superseded_by_native: true,
+            native_substrate_eligible: false,
+            wasm_liftable: false,
+            requires_jvm: true,
+        },
+        HybridModDescriptor {
+            mod_id: "synth_alpha".into(),
+            superseded_by_native: false,
+            native_substrate_eligible: true,
+            wasm_liftable: false,
+            requires_jvm: false,
+        },
+        HybridModDescriptor {
+            mod_id: "synth_lifted_wasm".into(),
+            superseded_by_native: false,
+            native_substrate_eligible: false,
+            wasm_liftable: true,
+            requires_jvm: false,
+        },
+        HybridModDescriptor {
+            mod_id: "synth_jvm_complex".into(),
+            superseded_by_native: false,
+            native_substrate_eligible: false,
+            wasm_liftable: false,
+            requires_jvm: true,
+        },
+        // Duplicate entry must never cause double execution
+        HybridModDescriptor {
+            mod_id: "synth_alpha".into(),
+            superseded_by_native: false,
+            native_substrate_eligible: false,
+            wasm_liftable: false,
+            requires_jvm: true,
+        },
+    ];
+    let lanes = plan_hybrid_mod_lanes(&mixed_pack, true, true);
+    let lanes_no_jvm = plan_hybrid_mod_lanes(&mixed_pack, false, true);
+    let hybrid_ok = lanes.len() == 4
+        && lanes.get("synth_perf_mod") == Some(&HybridModLane::SupersededNative)
+        && lanes.get("synth_alpha") == Some(&HybridModLane::NativeSubstrate)
+        && lanes.get("synth_lifted_wasm") == Some(&HybridModLane::WasmZeroJvm)
+        && lanes.get("synth_jvm_complex") == Some(&HybridModLane::JvmIsolated)
+        && lanes_no_jvm.get("synth_jvm_complex") == Some(&HybridModLane::Unsupported)
+        && lanes_no_jvm.get("synth_alpha") == Some(&HybridModLane::NativeSubstrate);
+    check_entry(
+        &mut out,
+        &mut hy_first,
+        "per_mod_hybrid_lane_assignment_unique_ownership",
+        hybrid_ok,
+        "hybrid_tier_bug",
+        "4_unique_lanes_fastest_safe",
+        &format!("len={} ok={hybrid_ok}", lanes.len()),
+        "Mixed pack assigns each mod to fastest safe lane (Superseded/Native/WASM/JVM) with zero double-exec",
     );
     out.push(']');
 

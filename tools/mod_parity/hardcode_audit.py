@@ -51,10 +51,12 @@ MOD_ID_RE = re.compile(r'"(' + "|".join(FAMOUS_MOD_IDS) + r')"')
 # Generic pipeline files that MUST NOT branch on hardcoded third-party mod names.
 STRICT_GENERIC_FILES = [
     "mod-adapter-core/src/mod_router.rs",
+    "mod-adapter-core/src/substrate_connector.rs",
     "mod-adapter-core/src/data_loader.rs",
     "mod-adapter-core/src/mod_sync.rs",
     "mod-adapter-core/src/neoforge_wire.rs",
     "mod-adapter-core/src/dep_resolver.rs",
+    "proto/src/mod_wire.rs",
     "client-app/src/world.rs",
     "client-port/src/vanilla_block_models.rs",
     "client-port/src/model_baker.rs",
