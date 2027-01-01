@@ -65,7 +65,23 @@ METRIC_SPECS: dict[str, tuple[str, str, str]] = {
     "create.contraption_32x256_pose_us": ("lower", "us", "create-adapter/src/gpu_instance_arena.rs:340"),
     "create.model_dedup_ram_saved_pct": ("higher", "%", "create-adapter/src/gpu_instance_arena.rs:95"),
     "create.asset_ram_mib": ("lower", "MiB", "create-adapter/src/gpu_instance_arena.rs:95"),
-    "create.xl_client_p99_ms": ("lower", "ms", "client-gpu/src/renderer/frame.rs:1"),
+    "create.xl_client_p50_ms": ("lower", "ms", "client-gpu/tests/live_gpu_t2_promotion_tests.rs:437"),
+    "create.xl_client_p95_ms": ("lower", "ms", "client-gpu/tests/live_gpu_t2_promotion_tests.rs:437"),
+    "create.xl_client_p99_ms": ("lower", "ms", "client-gpu/tests/live_gpu_t2_promotion_tests.rs:437"),
+    "gpu.live_frame_p50_ms": ("lower", "ms", "client-gpu/tests/live_gpu_t2_promotion_tests.rs:348"),
+    "gpu.live_frame_p95_ms": ("lower", "ms", "client-gpu/tests/live_gpu_t2_promotion_tests.rs:348"),
+    "gpu.live_frame_p99_ms": ("lower", "ms", "client-gpu/tests/live_gpu_t2_promotion_tests.rs:348"),
+    "lod.seam_sky_leaks": ("lower", "px", "client-gpu/tests/live_gpu_t2_promotion_tests.rs:348"),
+    "lod.mutant_leaks": ("higher", "px", "client-gpu/tests/live_gpu_t2_promotion_tests.rs:348"),
+    "create.gpu_steady_cpu_uploads": ("lower", "ups", "client-gpu/src/live_session/kinetic.rs:970"),
+    "create.gpu_rotated_px": ("higher", "px", "client-gpu/src/subworld_render.rs:4005"),
+    "gui.gpu_hover_fill_pct": ("higher", "%", "client-gpu/tests/live_gpu_t2_promotion_tests.rs:556"),
+    "gui.gpu_neighbor_spill": ("lower", "px", "client-gpu/tests/live_gpu_t2_promotion_tests.rs:556"),
+    "gui.gpu_cjk_dark_px": ("higher", "px", "client-gpu/tests/live_gpu_t2_promotion_tests.rs:556"),
+    "chunk.c2_c4_vanilla_ms_per_chk": ("lower", "ms/chk", "src/persistence/delta_save.rs:212"),
+    "chunk.c3_mdw1_ms_per_chk": ("lower", "ms/chk", "src/persistence/delta_save.rs:54"),
+    "chunk.c4_mgp2_ms_per_chk": ("lower", "ms/chk", "src/net/mgp2_protocol.rs:314"),
+    "chunk.c4_mgp2_wire_saved_pct": ("higher", "%", "src/net/mgp2_protocol.rs:314"),
 }
 
 
@@ -166,14 +182,14 @@ def _pick_server_bin(explicit: str | None) -> Path | None:
     if explicit:
         p = Path(explicit)
         return p if p.exists() else None
-    # Prefer release/fast binaries in repo target/ first for realistic chunk benchmarks
-    for rel_cand in ("target/release/megu", "target/fast/megu"):
-        p = ROOT / rel_cand
-        if p.exists():
-            return p
+    # Pick the newest optimized binary in repo target/ so stale builds never shadow fresh profiling/release builds.
+    opt_cands = [ROOT / rel for rel in ("target/profiling/megu", "target/release/megu", "target/fast/megu")]
+    existing = [p for p in opt_cands if p.exists()]
+    if existing:
+        return max(existing, key=lambda p: p.stat().st_mtime)
     env = cargo_env()
     tdir = Path(env["CARGO_TARGET_DIR"])
-    for prof in ("release", "fast", "dev-fast", "debug"):
+    for prof in ("profiling", "release", "fast", "dev-fast", "debug"):
         cand = tdir / prof / "megu"
         if cand.exists():
             return cand
@@ -384,14 +400,32 @@ def build_chunk_stage_matrix(metrics: dict[str, float | None], raw_stages: dict[
     c0_cps = metrics.get("chunk.c0_h_chk_per_s")
     c1_hcps = metrics.get("chunk.c1_h_chk_per_s")
     c1_lcps = metrics.get("chunk.c1_l_chk_per_s")
+    wave_a2_p = RUNS_DIR / "wave-a2" / "wave_a2_stages.json"
+    a2_m: dict[str, Any] = {}
+    if wave_a2_p.is_file():
+        try:
+            a2_m = (json.loads(wave_a2_p.read_text(encoding="utf-8")).get("metrics") or {})
+        except (OSError, json.JSONDecodeError):
+            a2_m = {}
+    c2_ms = a2_m.get("c2_c4_vanilla_ms_per_chk")
+    c3_ms = a2_m.get("c3_mdw1_ms_per_chk")
+    c4_mgp2_ms = a2_m.get("c4_mgp2_ms_per_chk")
+    wire_saved = a2_m.get("wire_saved_pct")
+    gpu_p = RUNS_DIR / "live-gpu-t2" / "live_gpu_full_lod.json"
+    gpu_p99 = None
+    if gpu_p.is_file():
+        try:
+            gpu_p99 = (json.loads(gpu_p.read_text(encoding="utf-8")).get("metrics") or {}).get("gpu_live_frame_p99_ms")
+        except (OSError, json.JSONDecodeError):
+            gpu_p99 = None
     return [
         {"tier": "C0-H", "stages": f"Terrain-only ({c0_cps or 0:.0f} chk/s)", "value_ms": c0_ms, "status": "MEASURED" if c0_ms is not None else "UNMEASURED", "file_line": "worldgen/src/worldgen.rs:7766"},
         {"tier": "C1-H", "stages": f"Full WG {c1_hcps or 0:.0f} chk/s sha={sha[:8]}", "value_ms": c1_h_ms, "status": "MEASURED" if c1_h_ms is not None else "UNMEASURED", "file_line": "worldgen/src/worldgen.rs:5572"},
         {"tier": "C1-L", "stages": f"2c-portable {c1_lcps or 0:.0f} chk/s (cols={metrics.get('chunk.c1_l_cols_ms') or 0:.0f}ms)", "value_ms": c1_l_ms, "status": "MEASURED" if c1_l_ms is not None else "UNMEASURED", "file_line": "worldgen/src/worldgen.rs:5572"},
-        {"tier": "C2", "stages": "C1 + Sky/Block Light", "value_ms": None, "status": "UNMEASURED", "file_line": "client-kernel/src/light.rs:8"},
-        {"tier": "C3", "stages": "C2 + Persist (Anvil/MDW1)", "value_ms": None, "status": "UNMEASURED", "file_line": "state-store/src/delta_world.rs:62"},
-        {"tier": "C4-L", "stages": "2c-portable initial stream deliver", "value_ms": c4_ms, "status": "MEASURED" if c4_ms is not None else "UNMEASURED", "file_line": "server-net/src/lib.rs:1"},
-        {"tier": "C5/6", "stages": "Client Mesh+GPU / Live Viewer", "value_ms": None, "status": "UNMEASURED", "file_line": "client-gpu/src/renderer/arena_upload.rs:372"},
+        {"tier": "C2", "stages": "Light + Vanilla 767 section encode", "value_ms": c2_ms, "status": "MEASURED" if c2_ms is not None else "UNMEASURED", "file_line": "src/persistence/delta_save.rs:212"},
+        {"tier": "C3", "stages": "MDW1 0B unmodified delta save", "value_ms": c3_ms, "status": "MEASURED" if c3_ms is not None else "UNMEASURED", "file_line": "src/persistence/delta_save.rs:54"},
+        {"tier": "C4-L", "stages": f"2c stream / MGP2 CKH1 (-{wire_saved or 0:.1f}%B)", "value_ms": c4_ms if c4_ms is not None else c4_mgp2_ms, "status": "MEASURED" if (c4_ms is not None or c4_mgp2_ms is not None) else "UNMEASURED", "file_line": "src/net/mgp2_protocol.rs:314"},
+        {"tier": "C5/6", "stages": "Live Vulkan 1280x720 Full+LoD p99", "value_ms": gpu_p99, "status": "MEASURED" if gpu_p99 is not None else "UNMEASURED", "file_line": "client-gpu/tests/live_gpu_t2_promotion_tests.rs:348"},
     ]
 
 
@@ -593,6 +627,16 @@ def probe_create_xl(
         except ValueError:
             pass
 
+    live_gpu_create_p = RUNS_DIR / "live-gpu-t2" / "live_gpu_create_xl.json"
+    live_p99 = None
+    if live_gpu_create_p.is_file():
+        try:
+            lg = json.loads(live_gpu_create_p.read_text(encoding="utf-8"))
+            if lg.get("pass") is True:
+                live_p99 = (lg.get("metrics") or {}).get("create_xl_client_p99_ms")
+        except (OSError, json.JSONDecodeError):
+            live_p99 = None
+
     metrics: dict[str, float | None] = {
         "create.settled_10k_ns_per_tick": kv.get("settled_10k_ns_per_tick"),
         "create.active_500_chains_us": kv.get("active_500_chains_us_per_2tick_cycle"),
@@ -602,7 +646,7 @@ def probe_create_xl(
         "create.contraption_32x256_pose_us": kv.get("contraption_32x256_pose_us"),
         "create.model_dedup_ram_saved_pct": kv.get("model_dedup_ram_saved_pct"),
         "create.asset_ram_mib": kv.get("asset_ram_mib"),
-        "create.xl_client_p99_ms": None,  # Honestly UNMEASURED until live GPU Create scene
+        "create.xl_client_p99_ms": round(float(live_p99), 3) if live_p99 is not None else None,
     }
     issues: list[dict[str, str]] = []
     if metrics["create.edit_1node_in_1k_us"] is not None and metrics["create.edit_1node_in_1k_us"] > 500.0:
@@ -611,11 +655,12 @@ def probe_create_xl(
             "metric": "create.edit_1node_in_1k_us",
             "note": f"1-node edit in 1k crowded region took {metrics['create.edit_1node_in_1k_us']:.1f}us (>500us budget)",
         })
-    issues.append({
-        "file_line": "client-gpu/src/renderer/frame.rs:1",
-        "metric": "create.xl_client_p99_ms",
-        "note": "Live client-gpu Create XL viewport p99 remains UNMEASURED (CPU+arena bench measured)",
-    })
+    if metrics["create.xl_client_p99_ms"] is None:
+        issues.append({
+            "file_line": "client-gpu/tests/live_gpu_t2_promotion_tests.rs:437",
+            "metric": "create.xl_client_p99_ms",
+            "note": "Run `./tools/megu perf-lab --live-gpu` to capture live Vulkan Create XL p99",
+        })
     ok = all(
         metrics[k] is not None
         for k in (
@@ -628,6 +673,92 @@ def probe_create_xl(
         )
     )
     return ok, metrics, issues, rel_bin
+
+
+def probe_live_gpu_t2() -> tuple[bool, dict[str, float | None], list[dict[str, str]], str]:
+    """Run real hardware Vulkan live-GPU T2 test suite and collect pixel + 1280x720 p50/p95/p99 metrics."""
+    rep_dir = RUNS_DIR / "live-gpu-t2"
+    rep_dir.mkdir(parents=True, exist_ok=True)
+    env = cargo_env()
+    env["MEGU_LIVE_GPU_REPORT_DIR"] = str(rep_dir)
+    proc = subprocess.run(
+        [
+            "bash",
+            "tools/cargo_memsafe.sh",
+            "test",
+            "--profile",
+            "profiling",
+            "--offline",
+            "-p",
+            "megu-client-gpu",
+            "--test",
+            "live_gpu_t2_promotion_tests",
+            "--",
+            "--nocapture",
+            "--test-threads=1",
+        ],
+        cwd=ROOT,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        timeout=240,
+    )
+    if proc.returncode != 0:
+        tail = " | ".join((proc.stdout or "").splitlines()[-3:])[:110]
+        return (
+            False,
+            {"gpu.live_frame_p99_ms": None, "create.xl_client_p99_ms": None},
+            [{"file_line": "client-gpu/tests/live_gpu_t2_promotion_tests.rs:1", "metric": "gpu.live_frame_p99_ms", "note": f"rc={proc.returncode}: {tail}"}],
+            "live_gpu_t2_promotion_tests",
+        )
+
+    def _load(name: str) -> dict[str, Any]:
+        p = rep_dir / f"{name}.json"
+        if not p.is_file():
+            return {}
+        try:
+            return json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return {}
+
+    lod = _load("live_gpu_full_lod")
+    cr = _load("live_gpu_create_xl")
+    ui = _load("live_gpu_ui_hover_cjk")
+    lm = lod.get("metrics") or {}
+    cm = cr.get("metrics") or {}
+    um = ui.get("metrics") or {}
+    adapter = str(lod.get("adapter") or cr.get("adapter") or "vulkan")
+    metrics: dict[str, float | None] = {
+        "gpu.live_frame_p50_ms": lm.get("gpu_live_frame_p50_ms"),
+        "gpu.live_frame_p95_ms": lm.get("gpu_live_frame_p95_ms"),
+        "gpu.live_frame_p99_ms": lm.get("gpu_live_frame_p99_ms"),
+        "lod.seam_sky_leaks": lm.get("seam_sky_leaks"),
+        "lod.mutant_leaks": lm.get("mutant_leaks"),
+        "create.xl_client_p50_ms": cm.get("create_xl_client_p50_ms"),
+        "create.xl_client_p95_ms": cm.get("create_xl_client_p95_ms"),
+        "create.xl_client_p99_ms": cm.get("create_xl_client_p99_ms"),
+        "create.gpu_steady_cpu_uploads": cm.get("steady_cpu_uploads"),
+        "create.gpu_rotated_px": cm.get("rotated_px"),
+        "gui.gpu_hover_fill_pct": um.get("interior_fill_pct"),
+        "gui.gpu_neighbor_spill": um.get("neighbor_spill"),
+        "gui.gpu_cjk_dark_px": um.get("cjk_dark_px"),
+    }
+    issues: list[dict[str, str]] = []
+    ok = (
+        lod.get("pass") is True
+        and cr.get("pass") is True
+        and ui.get("pass") is True
+        and metrics["gpu.live_frame_p99_ms"] is not None
+        and metrics["create.xl_client_p99_ms"] is not None
+    )
+    if not ok:
+        issues.append({
+            "file_line": "client-gpu/tests/live_gpu_t2_promotion_tests.rs:1",
+            "metric": "gpu.live_frame_p99_ms",
+            "note": "One or more live-GPU T2 JSON reports missing or failed",
+        })
+    return ok, metrics, issues, adapter[:48]
 
 
 def format_perf_lab_compact(
@@ -712,14 +843,17 @@ def run_perf_lab_cli(args: Any) -> int:
         return 1 if (strict and cmp["counts"]["REGRESS"] > 0) else 0
 
     want_gpu = bool(getattr(args, "gpu_frame", False))
+    want_live_gpu = bool(getattr(args, "live_gpu", False))
     want_chunks = bool(getattr(args, "chunk_stages", False))
     want_create = bool(getattr(args, "create", False))
     want_hotspot = getattr(args, "hotspot", None)
-    want_snapshot = bool(getattr(args, "snapshot", False)) or not (want_gpu or want_chunks or want_create or want_hotspot)
+    want_snapshot = bool(getattr(args, "snapshot", False)) or not (want_gpu or want_live_gpu or want_chunks or want_create or want_hotspot)
 
     mode = "snapshot"
     if want_hotspot:
         mode = "hotspot"
+    elif want_live_gpu and not want_snapshot:
+        mode = "live-gpu"
     elif want_chunks and not want_snapshot:
         mode = "chunk-stages"
     elif want_gpu and not want_snapshot:
@@ -763,6 +897,14 @@ def run_perf_lab_cli(args: Any) -> int:
         g_metrics, g_issues = probe_gpu_frame_structure()
         metrics.update(g_metrics)
         bottlenecks.extend(g_issues)
+
+    if want_live_gpu:
+        lg_ok, lg_metrics, lg_issues, lg_adapter = probe_live_gpu_t2()
+        ok &= lg_ok
+        metrics.update(lg_metrics)
+        bottlenecks.extend(lg_issues)
+        if server_bin == "n/a":
+            server_bin = lg_adapter
 
     if want_create:
         cr_ok, cr_metrics, cr_issues, cr_bin = probe_create_xl(getattr(args, "bin", None))

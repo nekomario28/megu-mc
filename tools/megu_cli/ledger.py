@@ -147,6 +147,10 @@ def collect_ledger_snapshot() -> dict[str, Any]:
     gate_p3_rep = _read_json(BASELINES_DIR / "gate_p3_latest.json")
     gates_rep = _read_json(BASELINES_DIR / "gates_latest.json")
     gates_map = gates_rep.get("gates", {}) if isinstance(gates_rep, dict) else {}
+    lg_full_lod = _read_json(RUNS_DIR / "live-gpu-t2" / "live_gpu_full_lod.json")
+    lg_create_xl = _read_json(RUNS_DIR / "live-gpu-t2" / "live_gpu_create_xl.json")
+    lg_ui_cjk = _read_json(RUNS_DIR / "live-gpu-t2" / "live_gpu_ui_hover_cjk.json")
+    wave_a2_rep = _read_json(RUNS_DIR / "wave-a2" / "wave_a2_stages.json")
 
     items: list[dict[str, Any]] = []
 
@@ -177,6 +181,14 @@ def collect_ledger_snapshot() -> dict[str, Any]:
             priority=1,
         )
     )
+    lg_ui_m = (lg_ui_cjk.get("metrics") if isinstance(lg_ui_cjk, dict) else None) or {}
+    gui_live_t2_ok = (
+        isinstance(lg_ui_cjk, dict)
+        and lg_ui_cjk.get("pass") is True
+        and float(lg_ui_m.get("interior_fill_pct", 0.0)) >= 80.0
+        and float(lg_ui_m.get("neighbor_spill", 1.0)) == 0.0
+        and float(lg_ui_m.get("cjk_dark_px", 0.0)) >= 40.0
+    )
     items.append(
         _entry(
             "gui.live_gpu_ui_and_side_effects",
@@ -185,11 +197,17 @@ def collect_ledger_snapshot() -> dict[str, Any]:
             {
                 "T0_STATIC": "MATCH" if (ROOT / "client-ui/src/lib.rs").exists() else "UNKNOWN",
                 "T1_SEMANTIC": gui_t1,
-                "T2_PIXEL_BYTE": "UNKNOWN",
+                "T2_PIXEL_BYTE": "MATCH" if gui_live_t2_ok else "UNKNOWN",
                 "T3_LIVE_E2E": "UNKNOWN",
             },
-            _find_line("client-gpu/src/renderer/ui_upload.rs", r"fn "),
-            "T2/T3 live client-gpu UI framebuffer pixel diff and deterministic input/sound/cursor/clipboard replay not yet verified",
+            _find_line("client-gpu/tests/live_gpu_t2_promotion_tests.rs", r"fn live_gpu_ui_hover_fill_and_cjk_pixels")
+            if gui_live_t2_ok
+            else _find_line("client-gpu/src/renderer/ui_upload.rs", r"fn "),
+            (
+                f"Real GPU UI T2 PASS ({lg_ui_cjk.get('adapter')}): 16x16 hoverFill={float(lg_ui_m['interior_fill_pct']):.1f}%, spill=0, cjkPx={int(lg_ui_m['cjk_dark_px'])}; live E2E audio/cursor/clipboard replay (T3) still UNKNOWN"
+                if gui_live_t2_ok
+                else "T2/T3 live client-gpu UI framebuffer pixel diff and deterministic input/sound/cursor/clipboard replay not yet verified"
+            ),
             priority=1,
         )
     )
@@ -227,6 +245,12 @@ def collect_ledger_snapshot() -> dict[str, Any]:
     )
     p1_ok = bool((gates_map.get("P1_interval_prune") or {}).get("pass"))
     p2_ok = bool((gates_map.get("P2_mdw1_0b_safety") or {}).get("pass"))
+    a2_m = (wave_a2_rep.get("metrics") if isinstance(wave_a2_rep, dict) else None) or {}
+    mdw1_prod_t2 = (
+        isinstance(wave_a2_rep, dict)
+        and wave_a2_rep.get("pass") is True
+        and int(a2_m.get("mdw1_unmodified_bytes", 1)) == 0
+    )
     items.append(
         _entry(
             "worldgen.gate_p1_interval_prune_and_p2_mdw1",
@@ -235,14 +259,20 @@ def collect_ledger_snapshot() -> dict[str, Any]:
             {
                 "T0_STATIC": "MATCH" if (p1_ok and p2_ok) else "UNKNOWN",
                 "T1_SEMANTIC": "MATCH" if (p1_ok and p2_ok) else "UNKNOWN",
-                "T2_PIXEL_BYTE": "UNKNOWN",
+                "T2_PIXEL_BYTE": "MATCH" if (p1_ok and p2_ok and mdw1_prod_t2) else "UNKNOWN",
                 "T3_LIVE_E2E": "UNKNOWN",
             },
-            _find_line("worldgen/src/worldgen.rs", r"pub fn block_density\b"),
+            _find_line("src/persistence/delta_save.rs", r"pub\(crate\) fn save_world_mdw1_in")
+            if mdw1_prod_t2
+            else _find_line("worldgen/src/worldgen.rs", r"pub fn block_density\b"),
             (
-                "Gate P1 (interval-prune soundness) + Gate P2 (MDW1 delta_world Rust tests) PASS at T1; production worldgen wiring (T2/T3) pending Phase 3"
-                if (p1_ok and p2_ok)
-                else "Pre-implementation Gate P1 (interval prune 0-diff) and Gate P2 (MDW1 0B safety) not yet proven"
+                f"Gate P1+P2 PASS + production MDW1 0B save roundtrip PASS (unmodified_bytes=0, c3={float(a2_m.get('c3_mdw1_ms_per_chk', 0.0)):.3f}ms/chk); live restart soak (T3) still UNKNOWN"
+                if (p1_ok and p2_ok and mdw1_prod_t2)
+                else (
+                    "Gate P1 (interval-prune soundness) + Gate P2 (MDW1 delta_world Rust tests) PASS at T1; production worldgen wiring (T2/T3) pending Phase 3"
+                    if (p1_ok and p2_ok)
+                    else "Pre-implementation Gate P1 (interval prune 0-diff) and Gate P2 (MDW1 0B safety) not yet proven"
+                )
             ),
             priority=1,
         )
@@ -299,6 +329,12 @@ def collect_ledger_snapshot() -> dict[str, Any]:
 
     # 5. Proto & Save domain
     p4_ok = bool((gates_map.get("P4_mgp2_negotiation_fuzz") or {}).get("pass"))
+    mgp2_e2e_ok = (
+        isinstance(wave_a2_rep, dict)
+        and wave_a2_rep.get("pass") is True
+        and float(a2_m.get("wire_saved_pct") or 0.0) >= 98.0
+        and (ROOT / "src/net/mgp2_protocol.rs").exists()
+    )
     items.append(
         _entry(
             "proto.v767_and_gate_p4_mgp2",
@@ -308,13 +344,19 @@ def collect_ledger_snapshot() -> dict[str, Any]:
                 "T0_STATIC": "MATCH" if (ROOT / "proto/src/lib.rs").exists() else "UNKNOWN",
                 "T1_SEMANTIC": "MATCH" if (ROOT / "tools/v767_total_parity_audit.py").exists() else "UNKNOWN",
                 "T2_PIXEL_BYTE": "MATCH" if p4_ok else "UNKNOWN",
-                "T3_LIVE_E2E": "UNKNOWN",
+                "T3_LIVE_E2E": "MATCH" if (p4_ok and mgp2_e2e_ok) else "UNKNOWN",
             },
-            _find_line("proto/src/mgp2_negotiation.rs", r"pub fn negotiate_mgp2") if (ROOT / "proto/src/mgp2_negotiation.rs").exists() else _find_line("specs/NEXTGEN_UNIFIED_ARCHITECTURE.md", r"Gate P4"),
+            _find_line("src/net/mgp2_protocol.rs", r"pub\(crate\) fn mgp2_hello_c2s")
+            if mgp2_e2e_ok
+            else (_find_line("proto/src/mgp2_negotiation.rs", r"pub fn negotiate_mgp2") if (ROOT / "proto/src/mgp2_negotiation.rs").exists() else _find_line("specs/NEXTGEN_UNIFIED_ARCHITECTURE.md", r"Gate P4")),
             (
-                "Protocol 767 T1 + Gate P4 (MGP2 negotiation, Vanilla 767 fallback, CKH1/WireEnvelope 512-fuzz) PASS at T2; live wire E2E (T3) pending Phase 3"
-                if p4_ok
-                else "Protocol 767 audited at T1; Gate P4 (MGP2 negotiation, Vanilla fallback, untrusted-input fuzzing) not yet proven"
+                f"Protocol 767 + Gate P4 + live TCP loopback MGP2/CKH1 E2E PASS (Vanilla767=0 extra frames, MGP2 CKH1 wire -{float(a2_m.get('wire_saved_pct', 0.0)):.2f}%)"
+                if (p4_ok and mgp2_e2e_ok)
+                else (
+                    "Protocol 767 T1 + Gate P4 (MGP2 negotiation, Vanilla 767 fallback, CKH1/WireEnvelope 512-fuzz) PASS at T2; live wire E2E (T3) pending Phase 3"
+                    if p4_ok
+                    else "Protocol 767 audited at T1; Gate P4 (MGP2 negotiation, Vanilla fallback, untrusted-input fuzzing) not yet proven"
+                )
             ),
             priority=1,
         )
@@ -336,8 +378,21 @@ def collect_ledger_snapshot() -> dict[str, Any]:
         if (gate_p3_rep and gate_p3_rep.get("pass") is True)
         else "Gate P3 8B/quad prototype pending"
     )
+    lg_lod_m = (lg_full_lod.get("metrics") if isinstance(lg_full_lod, dict) else None) or {}
+    lg_lod_t2_ok = (
+        isinstance(lg_full_lod, dict)
+        and lg_full_lod.get("pass") is True
+        and float(lg_lod_m.get("seam_sky_leaks", 1.0)) == 0.0
+        and float(lg_lod_m.get("seam_black_px", 1.0)) == 0.0
+        and float(lg_lod_m.get("mutant_leaks", 0.0)) >= 500.0
+        and float(lg_lod_m.get("gpu_live_frame_p99_ms", 0.0)) > 0.0
+    )
     gpu_arch_note = (
-        f"Production GPU frame path is 1-submit / 0-PollWait / 0-rebuild_records ({p3_note}); live GPU frame p95 (T2/T3) still UNKNOWN"
+        (
+            f"1-submit/0-PollWait/0-rebuild_records + real Vulkan 1280x720 ({lg_full_lod.get('adapter')}): p50={float(lg_lod_m['gpu_live_frame_p50_ms']):.3f}ms p99={float(lg_lod_m['gpu_live_frame_p99_ms']):.3f}ms; live window roam (T3) still UNKNOWN"
+            if lg_lod_t2_ok
+            else f"Production GPU frame path is 1-submit / 0-PollWait / 0-rebuild_records ({p3_note}); live GPU frame p95 (T2/T3) still UNKNOWN"
+        )
         if gpu_arch_t0 == "MATCH"
         else f"GPU frame path still has device.poll={total_polls} and queue.submit sites={total_submits}; {p3_note}"
     )
@@ -349,7 +404,7 @@ def collect_ledger_snapshot() -> dict[str, Any]:
             {
                 "T0_STATIC": gpu_arch_t0,
                 "T1_SEMANTIC": p3_t1,
-                "T2_PIXEL_BYTE": "UNKNOWN",
+                "T2_PIXEL_BYTE": "MATCH" if (gpu_arch_t0 == "MATCH" and lg_lod_t2_ok) else "UNKNOWN",
                 "T3_LIVE_E2E": "UNKNOWN",
             },
             gpu_arch_loc,
@@ -381,11 +436,17 @@ def collect_ledger_snapshot() -> dict[str, Any]:
             {
                 "T0_STATIC": "MATCH" if (ROOT / "client-gpu/src/renderer/lod_and_maps.rs").exists() else "UNKNOWN",
                 "T1_SEMANTIC": rp_t1,
-                "T2_PIXEL_BYTE": "UNKNOWN",
+                "T2_PIXEL_BYTE": "MATCH" if lg_lod_t2_ok else "UNKNOWN",
                 "T3_LIVE_E2E": "UNKNOWN",
             },
-            _find_line("client-gpu/src/renderer/lod_and_maps.rs", r"fn "),
-            f"{rp_note}; live GPU pixel raycast & Full/LoD seam differential proof (T2/T3) still UNKNOWN",
+            _find_line("client-gpu/tests/live_gpu_t2_promotion_tests.rs", r"fn live_gpu_full_lod_boundary_zero_blackhole_and_p99")
+            if lg_lod_t2_ok
+            else _find_line("client-gpu/src/renderer/lod_and_maps.rs", r"fn "),
+            (
+                f"{rp_note} + real Vulkan Full/LoD seam T2 PASS (leaks=0, black=0, mutantLeaks={int(lg_lod_m['mutant_leaks'])}); live server-stream LoD roam (T3) still UNKNOWN"
+                if lg_lod_t2_ok
+                else f"{rp_note}; live GPU pixel raycast & Full/LoD seam differential proof (T2/T3) still UNKNOWN"
+            ),
             priority=1,
         )
     )
@@ -398,6 +459,15 @@ def collect_ledger_snapshot() -> dict[str, Any]:
     cr_contraption = cr_m.get("create.contraption_32x256_pose_us")
     cr_dedup = cr_m.get("create.model_dedup_ram_saved_pct")
     cr_all_measured = all(v is not None for v in (cr_settled, cr_edit, cr_gpu_steady, cr_contraption, cr_dedup))
+    lg_cr_m = (lg_create_xl.get("metrics") if isinstance(lg_create_xl, dict) else None) or {}
+    cr_t2_ok = (
+        isinstance(lg_create_xl, dict)
+        and lg_create_xl.get("pass") is True
+        and float(lg_cr_m.get("instances", 0.0)) >= 2000.0
+        and float(lg_cr_m.get("steady_cpu_uploads", 1.0)) == 0.0
+        and float(lg_cr_m.get("rotated_px", 0.0)) >= 500.0
+        and 0.0 < float(lg_cr_m.get("create_xl_client_p99_ms", 999.0)) < 8.0
+    )
     if cr_all_measured:
         cr_ok = (
             float(cr_settled) < 1000.0
@@ -407,10 +477,13 @@ def collect_ledger_snapshot() -> dict[str, Any]:
             and float(cr_dedup) >= 90.0
         )
         cr_t1 = "MATCH" if cr_ok else "DIFF"
+        cr_gpu_suffix = (
+            f" + live Vulkan 2000-inst T2 PASS (uploads=0, rotPx={int(lg_cr_m['rotated_px'])}, p99={float(lg_cr_m['create_xl_client_p99_ms']):.3f}ms); live MP E2E (T3) UNKNOWN"
+            if cr_t2_ok
+            else "; live GPU/E2E (T2/T3) still UNKNOWN"
+        )
         cr_note = (
-            f"Create XL bench PASS: settled10k={float(cr_settled):.1f}ns/t, edit1in1k={float(cr_edit):.1f}us, "
-            f"gpuSteady2k={float(cr_gpu_steady):.1f}ns, contraption32x256={float(cr_contraption):.2f}us, "
-            f"dedupSaved={float(cr_dedup):.1f}%; live GPU/E2E (T2/T3) still UNKNOWN"
+            f"Create XL PASS: settled10k={float(cr_settled):.1f}ns/t, edit1in1k={float(cr_edit):.1f}us, dedup={float(cr_dedup):.1f}%{cr_gpu_suffix}"
             if cr_ok
             else f"Create XL bench exceeded comfort budget (edit1in1k={cr_edit}, dedup={cr_dedup})"
         )
@@ -425,12 +498,16 @@ def collect_ledger_snapshot() -> dict[str, Any]:
             {
                 "T0_STATIC": "MATCH" if (ROOT / "create-adapter/src/lib.rs").exists() else "UNKNOWN",
                 "T1_SEMANTIC": cr_t1,
-                "T2_PIXEL_BYTE": "UNKNOWN",
+                "T2_PIXEL_BYTE": "MATCH" if cr_t2_ok else "UNKNOWN",
                 "T3_LIVE_E2E": "UNKNOWN",
             },
-            _find_line("create-adapter/src/gpu_instance_arena.rs", r"pub struct AnalyticalKineticInstanceArena")
-            if (ROOT / "create-adapter/src/gpu_instance_arena.rs").exists()
-            else _find_line("create-adapter/src/contraption_adapter.rs", r"pub "),
+            _find_line("client-gpu/tests/live_gpu_t2_promotion_tests.rs", r"fn live_gpu_create_xl_analytical_instancing_and_p99")
+            if cr_t2_ok
+            else (
+                _find_line("create-adapter/src/gpu_instance_arena.rs", r"pub struct AnalyticalKineticInstanceArena")
+                if (ROOT / "create-adapter/src/gpu_instance_arena.rs").exists()
+                else _find_line("create-adapter/src/contraption_adapter.rs", r"pub ")
+            ),
             cr_note,
             priority=1,
         )
@@ -438,6 +515,7 @@ def collect_ledger_snapshot() -> dict[str, Any]:
 
     # 8. Perf domain
     has_perf_baseline = perf_base is not None
+    perf_t2_ok = has_perf_baseline and lg_lod_t2_ok and cr_t2_ok and mdw1_prod_t2
     items.append(
         _entry(
             "perf.tier_l_and_h_chunk_gpu_create_baselines",
@@ -446,14 +524,20 @@ def collect_ledger_snapshot() -> dict[str, Any]:
             {
                 "T0_STATIC": "MATCH" if perf_ratchet is not None else "UNKNOWN",
                 "T1_SEMANTIC": "MATCH" if has_perf_baseline else "UNKNOWN",
-                "T2_PIXEL_BYTE": "UNKNOWN",
+                "T2_PIXEL_BYTE": "MATCH" if perf_t2_ok else "UNKNOWN",
                 "T3_LIVE_E2E": "UNKNOWN",
             },
-            _find_line("tools/megu_cli/perf.py", r"def run_perf"),
+            _find_line("tools/megu_cli/perf_lab.py", r"def probe_live_gpu_t2")
+            if perf_t2_ok
+            else _find_line("tools/megu_cli/perf.py", r"def run_perf"),
             (
-                "Initial perf-lab baseline recorded; 7,000 chunk/s & 5,000fps & Create XL targets remain unproven hypotheses"
-                if has_perf_baseline
-                else "No perf-lab baseline captured yet in .megu-index/baselines/perf_baseline.json"
+                f"C0-C4 + live Vulkan Full/LoD ({float(lg_lod_m['gpu_live_frame_p99_ms']):.3f}ms p99) + Create XL ({float(lg_cr_m['create_xl_client_p99_ms']):.3f}ms p99) measured; 7k chk/s & live MP soak (T3) remain unproven"
+                if perf_t2_ok
+                else (
+                    "Initial perf-lab baseline recorded; 7,000 chunk/s & 5,000fps & Create XL targets remain unproven hypotheses"
+                    if has_perf_baseline
+                    else "No perf-lab baseline captured yet in .megu-index/baselines/perf_baseline.json"
+                )
             ),
             priority=1,
         )

@@ -254,6 +254,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pl.add_argument("--chunk-stages", action="store_true", help="Show canonical C0-C6 chunk pipeline matrix")
     p_pl.add_argument("--dump-n", type=int, default=8, help="With --chunk-stages: NxN chunk dump window (default 8 = 64ch, 16 = 256ch)")
     p_pl.add_argument("--gpu-frame", action="store_true", help="Audit GPU frame path submit/poll/cull/patch blockers")
+    p_pl.add_argument("--live-gpu", action="store_true", help="Run real Vulkan live-GPU T2 pixel + 1280x720 p50/p95/p99 benchmark suite")
     p_pl.add_argument("--create", action="store_true", help="Report Create factory benchmark status")
     p_pl.add_argument("--hotspot", choices=["tier-l", "tier-h"], default=None, help="Run Linux perf --sort=symbol Top-16 CPU hotspot profiler on profiling binary (<=25 lines)")
     p_pl.add_argument("--ab", nargs=2, metavar=("A_JSON", "B_JSON"), default=None, help="Compare two saved perf JSON snapshots with 4%% noise floor")
