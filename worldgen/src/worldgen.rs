@@ -5057,7 +5057,7 @@ pub fn terrain_share(round: u64) -> Option<std::sync::Arc<TerrainShare>> {
 // depend on this one.
 
 /// Number of M3 counters. Keep `M3_NAMES` (in `worldgen_test_support`) in step with the indices below.
-pub const M3_N: usize = 46;
+pub const M3_N: usize = 43;
 
 // M1 - chunk starts, column builds and beardifier resolutions, owner against worker.
 pub const M3_CHUNK_STARTS_OWNER: usize = 0;
@@ -5109,14 +5109,6 @@ pub const M3_FEATURE_N: usize = 40;
 // found divergent (finished on the one-lane path).
 pub const M3_DF4_VEC: usize = 41;
 pub const M3_DF4_BAIL: usize = 42;
-// M7 - `cell_sign` resolution split (specs/stage-fusion D3 go/no-go). The existing classifier
-// already bounds a noise cell's sign from a cheaper interp node; these count how often it lands
-// on a decided sign versus a mixed cell that must evaluate the full density per block. A high
-// decided ratio means a deeper analytic bound has little left to skip; a high mixed ratio means
-// D3 has headroom. Populated only on the `4x8x4` cell path with the beard disjoint.
-pub const M3_CELL_SOLID: usize = 43;
-pub const M3_CELL_AIR: usize = 44;
-pub const M3_CELL_MIXED: usize = 45;
 
 
 
@@ -5386,12 +5378,6 @@ pub fn m3_report() -> String {
         "[m3] M6 df4 vec={} bail={}\n",
         g(M3_DF4_VEC),
         g(M3_DF4_BAIL)
-    ));
-    s.push_str(&format!(
-        "[m3] M7 cell_sign solid={} air={} mixed={}\n",
-        g(M3_CELL_SOLID),
-        g(M3_CELL_AIR),
-        g(M3_CELL_MIXED)
     ));
     s.push_str(&format!(
         "[m3] M5 cols={:.1}ms/{} beard={:.1}ms/{} fill={:.1}ms/{} aquifer_cells={} surface_cells={} carver={:.1}ms/{} feature={:.1}ms/{}\n",
@@ -15491,12 +15477,8 @@ impl Gen {
                                 let idx = (yi_rel << 4) | (zi << 2) | xi;
                                 if all_pos {
                                     cell_sign[idx] = 1;
-                                    m3_inc(M3_CELL_SOLID);
                                 } else if all_le0 {
                                     cell_sign[idx] = 2;
-                                    m3_inc(M3_CELL_AIR);
-                                } else {
-                                    m3_inc(M3_CELL_MIXED);
                                 }
                             }
                         }
@@ -34931,9 +34913,6 @@ pub mod worldgen_test_support {
         "m5_feature_n",
         "m6_df4_vec",
         "m6_df4_bail",
-        "m7_cell_solid",
-        "m7_cell_air",
-        "m7_cell_mixed",
     ];
 
     /// The counters that are durations rather than counts. Everything else counts deterministic

@@ -247,10 +247,20 @@ Section {
 命令数は 37.2G instructions / 1,024ch（チャンクあたり 3,630 万命令）で、ここを削るのが
 IPC 改善（せいぜい 30%）より効く。
 
-### 5.3 残す計測
+### 5.3 計測は一時的だった（再現手順）
 
-`M7`（`m7_cell_solid` / `m7_cell_air` / `m7_cell_mixed`）は残す。将来 `fill` の高速化を
-主張するときに、「決定済みセルの割合が 48% から動いていない」ことを機械的に確認できる。
+`m7_cell_solid` / `m7_cell_air` / `m7_cell_mixed` の 3 カウンタは、D3 の可否を決める
+ためだけに一時的に追加し、**測定後に撤去した**。`worldgen/src/worldgen.rs` は
+`file_size` ラチェットの grandfathered 対象（上限 35,037 行）で、13 行の追加が上限を
+超えたため。AGENTS.md の「巨大ファイルを育てず、先に分割する」に従う。
+
+再測定するときは同じ 3 箇所に足す:
+
+1. `M3_N` を 46 にし、`M3_CELL_SOLID/AIR/MIXED = 43/44/45` を定義
+2. `M3_NAMES` に 3 件追加
+3. `base_section_rows_arc` の `cell_sign[idx] = 1 / = 2` の直後と `else` で `m3_inc`
+
+測定値（1,024ch, `GEN_JOBS=16`）は §5.1 の表が正本。
 
 ---
 
