@@ -111,23 +111,36 @@ pub struct DynamicBlockState {
     pub name: String,
     pub opacity: u8,
     pub luminance: u8,
+    pub visual_flags: u8,
+    pub occlusion_mask: u8,
+    pub tint_lane: u8,
 }
 
 impl DynamicBlockState {
     fn from_facts_byte(name: String, facts_byte: u8) -> Self {
+        let opacity = facts_byte & 0x0f;
+        let wl = state_property(name.as_str(), "waterlogged") == Some("true");
+        let opaque_full = opacity >= 15 && !wl;
         Self {
             name,
-            opacity: facts_byte & 0x0f,
+            opacity,
             luminance: facts_byte >> 4,
+            visual_flags: if opaque_full { 0 } else { 1 | if wl { 1 << 2 } else { 0 } },
+            occlusion_mask: if opaque_full { ALL_FACES | (1 << 6) | (1 << 7) } else { 1 << 7 },
+            tint_lane: 0,
         }
     }
 
+    fn from_v3(name: String, facts_byte: u8, visual_flags: u8, occlusion_mask: u8, tint_lane: u8) -> Self {
+        Self { name, opacity: facts_byte & 0x0f, luminance: facts_byte >> 4, visual_flags, occlusion_mask, tint_lane }
+    }
+
     fn light_fact(&self) -> LightFact {
-        let opaque = self.opacity >= 15;
+        let solid = (self.occlusion_mask & (1 << 6)) != 0 && self.opacity >= 15;
         LightFact {
             opacity: self.opacity.min(15),
             emission: self.luminance.min(15),
-            occlusion: if opaque { [0x0f; 6] } else { [0; 6] },
+            occlusion: if solid { [0x0f; 6] } else { [0; 6] },
         }
     }
 }
@@ -1182,94 +1195,89 @@ impl BlockTable {
         })
     }
 
-    /// Install dynamic mod block states keyed by their global state id.
-    /// `facts_byte` uses the MRS1 packing `(luminance << 4) | opacity`.
-    /// Returns the number of accepted entries. The sparse representation
-    /// deliberately does not allocate dense arrays up to the dynamic id.
     pub fn install_dynamic_mod_states(&mut self, states: &[(u32, String, u8)]) -> usize {
         let mut accepted = 0;
         for &(state_id, ref name, facts_byte) in states {
-            // Vanilla rows (`0..STATE_COUNT`) are owned by the dense vanilla
-            // table and must never be overwritten by a dynamic registry frame.
-            // Every id at or above `STATE_COUNT` is mod-owned: Create-band
-            // rows start immediately at `26_684`, while generic mod rows use
-            // the sparse `1_000_000+` band. Accepting the full non-vanilla
-            // space also keeps mixed-band MRS1 frames lossless.
-            if state_id < STATE_COUNT || name.is_empty() || name.len() > 512 {
-                continue;
-            }
-            self.dynamic_states.insert(
-                state_id,
-                DynamicBlockState::from_facts_byte(name.clone(), facts_byte),
-            );
+            if state_id < STATE_COUNT || name.is_empty() || name.len() > 512 { continue; }
+            self.dynamic_states.insert(state_id, DynamicBlockState::from_facts_byte(name.clone(), facts_byte));
             accepted += 1;
         }
-        if accepted != 0 {
-            self.dynamic_state_limit = self
-                .dynamic_states
-                .keys()
-                .next_back()
-                .and_then(|&id| usize::try_from(id).ok()?.checked_add(1))
-                .unwrap_or(usize::MAX);
-        }
+        self.bump_dynamic_limit(accepted);
         accepted
     }
 
-    /// Light facts for one installed dynamic block state.
-    pub fn dynamic_light_fact(&self, state_id: u32) -> Option<LightFact> {
-        if self.dynamic_states.is_empty() || state_id < STATE_COUNT {
-            return None;
+    /// Install MRS1 v3 dynamic mod states carrying lossless `(facts_byte, visual_flags, occlusion_mask, tint_lane)`.
+    pub fn install_dynamic_mod_states_v3(&mut self, states: &[(u32, String, u8, u8, u8, u8)]) -> usize {
+        let mut accepted = 0;
+        for &(state_id, ref name, fb, vf, om, tl) in states {
+            if state_id < STATE_COUNT || name.is_empty() || name.len() > 512 { continue; }
+            self.dynamic_states.insert(state_id, DynamicBlockState::from_v3(name.clone(), fb, vf, om, tl));
+            accepted += 1;
         }
-        self.dynamic_states
-            .get(&state_id)
-            .map(DynamicBlockState::light_fact)
+        self.bump_dynamic_limit(accepted);
+        accepted
+    }
+
+    fn bump_dynamic_limit(&mut self, accepted: usize) {
+        if accepted != 0 {
+            self.dynamic_state_limit = self.dynamic_states.keys().next_back()
+                .and_then(|&id| usize::try_from(id).ok()?.checked_add(1)).unwrap_or(usize::MAX);
+        }
+    }
+
+    pub fn dynamic_light_fact(&self, state_id: u32) -> Option<LightFact> {
+        if self.dynamic_states.is_empty() || state_id < STATE_COUNT { return None; }
+        self.dynamic_states.get(&state_id).map(DynamicBlockState::light_fact)
     }
 
     pub fn mesh_block(&self, state_id: u32) -> Block {
         if !self.dynamic_states.is_empty() && state_id >= STATE_COUNT {
-            if let Some(dynamic) = self.dynamic_states.get(&state_id) {
-                let wl = state_property(dynamic.name.as_str(), "waterlogged") == Some("true");
-                if dynamic.opacity >= 15 && !wl {
-                    return Block::opaque_cube(state_id);
-                }
+            if let Some(d) = self.dynamic_states.get(&state_id) {
+                let layer = d.visual_flags & 0x03;
+                let wl = (d.visual_flags & (1 << 2)) != 0 || state_property(d.name.as_str(), "waterlogged") == Some("true");
+                let same_cull = if (d.visual_flags & (1 << 3)) != 0 { SAME_STATE_CULL } else { 0 };
+                let (tint, tint_flag) = match d.tint_lane {
+                    1 => (0x79c05a, TINTED),
+                    2 => (0x48b518, TINTED),
+                    3 => (0x3f76e4, TINTED),
+                    _ => (0, 0),
+                };
                 let (fluid_flags, fluid_tint) = if wl { (WATERLOGGED | FLUID_TINTED, 0x3f76e4) } else { (0, 0) };
+                if layer == 3 {
+                    return Block { state_id, tint, flags: TRANSLUCENT | same_cull | tint_flag | fluid_flags, occlusion: 0, fluid_kind: NO_FLUID, fluid_level: 0, fluid_tint };
+                }
+                let occ_faces = d.occlusion_mask & ALL_FACES;
+                let solid_render = (d.occlusion_mask & (1 << 6)) != 0;
+                if layer != 1 && solid_render && occ_faces == ALL_FACES && !wl {
+                    return Block { state_id, tint, flags: OPAQUE | tint_flag, occlusion: ALL_FACES, fluid_kind: NO_FLUID, fluid_level: 0, fluid_tint: 0 };
+                }
                 return Block {
-                    state_id,
-                    flags: CUTOUT | fluid_flags,
-                    occlusion: 0,
-                    fluid_kind: NO_FLUID,
-                    fluid_level: 0,
-                    tint: 0,
-                    fluid_tint,
+                    state_id, tint, flags: CUTOUT | tint_flag | fluid_flags,
+                    occlusion: if layer == 1 || wl { 0 } else { occ_faces },
+                    fluid_kind: NO_FLUID, fluid_level: 0, fluid_tint,
                 };
             }
         }
-        self.mesh_blocks
-            .get(state_id as usize)
-            .copied()
-            .unwrap_or_else(|| Block::opaque_cube(state_id))
+        self.mesh_blocks.get(state_id as usize).copied().unwrap_or_else(|| Block::opaque_cube(state_id))
     }
 
-    /// Biome tint kind for one state, `None` when the block keeps its
-    /// registry-constant colour (birch/spruce leaves, lily pad, and every
-    /// state that does not carry `TINTED`). The kind is the
-    /// `BlockColors` provider's colormap lane, from [`crate::visual_facts`]. The
-    /// builtin fallback table has no registry names, so an unnamed tinted state
-    /// resolves as grass — its `TINTED` flag comes from the same family table.
     pub fn biome_tint_kind(&self, state_id: u32) -> Option<BiomeTintKind> {
         if !self.dynamic_states.is_empty() && state_id >= STATE_COUNT {
-            if let Some(dynamic) = self.dynamic_states.get(&state_id) {
-                let base =
-                    block_state_base_name(dynamic.name.as_str()).trim_start_matches("minecraft:");
-                return match visual_facts::active().and_then(|facts| facts.tint_source(base)) {
+            if let Some(d) = self.dynamic_states.get(&state_id) {
+                match d.tint_lane {
+                    1 => return Some(BiomeTintKind::Grass),
+                    2 => return Some(BiomeTintKind::Foliage),
+                    3 => return Some(BiomeTintKind::Water),
+                    _ => {}
+                }
+                let base = block_state_base_name(d.name.as_str()).trim_start_matches("minecraft:");
+                return match visual_facts::active().and_then(|f| f.tint_source(base)) {
                     Some(TintSource::Biome(kind)) => Some(biome_kind(kind)),
                     _ => None,
                 };
             }
         }
-        if let Some(&kind) = self.biome_tint_kinds.get(state_id as usize) {
-            return kind;
-        }
+        if let Some(&kind) = self.biome_tint_kinds.get(state_id as usize) { return kind; }
         Some(BiomeTintKind::Grass)
     }
 
@@ -4825,47 +4833,40 @@ fn light_engine_for(dimension: &DimensionMeta, enabled: bool) -> Option<LightEng
 }
 
 impl WorldState {
-    /// Install dynamic mod block states (`state_id`, canonical name, packed
-    /// `(luminance << 4) | opacity` facts) into this world's sparse registry.
-    /// Existing loaded sections containing dynamic ids are re-materialized so
-    /// meshing, collision and lighting pick up the new facts immediately.
     pub fn install_dynamic_mod_registry_states(&mut self, states: &[(u32, String, u8)]) -> usize {
         let accepted = self.blocks.install_dynamic_mod_states(states);
-        if accepted == 0 {
-            return 0;
-        }
+        if accepted != 0 { self.refresh_dynamic_mod_sections(); }
+        accepted
+    }
+
+    /// Install MRS1 v3 dynamic mod states with full visual/occlusion/tint facts.
+    pub fn install_dynamic_mod_registry_states_v3(&mut self, states: &[(u32, String, u8, u8, u8, u8)]) -> usize {
+        let accepted = self.blocks.install_dynamic_mod_states_v3(states);
+        if accepted != 0 { self.refresh_dynamic_mod_sections(); }
+        accepted
+    }
+
+    fn refresh_dynamic_mod_sections(&mut self) {
         self.state_count = self.state_count.max(self.blocks.state_count());
         if self.light_engine.is_none() {
             self.light_engine = light_engine_for(&self.dimension, true);
         }
 
         let min_sy = self.dimension.min_section_y();
-        let affected: Vec<SectionCoord> = self
-            .section_dynamic_states
-            .iter()
-            .filter(|(_, overlay)| !overlay.is_empty())
-            .map(|(&coord, _)| coord)
-            .collect();
+        let affected: Vec<SectionCoord> = self.section_dynamic_states.iter()
+            .filter(|(_, overlay)| !overlay.is_empty()).map(|(&c, _)| c).collect();
         for coord in affected {
-            let Some(column) = self.columns.get(&(coord.0, coord.2)) else {
-                continue;
-            };
-            let Some(section) = column.sections.get((coord.1 - min_sy) as usize) else {
-                continue;
-            };
+            let Some(section) = self.columns.get(&(coord.0, coord.2))
+                .and_then(|c| c.sections.get((coord.1 - min_sy) as usize)) else { continue; };
             let mesh_sec = section.to_compressed_mesh_section(
-                &self.blocks,
-                self.dynamic_overlay(coord),
-                &self.biome_tint_ring(coord),
+                &self.blocks, self.dynamic_overlay(coord), &self.biome_tint_ring(coord),
             );
             self.set_section_visibility(coord, face_visibility_of(&mesh_sec.blocks), true);
             self.mesh_cache.insert_compressed(coord, mesh_sec);
         }
-        let chunks: Vec<(i32, i32)> = self.columns.keys().copied().collect();
-        for (cx, cz) in chunks {
+        for (cx, cz) in self.columns.keys().copied().collect::<Vec<_>>() {
             self.load_light_chunk(cx, cz);
         }
-        accepted
     }
 
     /// Apply live biome-registry climate updates and invalidate every loaded

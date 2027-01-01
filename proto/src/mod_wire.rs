@@ -51,6 +51,28 @@ pub const MOD_SYNC_CHANNEL: &str = "megu:mod_sync_v1";
 pub const MRS1_MAGIC: [u8; 4] = *b"MRS1";
 pub const MRS1_VERSION_V1: u16 = 1;
 pub const MRS1_VERSION_V2: u16 = 2;
+pub const MRS1_VERSION_V3: u16 = 3;
+
+/// `Mrs1VisualFacts::visual_flags` render-layer bits (bits `0..=1`).
+pub const MRS1_LAYER_SOLID: u8 = 0;
+pub const MRS1_LAYER_CUTOUT: u8 = 1;
+pub const MRS1_LAYER_CUTOUT_MIPPED: u8 = 2;
+pub const MRS1_LAYER_TRANSLUCENT: u8 = 3;
+/// `Mrs1VisualFacts::visual_flags` bit 2: state carries water (`waterlogged=true`).
+pub const MRS1_FLAG_WATERLOGGED: u8 = 1 << 2;
+/// `Mrs1VisualFacts::visual_flags` bit 3: skip face between identical states (e.g. stained glass).
+pub const MRS1_FLAG_SAME_STATE_CULL: u8 = 1 << 3;
+/// `Mrs1VisualFacts::occlusion_mask` bits `0..=5`: 6-face occlusion bitmask.
+pub const MRS1_OCC_ALL_FACES: u8 = 0x3f;
+/// `Mrs1VisualFacts::occlusion_mask` bit 6: Vanilla `BlockState.isSolidRender()`.
+pub const MRS1_OCC_SOLID_RENDER: u8 = 1 << 6;
+/// `Mrs1VisualFacts::occlusion_mask` bit 7: state has a non-empty collision shape.
+pub const MRS1_OCC_HAS_COLLISION: u8 = 1 << 7;
+/// `Mrs1VisualFacts::tint_lane` values.
+pub const MRS1_TINT_NONE: u8 = 0;
+pub const MRS1_TINT_GRASS: u8 = 1;
+pub const MRS1_TINT_FOLIAGE: u8 = 2;
+pub const MRS1_TINT_WATER: u8 = 3;
 pub const MAX_MRS1_BLOCK_STATES: usize = 65_536;
 pub const MAX_MRS1_ITEMS: usize = 65_536;
 /// Canonical producer/consumer property cap for one block state.
@@ -320,14 +342,63 @@ pub struct Mrs1Registry {
     pub items: BTreeMap<u32, String>,
 }
 
-/// Decoded registry. `facts_bytes` is parallel to `block_states`: v2 wire
-/// bytes for a v2 frame, derived bytes for v1.
+/// Per-state visual/occlusion/tint metadata carried losslessly by `MRS1` v3
+/// (and derived deterministically for legacy v1/v2 frames).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Mrs1VisualFacts {
+    /// Bits `0..=1`: render layer (`SOLID`/`CUTOUT`/`CUTOUT_MIPPED`/`TRANSLUCENT`);
+    /// bit 2: `WATERLOGGED`; bit 3: `SAME_STATE_CULL`.
+    pub visual_flags: u8,
+    /// Bits `0..=5`: 6-face occlusion bitmask; bit 6: `SOLID_RENDER`; bit 7: `HAS_COLLISION`.
+    pub occlusion_mask: u8,
+    /// Biome tint lane (`NONE`/`GRASS`/`FOLIAGE`/`WATER`).
+    pub tint_lane: u8,
+}
+
+impl Mrs1VisualFacts {
+    pub fn from_legacy(facts_byte: u8, properties: &[(String, String)]) -> Self {
+        let opacity = facts_byte & 0x0f;
+        let waterlogged = properties
+            .iter()
+            .any(|(k, v)| k == "waterlogged" && v == "true");
+        let opaque_full = opacity >= 15 && !waterlogged;
+        Self {
+            visual_flags: if opaque_full {
+                MRS1_LAYER_SOLID
+            } else {
+                MRS1_LAYER_CUTOUT | if waterlogged { MRS1_FLAG_WATERLOGGED } else { 0 }
+            },
+            occlusion_mask: if opaque_full {
+                MRS1_OCC_ALL_FACES | MRS1_OCC_SOLID_RENDER | MRS1_OCC_HAS_COLLISION
+            } else {
+                MRS1_OCC_HAS_COLLISION
+            },
+            tint_lane: MRS1_TINT_NONE,
+        }
+    }
+
+    pub fn to_bytes(self) -> [u8; 3] {
+        [self.visual_flags, self.occlusion_mask, self.tint_lane]
+    }
+
+    pub fn from_bytes(bytes: [u8; 3]) -> Self {
+        Self {
+            visual_flags: bytes[0],
+            occlusion_mask: bytes[1],
+            tint_lane: bytes[2],
+        }
+    }
+}
+
+/// Decoded registry. `facts_bytes` and `visual_facts` are parallel to
+/// `block_states`: wire bytes for v2/v3 frames, derived bytes for earlier versions.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DecodedMrs1Registry {
     pub base_block_state_id: u32,
     pub base_item_id: u32,
     pub block_states: Vec<Mrs1BlockStateEntry>,
     pub facts_bytes: Vec<u8>,
+    pub visual_facts: Vec<Mrs1VisualFacts>,
     pub items: BTreeMap<u32, String>,
     pub version: u16,
 }
@@ -442,6 +513,50 @@ pub fn encode_mrs1_frame_v2(registry: &Mrs1Registry) -> Result<Vec<u8>, String> 
     encode_mrs1_frame(registry, MRS1_VERSION_V2)
 }
 
+/// Encode one canonical `MRS1` v3 frame carrying explicit `(facts_byte, visual_facts)`
+/// per block state so modded translucent, partial-occlusion, waterlogged, and
+/// biome-tinted blocks cross the wire losslessly.
+pub fn encode_mrs1_frame_v3(
+    registry: &Mrs1Registry,
+    facts_bytes: &[u8],
+    visual_facts: &[Mrs1VisualFacts],
+) -> Result<Vec<u8>, String> {
+    validate_mrs1_registry(registry)?;
+    if facts_bytes.len() != registry.block_states.len()
+        || visual_facts.len() != registry.block_states.len()
+    {
+        return Err(err("MRS1 v3 facts/visual_facts length mismatch"));
+    }
+    let mut out = Vec::new();
+    out.extend_from_slice(&MRS1_MAGIC);
+    put_u16(&mut out, MRS1_VERSION_V3);
+    put_u32(&mut out, registry.base_block_state_id);
+    put_u32(&mut out, registry.base_item_id);
+    put_u32(&mut out, registry.block_states.len() as u32);
+    for (idx, entry) in registry.block_states.iter().enumerate() {
+        put_u32(&mut out, entry.state_id);
+        put_mrs1_string(&mut out, &entry.block_id);
+        put_u16(&mut out, entry.properties.len() as u16);
+        for (key, value) in &entry.properties {
+            put_mrs1_string(&mut out, key);
+            put_mrs1_string(&mut out, value);
+        }
+        out.push(facts_bytes[idx]);
+        out.extend_from_slice(&visual_facts[idx].to_bytes());
+    }
+    put_u32(&mut out, registry.items.len() as u32);
+    for (id, name) in &registry.items {
+        put_u32(&mut out, *id);
+        put_mrs1_string(&mut out, name);
+    }
+    if out.len() + 4 > MAX_MRS1_FRAME_BYTES {
+        return Err(err("MRS1 frame exceeds byte budget"));
+    }
+    let checksum = megu_core::hash::crc32_ieee(&out);
+    put_u32(&mut out, checksum);
+    Ok(out)
+}
+
 /// Shared bounded big-endian slice reader for `MRS1`, `MSY1`, and `MMT1` frames.
 struct FrameReader<'a> {
     bytes: &'a [u8],
@@ -548,10 +663,11 @@ pub fn decode_mrs1_frame(bytes: &[u8]) -> Result<DecodedMrs1Registry, String> {
         return Err(err("invalid MRS1 magic"));
     }
     let version = reader.u16()?;
-    if version != MRS1_VERSION_V1 && version != MRS1_VERSION_V2 {
+    if version != MRS1_VERSION_V1 && version != MRS1_VERSION_V2 && version != MRS1_VERSION_V3 {
         return Err(err("unsupported MRS1 version"));
     }
-    let has_wire_facts = version == MRS1_VERSION_V2;
+    let has_wire_facts = version >= MRS1_VERSION_V2;
+    let has_visual_facts = version == MRS1_VERSION_V3;
     let base_block_state_id = reader.u32()?;
     let base_item_id = reader.u32()?;
     let state_count = reader.u32()? as usize;
@@ -559,13 +675,14 @@ pub fn decode_mrs1_frame(bytes: &[u8]) -> Result<DecodedMrs1Registry, String> {
         return Err(err("MRS1 block state count exceeds canonical cap"));
     }
     // Each MRS1 block state consumes at least: state_id (4) + block_id len (2)
-    // + block_id (>=1) + property_count (2) + optional v2 facts byte (1).
-    let min_state_bytes = 9 + usize::from(has_wire_facts);
+    // + block_id (>=1) + property_count (2) + v2 facts (1) + v3 visual (3).
+    let min_state_bytes = 9 + usize::from(has_wire_facts) + if has_visual_facts { 3 } else { 0 };
     if state_count > reader.remaining() / min_state_bytes {
         return Err(err("MRS1 declared block state count exceeds remaining body"));
     }
     let mut block_states = Vec::with_capacity(state_count);
     let mut facts_bytes = Vec::with_capacity(state_count);
+    let mut visual_facts = Vec::with_capacity(state_count);
     let mut previous_state = None;
     for _ in 0..state_count {
         let state_id = reader.u32()?;
@@ -598,7 +715,14 @@ pub fn decode_mrs1_frame(bytes: &[u8]) -> Result<DecodedMrs1Registry, String> {
         } else {
             derive_mrs1_facts_byte(&block_id, &properties)
         };
+        let visual = if has_visual_facts {
+            let b = reader.take(3)?;
+            Mrs1VisualFacts::from_bytes([b[0], b[1], b[2]])
+        } else {
+            Mrs1VisualFacts::from_legacy(facts_byte, &properties)
+        };
         facts_bytes.push(facts_byte);
+        visual_facts.push(visual);
         block_states.push(Mrs1BlockStateEntry {
             state_id,
             block_id,
@@ -627,6 +751,7 @@ pub fn decode_mrs1_frame(bytes: &[u8]) -> Result<DecodedMrs1Registry, String> {
         base_item_id,
         block_states,
         facts_bytes,
+        visual_facts,
         items,
         version,
     })

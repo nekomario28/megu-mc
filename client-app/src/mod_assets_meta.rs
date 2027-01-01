@@ -223,9 +223,12 @@ fn icon_id(path: &str) -> Option<String> {
 pub struct ModBlockState {
     pub name: String,
     pub properties: BTreeMap<String, String>,
-    /// Packed `(luminance << 4) | opacity` lighting facts carried by MRS1 v2,
+    /// Packed `(luminance << 4) | opacity` lighting facts carried by MRS1 v2/v3,
     /// or derived through the server-compatible generic rules for MRS1 v1.
     pub facts_byte: u8,
+    /// Structured visual/occlusion/tint metadata carried by MRS1 v3 (or derived
+    /// losslessly from legacy v1/v2 frames).
+    pub visual_facts: megu_proto::mod_wire::Mrs1VisualFacts,
 }
 
 pub fn derive_block_facts_byte(block_id: &str, properties: &BTreeMap<String, String>) -> u8 {
@@ -261,19 +264,22 @@ impl ClientModRegistry {
             base_item_id,
             block_states: entries,
             facts_bytes,
+            visual_facts,
             items,
             ..
         } = decoded;
         let blocks = entries
             .into_iter()
             .zip(facts_bytes)
-            .map(|(entry, facts_byte)| {
+            .zip(visual_facts)
+            .map(|((entry, facts_byte), visual_facts)| {
                 (
                     entry.state_id,
                     ModBlockState {
                         name: entry.block_id,
                         properties: entry.properties.into_iter().collect(),
                         facts_byte,
+                        visual_facts,
                     },
                 )
             })

@@ -965,8 +965,88 @@ pub enum EngineCompatDisposition {
     StandardModAdapter,
 }
 
-/// Classify an *integration strategy* for a mod ID. This table makes no
-/// assertion about a particular mod version, loader, GPU, or runtime proof.
+/// Structural, mod-name-free signals extracted from any JAR's bytecode,
+/// manifests, and data surfaces for generic integration classification.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ModCompatSignals {
+    pub render_engine_dominant: bool,
+    pub light_engine_dominant: bool,
+    pub server_chunk_net_dominant: bool,
+    pub shaderpack_bridge: bool,
+    pub lod_stream_bridge: bool,
+    pub dynamic_lights_bridge: bool,
+    pub audio_occlusion_bridge: bool,
+    pub multiblock_cluster_machine: bool,
+    pub logistics_network_machine: bool,
+    pub waystone_teleport_network: bool,
+    pub grave_store_hook: bool,
+}
+
+/// Generic, mod-name-free integration classifier driven strictly by behavioral
+/// and structural signals rather than third-party mod IDs.
+pub fn classify_mod_compat_by_signals(signals: &ModCompatSignals) -> EngineCompatDisposition {
+    use EngineCompatDisposition::*;
+    if signals.render_engine_dominant {
+        return NativeAccelerated {
+            native_subsystem: "wgpu_render_backend",
+        };
+    }
+    if signals.light_engine_dominant {
+        return NativeAccelerated {
+            native_subsystem: "light_engine",
+        };
+    }
+    if signals.server_chunk_net_dominant {
+        return NativeAccelerated {
+            native_subsystem: "chunk_task_scheduler",
+        };
+    }
+    if signals.shaderpack_bridge {
+        return CoexistResourceBridge {
+            bridge: "shader_pipeline_bridge",
+        };
+    }
+    if signals.lod_stream_bridge {
+        return CoexistResourceBridge {
+            bridge: "lod_stream_bridge",
+        };
+    }
+    if signals.dynamic_lights_bridge {
+        return CoexistResourceBridge {
+            bridge: "dynamic_lights_bridge",
+        };
+    }
+    if signals.audio_occlusion_bridge {
+        return CoexistResourceBridge {
+            bridge: "audio_occlusion_bridge",
+        };
+    }
+    if signals.multiblock_cluster_machine {
+        return NativeGameplayPrimitive {
+            engine: "MultiBlockClusterRegistry",
+        };
+    }
+    if signals.logistics_network_machine {
+        return NativeGameplayPrimitive {
+            engine: "CollapsedLogisticsNetwork",
+        };
+    }
+    if signals.waystone_teleport_network {
+        return NativeGameplayPrimitive {
+            engine: "WaystoneNetwork",
+        };
+    }
+    if signals.grave_store_hook {
+        return NativeGameplayPrimitive {
+            engine: "GraveStore",
+        };
+    }
+    StandardModAdapter
+}
+
+/// Classify an *integration strategy* for a mod ID. Prefer
+/// [`classify_mod_compat_by_signals`] for generic behavioral routing; this
+/// legacy lookup remains for explicit catalog dispositions.
 pub fn classify_perf_or_render_mod_compat(mod_id: &str) -> EngineCompatDisposition {
     use EngineCompatDisposition::*;
     match mod_id.to_ascii_lowercase().as_str() {

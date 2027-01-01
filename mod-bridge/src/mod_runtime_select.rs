@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
-//! Pure mod-runtime selection policy (`MEGU_MOD_RUNTIME`: `auto` | `jvm` | `wasm`).
+//! Pure mod-runtime selection policy (`MEGU_MOD_RUNTIME`: `auto` | `jvm` | `wasm` | `hybrid`)
+//! and Per-Mod Hybrid Tiering planner.
 
 /// `MEGU_MOD_RUNTIME` as the operator spelled it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -7,6 +8,7 @@ pub enum ModRuntimeChoice {
     Auto,
     Jvm,
     Wasm,
+    Hybrid,
 }
 
 impl ModRuntimeChoice {
@@ -16,6 +18,7 @@ impl ModRuntimeChoice {
             Self::Auto => "auto",
             Self::Jvm => "jvm",
             Self::Wasm => "wasm",
+            Self::Hybrid => "hybrid",
         }
     }
 }
@@ -26,6 +29,10 @@ impl ModRuntimeChoice {
 pub enum ModRuntime {
     Jvm,
     Wasm,
+    /// Per-Mod Hybrid mode: native-substrate & lifted WASM mods execute without
+    /// JVM overhead while only unliftable complex mods run in an isolated JVM,
+    /// interoperating through `ModSpineHost` and `BlockCapabilityBus`.
+    Hybrid,
     None,
 }
 
@@ -34,14 +41,14 @@ impl ModRuntime {
         match self {
             Self::Jvm => "jvm",
             Self::Wasm => "wasm",
+            Self::Hybrid => "hybrid",
             Self::None => "none",
         }
     }
 }
 
-/// Parse the selector. Only the three documented spellings are accepted: a typo
-/// is a refused boot rather than a silent `auto`, because the whole point of the
-/// variable is that the operator's choice is honored.
+/// Parse the selector. Only the documented spellings are accepted: a typo is a
+/// refused boot rather than a silent `auto`.
 pub fn parse_mod_runtime_choice(raw: Option<&str>) -> Result<ModRuntimeChoice, String> {
     let Some(raw) = raw else {
         return Ok(ModRuntimeChoice::Auto);
@@ -50,8 +57,9 @@ pub fn parse_mod_runtime_choice(raw: Option<&str>) -> Result<ModRuntimeChoice, S
         "" | "auto" => Ok(ModRuntimeChoice::Auto),
         "jvm" => Ok(ModRuntimeChoice::Jvm),
         "wasm" => Ok(ModRuntimeChoice::Wasm),
+        "hybrid" => Ok(ModRuntimeChoice::Hybrid),
         other => Err(format!(
-            "MEGU_MOD_RUNTIME={other} is not a mod runtime; use auto, jvm or wasm"
+            "MEGU_MOD_RUNTIME={other} is not a mod runtime; use auto, jvm, wasm or hybrid"
         )),
     }
 }
@@ -94,6 +102,20 @@ pub fn resolve_mod_runtime(
                 Err("MEGU_MOD_RUNTIME=wasm needs a build with --features mod-suite".to_string())
             }
         }
+        ModRuntimeChoice::Hybrid => {
+            if wasm_built && java.is_some() {
+                Ok(ModRuntime::Hybrid)
+            } else if wasm_built {
+                Ok(ModRuntime::Wasm)
+            } else if java.is_some() {
+                Ok(ModRuntime::Jvm)
+            } else {
+                Err(
+                    "MEGU_MOD_RUNTIME=hybrid needs --features mod-suite and/or an armed loader classpath"
+                        .to_string(),
+                )
+            }
+        }
         ModRuntimeChoice::Auto => {
             if java.is_some() {
                 Ok(ModRuntime::Jvm)
@@ -112,6 +134,10 @@ pub fn mod_runtime_reason(runtime: ModRuntime, java: Option<&str>, wasm_built: b
         (ModRuntime::Jvm, Some(loader)) => {
             format!("{loader} classpath armed; tier-2 wasm disabled")
         }
+        (ModRuntime::Hybrid, Some(loader)) => {
+            format!("per-mod hybrid: native/wasm + isolated {loader} JVM via ModSpineHost")
+        }
+        (ModRuntime::Hybrid, None) => "per-mod hybrid: native/wasm only".to_string(),
         (ModRuntime::Wasm, Some(loader)) => {
             format!("{loader} classpath armed but overridden; JVM not booted")
         }
@@ -133,7 +159,117 @@ pub fn mod_runtime_reason(runtime: ModRuntime, java: Option<&str>, wasm_built: b
 /// what keeps them from drifting apart.
 #[cfg(feature = "mod-suite")]
 pub fn mod_runtime_wasm_owns_mods(runtime: ModRuntime) -> bool {
-    matches!(runtime, ModRuntime::Wasm)
+    matches!(runtime, ModRuntime::Wasm | ModRuntime::Hybrid)
+}
+
+/// Execution lane assigned independently to each mod in Per-Mod Hybrid Tiering.
+/// Every mod is assigned to **exactly one** lane — a JAR never executes in two
+/// runtimes simultaneously.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModExecutionLane {
+    /// Engine-replacement perf/render mod superseded by Megu native subsystems.
+    SupersededNative,
+    /// Pure data / declarative machine / `mod-offload` native parallel substrate.
+    NativeSubstrate,
+    /// Safely lifted `.class` / Mixin running in fuel-metered Zero-JVM WASM.
+    WasmZeroJvm,
+    /// Complex unliftable mod isolated inside the embedded JVM, interoperating
+    /// with Native/WASM mods through `ModSpineHost` and `BlockCapabilityBus`.
+    JvmIsolated,
+    /// Cannot execute safely in the current host configuration (reported explicitly).
+    Unsupported,
+}
+
+/// Capability facts describing one discovered mod for per-mod lane assignment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModTierInput {
+    pub mod_id: String,
+    pub superseded_by_native: bool,
+    pub native_substrate_eligible: bool,
+    pub wasm_liftable: bool,
+    pub requires_jvm: bool,
+}
+
+/// One deterministic per-mod routing decision.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModTierAssignment {
+    pub mod_id: String,
+    pub lane: ModExecutionLane,
+    pub reason: &'static str,
+}
+
+/// Complete per-mod execution plan for a mixed modpack.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PerModTierPlan {
+    pub assignments: Vec<ModTierAssignment>,
+}
+
+impl PerModTierPlan {
+    pub fn lane_of(&self, mod_id: &str) -> Option<ModExecutionLane> {
+        self.assignments
+            .iter()
+            .find(|a| a.mod_id == mod_id)
+            .map(|a| a.lane)
+    }
+
+    /// True iff every input mod appears at most once (zero double-execution).
+    pub fn has_unique_ownership(&self) -> bool {
+        let mut seen = std::collections::BTreeSet::new();
+        self.assignments.iter().all(|a| seen.insert(a.mod_id.as_str()))
+    }
+}
+
+/// Assign each mod independently to its fastest safe execution lane:
+/// `SupersededNative` > `NativeSubstrate` > `WasmZeroJvm` > `JvmIsolated`.
+pub fn plan_per_mod_hybrid_tiers(
+    mods: &[ModTierInput],
+    jvm_available: bool,
+    wasm_built: bool,
+) -> PerModTierPlan {
+    let mut assignments = Vec::with_capacity(mods.len());
+    let mut seen = std::collections::BTreeSet::new();
+    for m in mods {
+        if !seen.insert(m.mod_id.as_str()) {
+            continue;
+        }
+        let (lane, reason) = if m.superseded_by_native {
+            (
+                ModExecutionLane::SupersededNative,
+                "superseded by native megu engine subsystem",
+            )
+        } else if m.native_substrate_eligible && !m.requires_jvm && !m.wasm_liftable {
+            (
+                ModExecutionLane::NativeSubstrate,
+                "pure data/declarative substrate on mod-offload (0 JVM, 0 WASM)",
+            )
+        } else if m.wasm_liftable && !m.requires_jvm && wasm_built {
+            (
+                ModExecutionLane::WasmZeroJvm,
+                "lifted safe bytecode/mixin on zero-JVM WASM supervisor",
+            )
+        } else if m.native_substrate_eligible && !m.requires_jvm {
+            (
+                ModExecutionLane::NativeSubstrate,
+                "declarative substrate fallback without WASM runtime",
+            )
+        } else if jvm_available {
+            (
+                ModExecutionLane::JvmIsolated,
+                "isolated JVM lane bridged via ModSpineHost + BlockCapabilityBus",
+            )
+        } else {
+            (
+                ModExecutionLane::Unsupported,
+                "requires JVM lane but no loader classpath is armed",
+            )
+        };
+        assignments.push(ModTierAssignment {
+            mod_id: m.mod_id.clone(),
+            lane,
+            reason,
+        });
+    }
+    PerModTierPlan { assignments }
 }
 
 #[cfg(test)]
@@ -163,9 +299,13 @@ mod mod_runtime_select_tests {
             parse_mod_runtime_choice(Some("wasm")),
             Ok(ModRuntimeChoice::Wasm)
         );
+        assert_eq!(
+            parse_mod_runtime_choice(Some("HYBRID")),
+            Ok(ModRuntimeChoice::Hybrid)
+        );
         let error = parse_mod_runtime_choice(Some("jave")).unwrap_err();
         assert!(error.contains("jave"), "{error}");
-        assert!(error.contains("auto, jvm or wasm"), "{error}");
+        assert!(error.contains("auto, jvm, wasm or hybrid"), "{error}");
     }
 
     #[test]
@@ -244,5 +384,62 @@ mod mod_runtime_select_tests {
             mod_runtime_reason(ModRuntime::None, None, false),
             "no loader classpath and this build has no tier-2 runtime"
         );
+    }
+
+    #[test]
+    fn hybrid_tiering_routes_each_mod_to_fastest_safe_lane_with_unique_ownership() {
+        assert_eq!(
+            resolve_mod_runtime(ModRuntimeChoice::Hybrid, Some("neoforge"), true),
+            Ok(ModRuntime::Hybrid)
+        );
+        let pack = vec![
+            ModTierInput {
+                mod_id: "synth_perf".into(),
+                superseded_by_native: true,
+                native_substrate_eligible: false,
+                wasm_liftable: false,
+                requires_jvm: true,
+            },
+            ModTierInput {
+                mod_id: "synth_alpha".into(),
+                superseded_by_native: false,
+                native_substrate_eligible: true,
+                wasm_liftable: false,
+                requires_jvm: false,
+            },
+            ModTierInput {
+                mod_id: "synth_lifted".into(),
+                superseded_by_native: false,
+                native_substrate_eligible: false,
+                wasm_liftable: true,
+                requires_jvm: false,
+            },
+            ModTierInput {
+                mod_id: "synth_complex".into(),
+                superseded_by_native: false,
+                native_substrate_eligible: false,
+                wasm_liftable: false,
+                requires_jvm: true,
+            },
+            // Duplicate mod_id must never double-execute
+            ModTierInput {
+                mod_id: "synth_alpha".into(),
+                superseded_by_native: false,
+                native_substrate_eligible: false,
+                wasm_liftable: false,
+                requires_jvm: true,
+            },
+        ];
+        let plan = plan_per_mod_hybrid_tiers(&pack, true, true);
+        assert!(plan.has_unique_ownership());
+        assert_eq!(plan.assignments.len(), 4);
+        assert_eq!(plan.lane_of("synth_perf"), Some(ModExecutionLane::SupersededNative));
+        assert_eq!(plan.lane_of("synth_alpha"), Some(ModExecutionLane::NativeSubstrate));
+        assert_eq!(plan.lane_of("synth_lifted"), Some(ModExecutionLane::WasmZeroJvm));
+        assert_eq!(plan.lane_of("synth_complex"), Some(ModExecutionLane::JvmIsolated));
+
+        let no_jvm = plan_per_mod_hybrid_tiers(&pack, false, true);
+        assert_eq!(no_jvm.lane_of("synth_complex"), Some(ModExecutionLane::Unsupported));
+        assert_eq!(no_jvm.lane_of("synth_alpha"), Some(ModExecutionLane::NativeSubstrate));
     }
 }
