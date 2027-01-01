@@ -213,7 +213,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rf.add_argument("--recheck", action="store_true", help="Re-run cargo check after --apply")
 
     p_ver = sub.add_parser("verify", help="One-shot sequential area verification (PASS = <=8 lines)")
-    p_ver.add_argument("--area", choices=["gui", "ui", "gpu", "playability", "all"], default="gui")
+    p_ver.add_argument("--area", choices=["gui", "ui", "gpu", "mod", "playability", "all"], default="gui")
     p_ver.add_argument("--profile", choices=["dev-iter", "dev-fast"], default="dev-iter")
     p_ver.add_argument("--fuzz-iters", type=int, default=60)
 
@@ -305,6 +305,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_rp.add_argument("--json", action="store_true")
     p_rp.add_argument("--no-mutate", action="store_true")
     p_rp.add_argument("--out", default="/data/tmp/megu-render-parity-report.json")
+    p_mp = sub.add_parser("mod-parity", help="Generic unknown-mod 9-dimension differential parity engine (Fabric/NeoForge/Forge/JiJ/MRS1v3/Substrate/Hybrid + 18 mutants)")
+    p_mp.add_argument("--strict", action="store_true")
+    p_mp.add_argument("--python-only", action="store_true")
+    p_mp.add_argument("--rebuild", action="store_true")
+    p_mp.add_argument("--out", default="/data/tmp/megu-mod-parity-report.json")
     p_gp.add_argument("action", choices=["ledger", "diff", "mutate", "fuzz", "all", "triage", "compare", "pixel", "bug-bundle", "probe-pixel"])
     p_gp.add_argument("--suite", default="all", help="Scenario suite: required | pairwise | boundary | menus | screens | all")
     p_gp.add_argument("--refresh-vanilla", action="store_true")
@@ -530,6 +535,19 @@ def main(argv: Sequence[str] | None = None) -> int:
             cmd.append("--json")
         if args.no_mutate:
             cmd.append("--no-mutate")
+        return subprocess.run(cmd, check=False).returncode
+    if sc == "mod-parity":
+        import subprocess
+        import sys
+        from pathlib import Path
+        script = Path(__file__).resolve().parent.parent / "mod_parity" / "runner.py"
+        cmd = [sys.executable, str(script), "--out", args.out]
+        if args.strict:
+            cmd.append("--strict")
+        if args.python_only:
+            cmd.append("--python-only")
+        if args.rebuild:
+            cmd.append("--rebuild")
         return subprocess.run(cmd, check=False).returncode
     if sc == "gui-parity":
         import subprocess

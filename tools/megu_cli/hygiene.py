@@ -28,6 +28,7 @@ TMP_ROOT = Path("/data/tmp")
 PROTECTED_EXACT_NAMES = {
     "megu-gui-parity-report.json",
     "megu-render-parity-report.json",
+    "megu-mod-parity-report.json",
     "megu-patch-stash.json",
 }
 

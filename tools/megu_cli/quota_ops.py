@@ -25,6 +25,7 @@ from .index import ROOT
 CHECKPOINT_PATH = ROOT / ".megu-index" / "checkpoint.json"
 DEFAULT_PARITY_REPORT = Path("/data/tmp/megu-gui-parity-report.json")
 DEFAULT_PARITY_BASELINE = Path("/data/tmp/megu-gui-parity-baseline.json")
+DEFAULT_MOD_PARITY_REPORT = Path("/data/tmp/megu-mod-parity-report.json")
 
 
 # ---------------------------------------------------------------------------
@@ -424,6 +425,43 @@ def run_verify_cli(args: Any) -> int:
             first = out.strip().splitlines()[0] if out.strip() else "ok"
             summary_lines.append(f"  [PASS] {name:<22} {first} ({dt:.1f}s)")
 
+    if area in ("mod", "all"):
+        ok, out, dt, name = _run_step(
+            "mod-parity",
+            [
+                sys.executable,
+                str(ROOT / "tools" / "mod_parity" / "runner.py"),
+                "--strict",
+                "--out",
+                str(DEFAULT_MOD_PARITY_REPORT),
+            ],
+            env=env,
+        )
+        if not ok:
+            return fail_report(name, out, dt)
+        key_lines = [
+            l.strip()
+            for l in out.splitlines()
+            if l.startswith(("MOD LEDGER:", "TIERS:", "MUTATION:"))
+        ]
+        summary_lines.append(f"  [PASS] {name:<22} {' | '.join(key_lines[:3])} ({dt:.1f}s)")
+
+    if area == "mod":
+        for step_name, crate_args in (
+            ("megu-proto mod_wire", ["-p", "megu-proto", "mod_wire"]),
+            ("mod-adapter substrate", ["-p", "mod-adapter-core", "substrate_connector"]),
+            ("mod-bridge hybrid", ["-p", "megu-mod-bridge", "mod_runtime_select"]),
+        ):
+            ok, out, dt, name = _run_step(
+                step_name,
+                ["cargo", "test", "--profile", args.profile, "--offline", *crate_args, "--quiet"],
+                env=env,
+            )
+            if not ok:
+                return fail_report(name, out, dt)
+            res = next((l.strip() for l in out.splitlines() if "test result:" in l), "ok")
+            summary_lines.append(f"  [PASS] {name:<22} {res} ({dt:.1f}s)")
+
     if area == "all":
         ok, out, dt, name = _run_step(
             "megu preflight",
@@ -500,6 +538,18 @@ def _capture_live_snapshot() -> tuple[str, str, dict[str, Any]]:
             }
         except Exception:
             pass
+    if DEFAULT_MOD_PARITY_REPORT.is_file():
+        try:
+            mrep = json.loads(DEFAULT_MOD_PARITY_REPORT.read_text(encoding="utf-8"))
+            mled = mrep.get("ledger", {})
+            mmut = mrep.get("mutations", {})
+            parity["mod_parity"] = (
+                f"{mled.get('match', 0)}/{mled.get('total', 0)} "
+                f"(diff={mled.get('diff', 0)}, unk={mled.get('unknown', 0)}, "
+                f"mut={mmut.get('killed', 0)}/{mmut.get('total', 0)})"
+            )
+        except Exception:
+            pass
     return branch, dirty_summary, parity
 
 
@@ -557,6 +607,8 @@ def run_resume_cli(args: Any) -> int:
             f"PARITY: gate={p.get('gate_pass')} req={p.get('required')} full={p.get('full')} "
             f"cases=[{p.get('cases')}] mut={p.get('mutation')}"
         )
+        if p.get("mod_parity"):
+            lines.append(f"  mod_parity: {p['mod_parity']}")
         if p.get("clusters"):
             lines.append("  open_clusters: " + ", ".join(p["clusters"][:6]))
     if ck.get("notes"):

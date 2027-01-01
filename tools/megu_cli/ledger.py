@@ -19,7 +19,7 @@ from typing import Any
 
 from .index import ROOT
 
-DOMAINS = ("gui", "worldgen", "light", "gameplay", "proto", "render-lod", "create", "perf")
+DOMAINS = ("gui", "worldgen", "light", "gameplay", "proto", "render-lod", "create", "mod", "perf")
 TIERS = ("T0_STATIC", "T1_SEMANTIC", "T2_PIXEL_BYTE", "T3_LIVE_E2E")
 VERDICTS = ("MATCH", "DIFF", "UNKNOWN")
 
@@ -140,6 +140,7 @@ def collect_ledger_snapshot() -> dict[str, Any]:
     ckpt = _read_json(MEGU_INDEX_DIR / "checkpoint.json") or {}
     gui_rep = _read_json(Path("/data/tmp/megu-gui-parity-report.json"))
     rp_rep = _read_json(Path("/data/tmp/megu-render-parity-report.json"))
+    mp_rep = _read_json(Path("/data/tmp/megu-mod-parity-report.json"))
     m2_receipt = _read_json(Path("/data/m2/unified-full-proof/receipt-unified-pass.json"))
     perf_base = _read_json(PERF_BASELINE_PATH)
     perf_create = _read_json(BASELINES_DIR / "perf_latest_create.json") or _read_json(BASELINES_DIR / "perf_baseline_create.json")
@@ -564,7 +565,39 @@ def collect_ledger_snapshot() -> dict[str, Any]:
         )
     )
 
-    # 8. Perf domain
+    # 8. Generic Mod substrate & hybrid tiering domain
+    mod_tiers = {"T0_STATIC": "UNKNOWN", "T1_SEMANTIC": "UNKNOWN", "T2_PIXEL_BYTE": "UNKNOWN", "T3_LIVE_E2E": "UNKNOWN"}
+    mod_note = "no mod-parity report (/data/tmp/megu-mod-parity-report.json); run `./tools/megu mod-parity --strict`"
+    if isinstance(mp_rep, dict) and isinstance(mp_rep.get("tiers"), dict):
+        rt = mp_rep["tiers"]
+        ml = mp_rep.get("ledger") or {}
+        mm = mp_rep.get("mutations") or {}
+        mut_ok = int(mm.get("total", 0) or 0) > 0 and mm.get("killed") == mm.get("total")
+        for tk in TIERS:
+            v = str(rt.get(tk, "UNKNOWN")).upper()
+            mod_tiers[tk] = v if v in VERDICTS else "UNKNOWN"
+        if not mut_ok and mod_tiers["T1_SEMANTIC"] == "MATCH":
+            mod_tiers["T1_SEMANTIC"] = "DIFF"
+        mod_note = (
+            f"mod-parity {ml.get('match', 0)}/{ml.get('total', 0)} "
+            f"(diff={ml.get('diff', 0)}, unk={ml.get('unknown', 0)}, "
+            f"mut={mm.get('killed', 0)}/{mm.get('total', 0)})"
+        )
+    elif (ROOT / "tools/mod_parity/runner.py").exists():
+        mod_tiers["T0_STATIC"] = "MATCH"
+    items.append(
+        _entry(
+            "mod.generic_substrate_and_hybrid_tiering",
+            "mod",
+            "Generic unknown-mod loader/assets/models/MRS1v3/UniversalModSubstrate & Per-Mod Hybrid Tiering",
+            mod_tiers,
+            _find_line("mod-adapter-core/src/substrate_connector.rs", r"pub struct UniversalModSubstrate"),
+            mod_note,
+            priority=1,
+        )
+    )
+
+    # 9. Perf domain
     has_perf_baseline = perf_base is not None
     perf_t2_ok = has_perf_baseline and lg_lod_t2_ok and cr_t2_ok and mdw1_prod_t2
     items.append(
