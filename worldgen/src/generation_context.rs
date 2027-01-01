@@ -755,8 +755,9 @@ pub struct FC<'a> {
     /// Pinned 3x3-chunk read-only references into `owner.feat_c` and `owner.feat_hm`,
     /// held for the duration of `populate_worker` (zero per-cell locking or outer
     /// HashMap lookup; disjoint from concurrent commits by the DAG spacing invariant).
-    feat_snap: [Option<&'a CoordMap<u32, u32>>; 9],
+    feat_snap: [Option<&'a crate::worldgen::PopFeatBucket>; 9],
     feat_hm_snap: [Option<&'a [i32; 512]>; 9],
+    wg_hm_snap: [Option<&'a [i32; 512]>; 9],
     /// Population indices before wave scheduling reorders independent chunks.
     worker_order: Option<PopulationOrder<'a>>,
     /// The feature-write layer: a dense 3x3-chunk window (see
@@ -849,6 +850,7 @@ impl<'a> FC<'a> {
             owner: None,
             feat_snap: [None; 9],
             feat_hm_snap: [None; 9],
+            wg_hm_snap: [None; 9],
             worker_order: None,
             wr,
             shape_marks: Vec::new(),
@@ -890,16 +892,15 @@ impl<'a> FC<'a> {
     pub fn new_worker(
         g: &'a mut Gen,
         owner: &'a crate::worldgen::PopReadView,
-        feat_snap: [Option<&'a CoordMap<u32, u32>>; 9],
+        feat_snap: [Option<&'a crate::worldgen::PopFeatBucket>; 9],
         feat_hm_snap: [Option<&'a [i32; 512]>; 9],
+        wg_hm_snap: [Option<&'a [i32; 512]>; 9],
         order: &'a HashMap<(i32, i32), usize>,
         index: usize,
     ) -> Self {
         let mut ctx = FC::new(g);
-        ctx.owner = Some(owner);
-        ctx.feat_snap = feat_snap;
-        ctx.feat_hm_snap = feat_hm_snap;
-        ctx.worker_order = Some((order, index));
+        (ctx.owner, ctx.feat_snap, ctx.feat_hm_snap, ctx.wg_hm_snap, ctx.worker_order) =
+            (Some(owner), feat_snap, feat_hm_snap, wg_hm_snap, Some((order, index)));
         ctx
     }
 
@@ -935,63 +936,50 @@ impl<'a> FC<'a> {
     /// `feature_override` through the worker's own layer first, then the owner's. A worker's
     /// own `feat_c` is empty (it never calls `feat_write`), so in practice this is the owner's
     /// carve + earlier-chunk feature writes.
+    #[inline]
     fn feature_override(&mut self, x: i32, y: i32, z: i32) -> Option<u32> {
-        // Serial path only: `g.feat_c` is then the whole feature layer, and the anchor
-        // covers the FEATURES step's 1-chunk write radius, so the 3x3 pins answer every
-        // in-window cell from one bucket probe instead of the outer chunk hash + the
-        // bucket hash. `g.feat_c_gen` proves the pins still describe `g.feat_c`; a write
-        // that lands mid-pass (promotion flushes at the end of the pass) refreshes them.
-        if self.owner.is_none() && self.commit_view.is_none() {
+        // Hot path: parallel wave worker (`owner` pinned, worker `g.feat_c` empty).
+        if let Some(o) = self.owner {
+            if !self.g.feat_c_is_empty() {
+                if let Some(st) = self.g.feature_override(x, y, z) { return Some(st); }
+            }
             if let Some((ax, az)) = self.pref_anchor {
-                let dx = (x >> 4) - ax + 1;
-                let dz = (z >> 4) - az + 1;
+                let (dx, dz) = ((x >> 4) - ax + 1, (z >> 4) - az + 1);
+                if (dx as usize) < 3 && (dz as usize) < 3 {
+                    let bucket = self.feat_snap[(dx as usize) * 3 + (dz as usize)]?;
+                    return bucket.get(Self::feat_cell_key(x, y, z, self.g.min_y));
+                }
+            }
+            return o.feature_override(x, y, z);
+        }
+        if self.commit_view.is_none() {
+            if let Some((ax, az)) = self.pref_anchor {
+                let (dx, dz) = ((x >> 4) - ax + 1, (z >> 4) - az + 1);
                 if (dx as usize) < 3 && (dz as usize) < 3 {
                     if self.feat_pin_gen != Some(self.g.feat_c_gen()) {
                         self.refresh_feat_pin(ax, az);
                     }
                     return match &self.feat_pin[(dx as usize) * 3 + (dz as usize)] {
-                        Some(bucket) => bucket
-                            .get(&Self::feat_cell_key(x, y, z, self.g.min_y))
-                            .copied(),
+                        Some(bucket) => bucket.get(&Self::feat_cell_key(x, y, z, self.g.min_y)).copied(),
                         None => None,
                     };
                 }
             }
         }
-        if let Some(st) = self.g.feature_override(x, y, z) {
-            return Some(st);
+        if !self.g.feat_c_is_empty() {
+            if let Some(st) = self.g.feature_override(x, y, z) { return Some(st); }
         }
-        if let Some(v) = self.commit_view {
-            if self.commit_feat_locks_valid {
-                if let Some((ax, az)) = self.pref_anchor {
-                    let dx = (x >> 4) - ax + 1;
-                    let dz = (z >> 4) - az + 1;
-                    if (dx as usize) < 3 && (dz as usize) < 3 {
-                        let lock =
-                            self.commit_feat_locks[(dx as usize) * 3 + (dz as usize)].as_ref()?;
-                        let k = ((y - self.g.min_y) as u32) << 8
-                            | (((z & 15) as u32) << 4)
-                            | (x & 15) as u32;
-                        return lock.read().unwrap_or_else(|e| e.into_inner()).get(&k).copied();
-                    }
+        let v = self.commit_view?;
+        if self.commit_feat_locks_valid {
+            if let Some((ax, az)) = self.pref_anchor {
+                let (dx, dz) = ((x >> 4) - ax + 1, (z >> 4) - az + 1);
+                if (dx as usize) < 3 && (dz as usize) < 3 {
+                    let lock = self.commit_feat_locks[(dx as usize) * 3 + (dz as usize)].as_ref()?;
+                    return lock.read().unwrap_or_else(|e| e.into_inner()).get(Self::feat_cell_key(x, y, z, self.g.min_y));
                 }
             }
-            return v.feature_override(x, y, z);
         }
-        let o = self.owner?;
-        if let Some((ax, az)) = self.pref_anchor {
-            let dx = (x >> 4) - ax + 1;
-            let dz = (z >> 4) - az + 1;
-            if (dx as usize) < 3 && (dz as usize) < 3 {
-                let slot = (dx as usize) * 3 + (dz as usize);
-                let bucket = self.feat_snap[slot]?;
-                let k = ((y - self.g.min_y) as u32) << 8
-                    | (((z & 15) as u32) << 4)
-                    | (x & 15) as u32;
-                return bucket.get(&k).copied();
-            }
-        }
-        o.feature_override(x, y, z)
+        v.feature_override(x, y, z)
     }
 
     /// `feat_c`'s bucket key of one cell: `(y - min_y) << 8 | (z & 15) << 4 | (x & 15)`.
@@ -1031,11 +1019,18 @@ impl<'a> FC<'a> {
                 .is_some_and(|o| o.has_mineshaft_spawner(key))
     }
 
+    #[inline]
     fn wg_after_carve_height(&self, ocean_floor: bool, x: i32, z: i32) -> Option<i32> {
-        self.g.wg_after_carve_height(ocean_floor, x, z).or_else(|| {
-            self.owner
-                .and_then(|o| o.wg_after_carve_height(ocean_floor, x, z))
-        })
+        if let Some(v) = self.g.wg_after_carve_height(ocean_floor, x, z) { return Some(v); }
+        let o = self.owner?;
+        if let Some((ax, az)) = self.pref_anchor {
+            let (dx, dz) = ((x >> 4) - ax + 1, (z >> 4) - az + 1);
+            if (dx as usize) < 3 && (dz as usize) < 3 {
+                let tops = self.wg_hm_snap[(dx as usize) * 3 + (dz as usize)]?;
+                return Some(tops[(if ocean_floor { 256 } else { 0 }) + ((z & 15) as usize) * 16 + ((x & 15) as usize)]);
+            }
+        }
+        o.wg_after_carve_height(ocean_floor, x, z)
     }
 
     /// The live heightmap scan bound: the maximum of the worker's own writes and the owner's
@@ -1264,6 +1259,7 @@ impl<'a> FC<'a> {
             crate::generation_payload::GenerationPayload::ItemFrame { glow, facing, item },
         ));
     }
+    #[inline]
     pub fn get(&mut self, x: i32, y: i32, z: i32) -> u32 {
         if let Some(&s) = self.wr.get(&(x, y, z)) {
             return s;
@@ -1802,7 +1798,7 @@ impl<'a> FC<'a> {
             .as_ref()
             .map(|l| l.read().unwrap_or_else(|e| e.into_inner()));
         let feat_bucket = match &view_feat_guard {
-            Some(guard) => Some(&**guard),
+            Some(guard) => Some(&guard.map),
             None => g.feat_c_bucket(cx, cz),
         };
         let view_hm_lock = commit_view.and_then(|v| v.feat_hm_lock(cx, cz));
@@ -2002,7 +1998,7 @@ impl<'a> FC<'a> {
                     if let Some(lock) = lock_ref {
                         let bucket = lock.read().unwrap_or_else(|e| e.into_inner());
                         for &k in emitter_keys {
-                            let Some(&st) = bucket.get(&k) else {
+                            let Some(st) = bucket.get(k) else {
                                 continue;
                             };
                             if st == 0 {

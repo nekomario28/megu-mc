@@ -13514,28 +13514,19 @@ fn populate_worker(
         let dz = (slot % 3) as i32 - 1;
         owner.feat_c_lock(sx + dx, sz + dz)
     });
-    let feat_guards: [Option<std::sync::RwLockReadGuard<'_, CoordMap<u32, u32>>>; 9] =
-        std::array::from_fn(|slot| {
-            feat_locks[slot]
-                .as_ref()
-                .map(|l| l.read().unwrap_or_else(|e| e.into_inner()))
-        });
-    let feat_snap: [Option<&CoordMap<u32, u32>>; 9] =
-        std::array::from_fn(|slot| feat_guards[slot].as_deref());
+    let feat_guards: [Option<std::sync::RwLockReadGuard<'_, crate::worldgen::PopFeatBucket>>; 9] =
+        std::array::from_fn(|slot| feat_locks[slot].as_ref().map(|l| l.read().unwrap_or_else(|e| e.into_inner())));
+    let feat_snap: [Option<&crate::worldgen::PopFeatBucket>; 9] = std::array::from_fn(|slot| feat_guards[slot].as_deref());
     let hm_locks: [Option<crate::worldgen::PopFeatHmLock>; 9] = std::array::from_fn(|slot| {
-        let dx = (slot / 3) as i32 - 1;
-        let dz = (slot % 3) as i32 - 1;
-        owner.feat_hm_lock(sx + dx, sz + dz)
+        owner.feat_hm_lock(sx + (slot / 3) as i32 - 1, sz + (slot % 3) as i32 - 1)
     });
     let hm_guards: [Option<std::sync::RwLockReadGuard<'_, Box<[i32; 512]>>>; 9] =
-        std::array::from_fn(|slot| {
-            hm_locks[slot]
-                .as_ref()
-                .map(|l| l.read().unwrap_or_else(|e| e.into_inner()))
-        });
-    let hm_snap: [Option<&[i32; 512]>; 9] =
-        std::array::from_fn(|slot| hm_guards[slot].as_deref().map(|b| b.as_ref()));
-    let mut ctx = FC::new_worker(gen, owner, feat_snap, hm_snap, population_order, index);
+        std::array::from_fn(|slot| hm_locks[slot].as_ref().map(|l| l.read().unwrap_or_else(|e| e.into_inner())));
+    let hm_snap: [Option<&[i32; 512]>; 9] = std::array::from_fn(|slot| hm_guards[slot].as_deref().map(|b| b.as_ref()));
+    let wg_hm_snap: [Option<&[i32; 512]>; 9] = std::array::from_fn(|slot| {
+        owner.wg_hm_slice(sx + (slot / 3) as i32 - 1, sz + (slot % 3) as i32 - 1)
+    });
+    let mut ctx = FC::new_worker(gen, owner, feat_snap, hm_snap, wg_hm_snap, population_order, index);
     LEAF_BITS.with(|c| {
         let mut c = c.borrow_mut();
         c.active = true;
@@ -13935,7 +13926,7 @@ pub fn populate_parallel(g: &mut Gen, pending: &[(i32, i32)], jobs: usize) -> us
     // Commits whose write map is waiting for a flush job, in commit order.
     let mut flushes: Vec<PoolJob> = Vec::new();
 
-    let w_work_ns = std::sync::atomic::AtomicU64::new(0);
+    let (w_work_ns, w_flush_ns) = (std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0));
     let mut c_commit_ns: u128 = 0;
     let mut c_batches: usize = 0;
     let mut c_chunks: usize = 0;
@@ -13948,7 +13939,7 @@ pub fn populate_parallel(g: &mut Gen, pending: &[(i32, i32)], jobs: usize) -> us
             let queue_cv = &queue_cv;
             let view = &view;
             let order = &order;
-            let w_work_ns = &w_work_ns;
+            let (w_work_ns, w_flush_ns) = (&w_work_ns, &w_flush_ns);
             s.spawn(move || {
                 let _m3w = crate::worldgen::M3WorkerScope::enter();
                 // Reuse one scratch generator per resident pool thread across batches
@@ -14010,10 +14001,9 @@ pub fn populate_parallel(g: &mut Gen, pending: &[(i32, i32)], jobs: usize) -> us
                             );
                             drop(wr);
                             if let Some(t) = tw1 {
-                                w_work_ns.fetch_add(
-                                    t.elapsed().as_nanos() as u64,
-                                    std::sync::atomic::Ordering::Relaxed,
-                                );
+                                let ns = t.elapsed().as_nanos() as u64;
+                                w_work_ns.fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
+                                w_flush_ns.fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
                             }
                             let _ = rtx.send(PoolMsg::Flushed(index, chunks));
                             continue;
@@ -14101,10 +14091,14 @@ pub fn populate_parallel(g: &mut Gen, pending: &[(i32, i32)], jobs: usize) -> us
                         ticks[ci] = Some(out.ticks);
                         payloads[ci] = out.payloads;
                         c_chunks += 1;
-                        flushes.push(PoolJob::Flush {
-                            index: ci,
-                            wr: Box::new(out.wr),
-                        });
+                        if idx_in_batch + 1 == batch_len && flushes.is_empty() {
+                            let chunks = view.feat_write_flat_map(&out.wr, flush_min_y, flush_top, flush_gen_min_y);
+                            g.apply_pop_flush(&chunks);
+                            released += 1;
+                            release_dependents(ci, &dependents, &mut dep_left, &mut ready);
+                        } else {
+                            flushes.push(PoolJob::Flush { index: ci, wr: Box::new(out.wr) });
+                        }
                     }
                     PoolMsg::Flushed(_, chunks) => {
                         g.apply_pop_flush(&chunks);
@@ -14130,11 +14124,11 @@ pub fn populate_parallel(g: &mut Gen, pending: &[(i32, i32)], jobs: usize) -> us
     });
     g.restore_from_pop_read_view(view);
     if prof_on {
+        let ml = levels.iter().copied().max().unwrap_or(0);
         eprintln!(
-            "[pop-par-prof] workers={workers} batches={c_batches}/{c_chunks} c_view={:.1}ms c_commit={:.1}ms w_work_cpu={:.1}ms",
-            view_ns as f64 / 1e6,
-            c_commit_ns as f64 / 1e6,
-            w_work_ns.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6,
+            "[pop-par-prof] workers={workers} max_lvl={ml} batches={c_batches}/{c_chunks} c_view={:.1}ms c_commit={:.1}ms w_work_cpu={:.1}ms w_flush_cpu={:.1}ms",
+            view_ns as f64 / 1e6, c_commit_ns as f64 / 1e6,
+            w_work_ns.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6, w_flush_ns.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6,
         );
     }
     // Replay every tick queue and staged-payload batch in the caller's order.

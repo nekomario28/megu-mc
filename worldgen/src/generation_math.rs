@@ -1,5 +1,7 @@
 //! Seeded generation mathematics; no terrain, registry or world-state owner.
+mod fiddle;
 mod perlin_batch;
+pub use fiddle::{fiddled_biome_quart_fast, fiddled_distance, fiddled_offsets};
 
 // ---------- MD5 (name -> 128-bit seed) ----------
 
@@ -642,6 +644,14 @@ pub struct Perlin {
     yo: f64,
     zo: f64,
 }
+/// Inline exact floor-to-i32 for wrapped Perlin coordinates (`|x| < 2^30`), avoiding
+/// libc `floor()` calls on x86_64 baseline targets without SSE4.1 `roundsd`.
+#[inline(always)]
+fn fast_floor_i32(x: f64) -> i32 {
+    let i = x as i32;
+    i - i32::from(x < f64::from(i))
+}
+
 impl Perlin {
     fn new(r: &mut Xor) -> Self {
         let xo = r.next_f64() * 256.0;
@@ -714,9 +724,9 @@ impl Perlin {
         let x = wrap(x) + self.xo;
         let y = wrap(y) + self.yo;
         let z = wrap(z) + self.zo;
-        let fx = x.floor() as i32;
-        let fy = y.floor() as i32;
-        let fz = z.floor() as i32;
+        let fx = fast_floor_i32(x);
+        let fy = fast_floor_i32(y);
+        let fz = fast_floor_i32(z);
         let rx = x - fx as f64;
         let ry = y - fy as f64;
         let rz = z - fz as f64;
@@ -763,37 +773,37 @@ impl Perlin {
         let mut rz = [0.0f64; 4];
         if x_same {
             let wx = wrap(x[0]) + self.xo;
-            let fx = wx.floor() as i32;
+            let fx = fast_floor_i32(wx);
             ix = [fx; 4];
             rx = [wx - fx as f64; 4];
         } else {
             for k in 0..4 {
                 let wx = wrap(x[k]) + self.xo;
-                ix[k] = wx.floor() as i32;
+                ix[k] = fast_floor_i32(wx);
                 rx[k] = wx - ix[k] as f64;
             }
         }
         if y_same {
             let wy = wrap(y[0]) + self.yo;
-            let fy = wy.floor() as i32;
+            let fy = fast_floor_i32(wy);
             iy = [fy; 4];
             ry = [wy - fy as f64; 4];
         } else {
             for k in 0..4 {
                 let wy = wrap(y[k]) + self.yo;
-                iy[k] = wy.floor() as i32;
+                iy[k] = fast_floor_i32(wy);
                 ry[k] = wy - iy[k] as f64;
             }
         }
         if z_same {
             let wz = wrap(z[0]) + self.zo;
-            let fz = wz.floor() as i32;
+            let fz = fast_floor_i32(wz);
             iz = [fz; 4];
             rz = [wz - fz as f64; 4];
         } else {
             for k in 0..4 {
                 let wz = wrap(z[k]) + self.zo;
-                iz[k] = wz.floor() as i32;
+                iz[k] = fast_floor_i32(wz);
                 rz[k] = wz - iz[k] as f64;
             }
         }
@@ -945,37 +955,37 @@ impl Perlin {
         let mut rz = [0.0f64; 8];
         if x_same {
             let wx = wrap(x[0]) + self.xo;
-            let fx = wx.floor() as i32;
+            let fx = fast_floor_i32(wx);
             ix = [fx; 8];
             rx = [wx - fx as f64; 8];
         } else {
             for k in 0..8 {
                 let wx = wrap(x[k]) + self.xo;
-                ix[k] = wx.floor() as i32;
+                ix[k] = fast_floor_i32(wx);
                 rx[k] = wx - ix[k] as f64;
             }
         }
         if y_same {
             let wy = wrap(y[0]) + self.yo;
-            let fy = wy.floor() as i32;
+            let fy = fast_floor_i32(wy);
             iy = [fy; 8];
             ry = [wy - fy as f64; 8];
         } else {
             for k in 0..8 {
                 let wy = wrap(y[k]) + self.yo;
-                iy[k] = wy.floor() as i32;
+                iy[k] = fast_floor_i32(wy);
                 ry[k] = wy - iy[k] as f64;
             }
         }
         if z_same {
             let wz = wrap(z[0]) + self.zo;
-            let fz = wz.floor() as i32;
+            let fz = fast_floor_i32(wz);
             iz = [fz; 8];
             rz = [wz - fz as f64; 8];
         } else {
             for k in 0..8 {
                 let wz = wrap(z[k]) + self.zo;
-                iz[k] = wz.floor() as i32;
+                iz[k] = fast_floor_i32(wz);
                 rz[k] = wz - iz[k] as f64;
             }
         }
@@ -1083,9 +1093,9 @@ impl Perlin {
         let x = wrap(x) + self.xo;
         let y = wrap(oy) + self.yo;
         let z = wrap(z) + self.zo;
-        let fx = x.floor() as i32;
-        let fy = y.floor() as i32;
-        let fz = z.floor() as i32;
+        let fx = fast_floor_i32(x);
+        let fy = fast_floor_i32(y);
+        let fz = fast_floor_i32(z);
         let rx = x - fx as f64;
         let ry = y - fy as f64;
         let rz = z - fz as f64;
@@ -2697,27 +2707,7 @@ fn fiddle_raw(s: i64) -> f64 {
 
 /// `BiomeManager.getFiddledDistance` — a distance between the queried fractional
 /// position and one quart corner, jittered by the seed.
-pub fn fiddled_distance(
-    zoom: i64,
-    bx: i32,
-    by: i32,
-    bz: i32,
-    fx: f64,
-    fy: f64,
-    fz: f64,
-) -> f64 {
-    let mut s = zoom;
-    for v in [bx, by, bz, bx, by, bz] {
-        s = mth_hash(s, v as i64);
-    }
-    let d = fiddle_raw(s);
-    s = mth_hash(s, zoom);
-    let e = fiddle_raw(s);
-    s = mth_hash(s, zoom);
-    let f = fiddle_raw(s);
-    let sq = |v: f64| v * v;
-    sq(fz + f) + sq(fy + e) + sq(fx + d)
-}
+// `fiddled_offsets`, `fiddled_distance`, and `fiddled_biome_quart_fast` live in `fiddle.rs`.
 
 /// `BiomeManager(seed)`'s zoom seed.
 pub fn biome_zoom_seed(seed: u64) -> i64 {

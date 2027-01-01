@@ -4,7 +4,7 @@
 //! op order (no FMA) so LLVM auto-vectorizes to SSE2 on Core 2 Duo / pre-AVX2 x86_64
 //! and NEON on ARM64 with bit-for-bit vanilla parity.
 
-use super::{smooth, wrap, Normal, Perlin, INPUT_FACTOR};
+use super::{fast_floor_i32, smooth, wrap, Normal, Perlin, INPUT_FACTOR};
 
 #[inline(always)]
 fn smooth4(t: [f64; 4]) -> [f64; 4] {
@@ -76,37 +76,37 @@ impl Perlin {
         let mut rz = [0.0f64; 4];
         if x_same {
             let wx = wrap(x[0]) + self.xo;
-            let fx = wx.floor() as i32;
+            let fx = fast_floor_i32(wx);
             ix = [fx; 4];
             rx = [wx - fx as f64; 4];
         } else {
             for k in 0..4 {
                 let wx = wrap(x[k]) + self.xo;
-                ix[k] = wx.floor() as i32;
+                ix[k] = fast_floor_i32(wx);
                 rx[k] = wx - ix[k] as f64;
             }
         }
         if y_same {
             let wy = wrap(y[0]) + self.yo;
-            let fy = wy.floor() as i32;
+            let fy = fast_floor_i32(wy);
             iy = [fy; 4];
             ry = [wy - fy as f64; 4];
         } else {
             for k in 0..4 {
                 let wy = wrap(y[k]) + self.yo;
-                iy[k] = wy.floor() as i32;
+                iy[k] = fast_floor_i32(wy);
                 ry[k] = wy - iy[k] as f64;
             }
         }
         if z_same {
             let wz = wrap(z[0]) + self.zo;
-            let fz = wz.floor() as i32;
+            let fz = fast_floor_i32(wz);
             iz = [fz; 4];
             rz = [wz - fz as f64; 4];
         } else {
             for k in 0..4 {
                 let wz = wrap(z[k]) + self.zo;
-                iz[k] = wz.floor() as i32;
+                iz[k] = fast_floor_i32(wz);
                 rz[k] = wz - iz[k] as f64;
             }
         }
@@ -142,6 +142,38 @@ impl Perlin {
                 d5[k] = Self::grad_dot(self.perm(xy10 + pz + 1), dx1, dy, dz1);
                 d6[k] = Self::grad_dot(self.perm(xy01 + pz + 1), dx, dy1, dz1);
                 d7[k] = Self::grad_dot(self.perm(xy11 + pz + 1), dx1, dy1, dz1);
+            }
+        } else if y_same && z_same && ix[0] == ix[1] && ix[0] == ix[2] && ix[0] == ix[3] {
+            // Horizontal X-row (`run4_portable`) inside one Perlin cell: hoist all
+            // 14 permutation lookups + `(dy, dy1, dz, dz1)` once across all 4 lanes.
+            let (px, py, pz) = (ix[0], iy[0], iz[0]);
+            let (dy, dz) = (ry[0], rz[0]);
+            let (dy1, dz1) = (dy - 1.0, dz - 1.0);
+            let x0 = self.perm(px);
+            let x1 = self.perm(px + 1);
+            let xy00 = self.perm(x0 + py);
+            let xy01 = self.perm(x0 + py + 1);
+            let xy10 = self.perm(x1 + py);
+            let xy11 = self.perm(x1 + py + 1);
+            let p0 = self.perm(xy00 + pz);
+            let p1 = self.perm(xy10 + pz);
+            let p2 = self.perm(xy01 + pz);
+            let p3 = self.perm(xy11 + pz);
+            let p4 = self.perm(xy00 + pz + 1);
+            let p5 = self.perm(xy10 + pz + 1);
+            let p6 = self.perm(xy01 + pz + 1);
+            let p7 = self.perm(xy11 + pz + 1);
+            for k in 0..4 {
+                let dx = rx[k];
+                let dx1 = dx - 1.0;
+                d0[k] = Self::grad_dot(p0, dx, dy, dz);
+                d1[k] = Self::grad_dot(p1, dx1, dy, dz);
+                d2[k] = Self::grad_dot(p2, dx, dy1, dz);
+                d3[k] = Self::grad_dot(p3, dx1, dy1, dz);
+                d4[k] = Self::grad_dot(p4, dx, dy, dz1);
+                d5[k] = Self::grad_dot(p5, dx1, dy, dz1);
+                d6[k] = Self::grad_dot(p6, dx, dy1, dz1);
+                d7[k] = Self::grad_dot(p7, dx1, dy1, dz1);
             }
         } else {
             for k in 0..4 {
@@ -186,11 +218,11 @@ impl Perlin {
     #[inline]
     pub(super) fn get_ycol_4_portable(&self, x: f64, y: [f64; 4], z: f64) -> [f64; 4] {
         let wx = wrap(x) + self.xo;
-        let fx = wx.floor() as i32;
+        let fx = fast_floor_i32(wx);
         let dx = wx - fx as f64;
         let dx1 = dx - 1.0;
         let wz = wrap(z) + self.zo;
-        let fz = wz.floor() as i32;
+        let fz = fast_floor_i32(wz);
         let dz = wz - fz as f64;
         let dz1 = dz - 1.0;
         let x0 = self.perm(fx);
@@ -208,7 +240,7 @@ impl Perlin {
         let mut d7 = [0.0f64; 4];
         for k in 0..4 {
             let wy = wrap(y[k]) + self.yo;
-            let py = wy.floor() as i32;
+            let py = fast_floor_i32(wy);
             let dy = wy - py as f64;
             let dy1 = dy - 1.0;
             ry[k] = dy;

@@ -6,7 +6,11 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, RwLock};
+mod beard_fast;
+mod biome_fast;
 mod df_portable;
+mod surface_fast;
+pub use beard_fast::{BeardPlan, compute_beardifier_planned};
 
 /// `thread::current().id()` of the game-tick thread, installed when the tick
 /// loop spawns so populate passes executing on the tick thread are measurable
@@ -2385,34 +2389,6 @@ pub fn compute_beardifier(data: &BeardChunkData, x: i32, y: i32, z: i32) -> f64 
     density
 }
 
-/// One column's share of a [`BeardPlan`]: a rigid that can still contribute there, with
-/// the two distances that depend on the column folded in.
-#[derive(Clone, Copy)]
-struct BeardPlanEntry {
-    /// Index into the chunk's `BeardChunkData::rigids`, which is also the index into
-    /// [`BeardPlan::aux`]. Entries are pushed in ascending rigid order, so a column's run
-    /// keeps the summation order of `compute_beardifier`.
-    rigid: u32,
-    /// `max(rigid.min[0] - x, x - rigid.max[0], 0)` for the column's `x`.
-    dx: i32,
-    /// `max(rigid.min[2] - z, z - rigid.max[2], 0)` for the column's `z`.
-    dz: i32,
-}
-
-/// The column-independent half of one rigid's evaluation.
-#[derive(Clone, Copy)]
-struct BeardRigidAux {
-    adjustment: BeardAdjustment,
-    /// `rigid.min[1] + ground_level_delta`: the plane the kernel's `dy` is measured from.
-    ground: i32,
-    /// `rigid.min[1]` and `rigid.max[1]`, the box bounds `BeardBox`/`Encapsulate` clamp to.
-    min_y: i32,
-    max_y: i32,
-    /// See [`rigid_y_bounds`].
-    y_lo: i32,
-    y_hi: i32,
-}
-
 /// One chunk's beardifier: vanilla's `Beardifier` input plus the per-column plan derived
 /// from it. Both halves are immutable once built, so the chunk's `beard_c` entry, the
 /// round share and every `ChunkCols` that reads the chunk can hold the same `Arc`.
@@ -2434,172 +2410,6 @@ impl Beardifier {
     pub fn y_bounds(&self) -> (i32, i32) {
         self.data.y_bounds()
     }
-}
-
-/// `Beardifier.compute` precomputed per chunk column.
-///
-/// `compute_beardifier` derives, for *every* block, each rigid's horizontal distance and
-/// vertical box term, then evaluates the kernel for the ones that survive. All but the
-/// per-`y` half of that is constant down a column, so this evaluates it once per chunk
-/// instead:
-///
-/// * `entries` is one flat list grouped per column by `span`, holding each surviving
-///   rigid's `(index, dx, dz)` in ascending rigid order — the reference's summation order,
-///   so the accumulator sequence is unchanged.
-/// * `aux` keeps the vertical half per rigid, including the exact `[y_lo, y_hi]` reach
-///   shared with `BeardChunkData::y_bounds`; the inner loop rejects the cells above and
-///   below a rigid (the large majority) before touching the kernel table.
-///
-/// Parity rests on the plan dropping only rigid/column pairs whose contribution is
-/// `+0.0` for *every* `y`:
-///
-/// * `BeardThin`, `BeardBox` and `Encapsulate` reach the kernel through
-///   `beard_contribution_with_kernel`, whose `ix = dx + 12` / `iz = dz + 12` lookup is in
-///   range only for `dx, dz < 12` (`dx, dz >= 0` by construction, and out of range
-///   returns the literal `0.0`).
-/// * `Bury` reads `beard_burying_value(dx, boxed/2, dz)`, which returns the literal `0.0`
-///   once `dx*dx + (boxed/2)^2 + dz*dz >= 36`; `dx >= 6 || dz >= 6` already forces that
-///   for every `boxed`, and the integer sum is exact, so the test cannot round.
-/// * `None` is `0.0` at every `y`.
-///
-/// A skipped `+0.0` cannot change a bit of the sum: the accumulator starts at `+0.0`, and
-/// IEEE-754 addition over `{+0.0, -0.0}` keeps it `+0.0` (`+0.0 + -0.0` is `+0.0`), so no
-/// surviving term can make the result `-0.0` — the value either function returns for a
-/// zero total has the same `to_bits()`.
-pub struct BeardPlan {
-    origin_x: i32,
-    origin_z: i32,
-    /// `(start, len)` into `entries`, indexed by `(z & 15) * 16 + (x & 15)`.
-    span: [(u32, u32); 256],
-    entries: Box<[BeardPlanEntry]>,
-    aux: Box<[BeardRigidAux]>,
-}
-
-impl BeardPlan {
-    fn build(data: &BeardChunkData, cx: i32, cz: i32) -> Self {
-        let origin_x = cx * 16;
-        let origin_z = cz * 16;
-        let mut span = [(0u32, 0u32); 256];
-        let mut entries: Vec<BeardPlanEntry> = Vec::new();
-        let aux: Box<[BeardRigidAux]> = data
-            .rigids
-            .iter()
-            .map(|r| {
-                let ground = r.min[1] + r.ground_level_delta;
-                let (y_lo, y_hi) = rigid_y_bounds(r).unwrap_or((i32::MAX, i32::MIN));
-                BeardRigidAux {
-                    adjustment: r.adjustment,
-                    ground,
-                    min_y: r.min[1],
-                    max_y: r.max[1],
-                    y_lo,
-                    y_hi,
-                }
-            })
-            .collect();
-        if data.is_empty() {
-            return Self {
-                origin_x,
-                origin_z,
-                span,
-                entries: entries.into_boxed_slice(),
-                aux,
-            };
-        }
-        for lz in 0..16usize {
-            let z = origin_z + lz as i32;
-            for lx in 0..16usize {
-                let x = origin_x + lx as i32;
-                let start = entries.len();
-                for (rigid, r) in data.rigids.iter().enumerate() {
-                    let dx = (r.min[0] - x).max(x - r.max[0]).max(0);
-                    let dz = (r.min[2] - z).max(z - r.max[2]).max(0);
-                    let active = match r.adjustment {
-                        BeardAdjustment::None => false,
-                        BeardAdjustment::Bury => dx < 6 && dz < 6,
-                        BeardAdjustment::BeardThin
-                        | BeardAdjustment::BeardBox
-                        | BeardAdjustment::Encapsulate => dx < 12 && dz < 12,
-                    };
-                    if active {
-                        entries.push(BeardPlanEntry {
-                            rigid: rigid as u32,
-                            dx,
-                            dz,
-                        });
-                    }
-                }
-                span[lz * 16 + lx] = (start as u32, (entries.len() - start) as u32);
-            }
-        }
-        Self {
-            origin_x,
-            origin_z,
-            span,
-            entries: entries.into_boxed_slice(),
-            aux,
-        }
-    }
-}
-
-/// [`compute_beardifier`] through the chunk's [`BeardPlan`]: the same value, bit for bit,
-/// with the column-constant half evaluated once per chunk instead of once per block.
-pub fn compute_beardifier_planned(beard: &Beardifier, x: i32, y: i32, z: i32) -> f64 {
-    let plan = &beard.plan;
-    let lx = x.wrapping_sub(plan.origin_x);
-    let lz = z.wrapping_sub(plan.origin_z);
-    // A column outside the chunk the plan was built for is not representable in it. No
-    // caller does that (the marker is only evaluated for the chunk's own cells), but the
-    // reference answer is one call away, so the fast path never has to be approximate.
-    if !(0..16).contains(&lx) || !(0..16).contains(&lz) {
-        return compute_beardifier(&beard.data, x, y, z);
-    }
-    let kernel_table = beard_kernel();
-    let (start, len) = plan.span[(lz * 16 + lx) as usize];
-    let mut density = 0.0f64;
-    for entry in &plan.entries[start as usize..start as usize + len as usize] {
-        let aux = &plan.aux[entry.rigid as usize];
-        if y < aux.y_lo || y > aux.y_hi {
-            continue;
-        }
-        let (dx, dz, ground) = (entry.dx, entry.dz, aux.ground);
-        let dy = y - ground;
-        // The `None` arms are unreachable (the plan stores no `None` rigid) but are spelled
-        // exactly as the reference spells them, so an entry that somehow carried one would
-        // still add the same `+0.0` in the same position.
-        let boxed = match aux.adjustment {
-            BeardAdjustment::None => 0,
-            BeardAdjustment::Bury | BeardAdjustment::BeardThin => dy,
-            BeardAdjustment::BeardBox => (ground - y).max(y - aux.max_y).max(0),
-            BeardAdjustment::Encapsulate => (aux.min_y - y).max(y - aux.max_y).max(0),
-        };
-        density += match aux.adjustment {
-            BeardAdjustment::None => 0.0,
-            BeardAdjustment::Bury => {
-                beard_burying_value(f64::from(dx), f64::from(boxed) / 2.0, f64::from(dz))
-            }
-            BeardAdjustment::BeardThin | BeardAdjustment::BeardBox => {
-                beard_contribution_with_kernel(kernel_table, dx, boxed, dz, dy) * 0.8
-            }
-            BeardAdjustment::Encapsulate => {
-                beard_burying_value(
-                    f64::from(dx) / 2.0,
-                    f64::from(boxed) / 2.0,
-                    f64::from(dz) / 2.0,
-                ) * 0.8
-            }
-        };
-    }
-    // Junctions stay in their original order and are not planned: their reach is a
-    // diagonal window that the kernel's own index test already folds, and a chunk rarely
-    // carries more than a handful.
-    for junction in &beard.data.junctions {
-        let q = x - junction.source_x;
-        let r = y - junction.source_ground_y;
-        let s = z - junction.source_z;
-        density += beard_contribution_with_kernel(kernel_table, q, r, s, r) * 0.4;
-    }
-    density
 }
 
 /// Resolves one chunk's beardifier input. `worldgen` may not import the structure
@@ -3986,6 +3796,7 @@ pub struct GenData {
     bleaf: HashMap<String, u16>,
     surface_rule: Option<usize>,
     deep_fast: Option<Vec<DeepStep>>,
+    surf_fast: Option<std::sync::Arc<surface_fast::CompiledSurfaceRules>>,
     prelim_df: Option<usize>,
     surf_ni: Option<usize>,
     sec_ni: Option<usize>,
@@ -6332,6 +6143,7 @@ impl Gen {
             bleaf: HashMap::default(),
             surface_rule: None,
             deep_fast: None,
+            surf_fast: None,
             prelim_df: None,
             surf_ni: None,
             sec_ni: None,
@@ -6903,6 +6715,15 @@ impl Gen {
             if let Some(root) = self.surface_rule {
                 self.deep_fast =
                     compile_deep_fast(&self.rules, &self.conds, root, self.min_y, self.height);
+                self.surf_fast = surface_fast::CompiledSurfaceRules::compile(
+                    &self.rules,
+                    &self.conds,
+                    root,
+                    self.biome_names.len(),
+                    self.min_y,
+                    self.height,
+                )
+                .map(std::sync::Arc::new);
             }
         }
         Some(())
@@ -11233,27 +11054,15 @@ unsafe fn run4y_avx2(
                     pc += 1;
                 }
                 Op::Blended(id) => {
-                    let mut r = [0.0f64; DF4];
-                    match &g.dfs[id as usize] {
+                    let r = match &g.dfs[id as usize] {
                         DF::Blended(noise) => {
-                            for (k, o) in r.iter_mut().enumerate() {
-                                *o = noise.get(x, y0 + (k as i32) * ystep, z);
-                            }
+                            std::array::from_fn(|k| noise.get(x, y0 + (k as i32) * ystep, z))
                         }
-                        _ => {
-                            for (k, o) in r.iter_mut().enumerate() {
-                                let mut memo = HashMap::default();
-                                *o = g.eval_c(
-                                    id as usize,
-                                    x,
-                                    y0 + (k as i32) * ystep,
-                                    z,
-                                    &mut memo,
-                                    cc,
-                                );
-                            }
-                        }
-                    }
+                        _ => std::array::from_fn(|k| {
+                            let mut memo = HashMap::default();
+                            g.eval_c(id as usize, x, y0 + (k as i32) * ystep, z, &mut memo, cc)
+                        }),
+                    };
                     wr!(sp, v4_from_arr(r));
                     sp += 1;
                     pc += 1;
@@ -12699,6 +12508,7 @@ impl Gen {
         // same 16 `(qx, qz)` climate columns, so compute them once in `col4`.
         type ClimCol = Option<([i64; 5], f64)>;
         let mut col4: [[ClimCol; 4]; 4] = [[None; 4]; 4];
+        let mut depth_cache = biome_fast::DepthBoundColCache::new();
         let mut secs = Vec::with_capacity(num_secs);
         for qy0 in (sec_min_qy..=sec_max_qy).step_by(4) {
             let mut raw = [u16::MAX; 64];
@@ -12722,15 +12532,9 @@ impl Gen {
                             };
                             col.and_then(|(c5, off)| self.target7_with_col(c5, off, cqx, cqy, cqz))
                         } {
+                            let (cx4, cz4) = (lqx as usize, lqz as usize);
                             self.btree.as_ref().map(|tree| {
-                                let mut best =
-                                    last.as_ref().map_or((i64::MAX, 0), |(id, bounds)| {
-                                        (ps_dist(bounds, &target), *id)
-                                    });
-                                if let Some(bounds) = tree.search(&target, &mut best) {
-                                    last = Some((best.1, *bounds));
-                                }
-                                best.1
+                                depth_cache.search_exact(tree, cx4, cz4, &target, &mut last)
                             })
                         } else {
                             None
@@ -12750,6 +12554,57 @@ impl Gen {
     /// per column at `(x, surfaceHeight, z)` for the two per-biome extensions, and that
     /// position is not the cell the rule conditions ask about.
     fn leaf_at_pos(&mut self, x: i32, y: i32, z: i32) -> u16 {
+        if let Some(leaf) = self.fixed_biome_leaf {
+            return leaf;
+        }
+        // Fast Voronoi short-circuit when no biome overlay is active: if all 8
+        // candidate quart corners sit in already-cached uniform `Single` sections
+        // carrying the same biome leaf, `fiddled_biome_quart` cannot alter the result.
+        if self.biome_regions.is_empty() {
+            let bx = (x - 2) >> 2;
+            let by = (y - 2) >> 2;
+            let bz = (z - 2) >> 2;
+            let min_qy = self.world_min_y >> 2;
+            let max_qy = (self.world_min_y + self.world_height - 1) >> 2;
+            let qy0 = by.clamp(min_qy, max_qy);
+            let qy1 = (by + 1).clamp(min_qy, max_qy);
+            let sec_min_qy = min_qy & !3;
+            let s0 = ((qy0 - sec_min_qy) >> 2) as usize;
+            let s1 = ((qy1 - sec_min_qy) >> 2) as usize;
+            let cx0 = bx >> 2;
+            let cx1 = (bx + 1) >> 2;
+            let cz0 = bz >> 2;
+            let cz1 = (bz + 1) >> 2;
+            if cx0 == cx1 && cz0 == cz1 {
+                if let Some(secs) = self.sec_biomes.get(&(cx0, cz0)) {
+                    if let Some(leaf) = surface_fast::interior_uniform_biome_leaf(
+                        secs, x, y, z, min_qy, max_qy, sec_min_qy,
+                    ) {
+                        return leaf;
+                    }
+                }
+            } else if let Some(secs00) = self.sec_biomes.get(&(cx0, cz0)) {
+                if let SectionBiomePalette::Single(l0) = secs00[s0] {
+                    if s0 == s1
+                        || matches!(secs00[s1], SectionBiomePalette::Single(l1) if l1 == l0)
+                    {
+                        let same_chunk = |cx: i32, cz: i32| -> bool {
+                            if cx == cx0 && cz == cz0 {
+                                return true;
+                            }
+                            self.sec_biomes.get(&(cx, cz)).is_some_and(|s| {
+                                matches!(s[s0], SectionBiomePalette::Single(v) if v == l0)
+                                    && (s0 == s1
+                                        || matches!(s[s1], SectionBiomePalette::Single(v) if v == l0))
+                            })
+                        };
+                        if same_chunk(cx1, cz0) && same_chunk(cx0, cz1) && same_chunk(cx1, cz1) {
+                            return l0;
+                        }
+                    }
+                }
+            }
+        }
         // SurfaceRules.Context uses BiomeManager to select a quart from the
         // already filled biome palettes, including those in adjacent chunks.
         let (qx, qy, qz) = self.fiddled_biome_quart(x, y, z);
@@ -18207,6 +18062,12 @@ impl Gen {
             // per-column extension top ask for as well, so the columns own one table
             // instead of three scans recomputing it.
             let run_depths = cc.mats.run_depths(g);
+            let surf_fast = g.surf_fast.clone();
+            let chunk_secs = if g.fixed_biome_leaf.is_none() && g.biome_regions.is_empty() {
+                Some(g.chunk_section_biomes(cx, cz))
+            } else {
+                None
+            };
             for lz in 0..16usize {
                 let z = cz * 16 + lz as i32;
                 let zi = lz >> 2;
@@ -18508,7 +18369,16 @@ impl Gen {
                             }
                         }
                         let col_desc = g.scan_surface_column_lazy_into(
-                            cc, root, &mut c, est_min, lo, &cells, &cc.wtop, &mut slab,
+                            cc,
+                            root,
+                            surf_fast.as_deref(),
+                            chunk_secs.as_deref(),
+                            &mut c,
+                            est_min,
+                            lo,
+                            &cells,
+                            &cc.wtop,
+                            &mut slab,
                         );
                         // `frozenOceanExtension` runs after it, on the painted column.
                         if let (Some(ic), Some((_, off, len))) = (icebergs[k].as_mut(), col_desc) {
@@ -18594,6 +18464,8 @@ impl Gen {
         &mut self,
         cc: &ChunkCols,
         root: usize,
+        surf_fast: Option<&surface_fast::CompiledSurfaceRules>,
+        chunk_secs: Option<&[SectionBiomePalette]>,
         c: &mut SC,
         est_min: i32,
         lo: i32,
@@ -18615,6 +18487,21 @@ impl Gen {
             min_found: None,
             min_checked: i32::MAX,
         };
+        let compiled = surf_fast.filter(|sf| sf.matches_root(root));
+        let fixed_leaf = self.fixed_biome_leaf;
+        let lx = c.x & 15;
+        let lzc = c.z & 15;
+        let interior_secs = if fixed_leaf.is_none() && (2..=13).contains(&lx) && (2..=13).contains(&lzc)
+        {
+            chunk_secs
+        } else {
+            None
+        };
+        let min_qy = self.world_min_y >> 2;
+        let max_qy = (self.world_min_y + self.world_height - 1) >> 2;
+        let sec_min_qy = min_qy & !3;
+        let mut last_by = i32::MIN;
+        let mut last_by_leaf: Option<u16> = None;
         let mut sda = 0i32;
         let mut fluid = i32::MIN;
         for y in (est_min..=scan_top).rev() {
@@ -18649,7 +18536,30 @@ impl Gen {
                     c.y = y;
                     c.sda = sda;
                     c.fluid = fluid;
-                    if let Some(st) = self.eval_rule_sdb(root, c, heightmap, Some(&mut lz)) {
+                    let st = if let Some(sf) = compiled {
+                        let leaf = if let Some(fl) = fixed_leaf {
+                            fl
+                        } else if let Some(secs) = interior_secs {
+                            let by = (y - 2) >> 2;
+                            if by != last_by {
+                                last_by = by;
+                                last_by_leaf = surface_fast::interior_uniform_biome_leaf(
+                                    secs, c.x, y, c.z, min_qy, max_qy, sec_min_qy,
+                                );
+                            }
+                            if let Some(l) = last_by_leaf {
+                                l
+                            } else {
+                                self.leaf_at(c)
+                            }
+                        } else {
+                            self.leaf_at(c)
+                        };
+                        sf.eval_prelim(self, leaf, c, heightmap, Some(&mut lz))
+                    } else {
+                        self.eval_rule_sdb(root, c, heightmap, Some(&mut lz))
+                    };
+                    if let Some(st) = st {
                         slab[off + (y - est_min) as usize] = st.min(u16::MAX as u32 - 1) as u16;
                     }
                 }
@@ -20731,6 +20641,11 @@ impl Gen {
         self.feat_c.get(&(cx, cz)).map(|b| b.as_ref())
     }
 
+    #[inline]
+    pub fn feat_c_is_empty(&self) -> bool {
+        self.feat_c.is_empty()
+    }
+
     /// Build a lock-free / sharded read view of this generator for `populate_parallel`
     /// workers so the owner thread retains exclusive `&mut Gen` access for commits
     /// without global `RwLock` stop-the-world stalls or `Arc::make_mut` bucket cloning.
@@ -20743,7 +20658,7 @@ impl Gen {
             if let Ok(mut m) = feat_c[shard].write() {
                 m.insert(
                     (cx, cz),
-                    std::sync::Arc::new(std::sync::RwLock::new(map)),
+                    std::sync::Arc::new(std::sync::RwLock::new(PopFeatBucket::from_map(map))),
                 );
             }
         }
@@ -20796,8 +20711,8 @@ impl Gen {
             self.feat_c.reserve(map.len());
             for (key, lock) in map {
                 let bucket = match std::sync::Arc::try_unwrap(lock) {
-                    Ok(rw) => rw.into_inner().unwrap_or_else(|e| e.into_inner()),
-                    Err(arc) => arc.read().unwrap_or_else(|e| e.into_inner()).clone(),
+                    Ok(rw) => rw.into_inner().unwrap_or_else(|e| e.into_inner()).map,
+                    Err(arc) => arc.read().unwrap_or_else(|e| e.into_inner()).map.clone(),
                 };
                 self.feat_c.insert(key, std::sync::Arc::new(bucket));
             }
@@ -20825,7 +20740,46 @@ fn pop_view_shard(cx: i32, cz: i32) -> usize {
     ((h ^ (h >> 32)) as usize) & (POP_VIEW_SHARDS - 1)
 }
 
-pub type PopFeatBucketLock = std::sync::Arc<std::sync::RwLock<CoordMap<u32, u32>>>;
+#[derive(Clone, Default)]
+pub struct PopFeatBucket {
+    pub map: CoordMap<u32, u32>,
+    /// Bitmask of 16-block sections (`k >> 12`, for `< 64`) containing at least one entry.
+    pub sec_mask: u64,
+}
+
+impl PopFeatBucket {
+    #[inline]
+    pub fn from_map(map: CoordMap<u32, u32>) -> Self {
+        let mut sec_mask = 0u64;
+        for &k in map.keys() {
+            let s = k >> 12;
+            if s < 64 {
+                sec_mask |= 1u64 << s;
+            }
+        }
+        Self { map, sec_mask }
+    }
+
+    #[inline]
+    pub fn get(&self, k: u32) -> Option<u32> {
+        let s = k >> 12;
+        if s < 64 && (self.sec_mask & (1u64 << s)) == 0 {
+            return None;
+        }
+        self.map.get(&k).copied()
+    }
+
+    #[inline]
+    pub fn insert(&mut self, k: u32, st: u32) {
+        let s = k >> 12;
+        if s < 64 {
+            self.sec_mask |= 1u64 << s;
+        }
+        self.map.insert(k, st);
+    }
+}
+
+pub type PopFeatBucketLock = std::sync::Arc<std::sync::RwLock<PopFeatBucket>>;
 pub type PopFeatHmLock = std::sync::Arc<std::sync::RwLock<Box<[i32; 512]>>>;
 
 /// One target chunk a flush job wrote, plus the owner-side bookkeeping only `Gen` can file
@@ -20918,6 +20872,11 @@ impl PopReadView {
     }
 
     #[inline]
+    pub fn wg_hm_slice(&self, cx: i32, cz: i32) -> Option<&[i32; 512]> {
+        self.carve_wg.get(&(cx, cz)).map(|a| a.as_ref())
+    }
+
+    #[inline]
     pub fn wg_after_carve_height(&self, ocean_floor: bool, x: i32, z: i32) -> Option<i32> {
         let tops = self.carve_wg.get(&(x >> 4, z >> 4))?;
         let base = if ocean_floor { 256 } else { 0 };
@@ -20994,8 +20953,7 @@ impl PopReadView {
         let out = bucket
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&k)
-            .copied();
+            .get(k);
         out
     }
 
@@ -21045,7 +21003,7 @@ impl PopReadView {
                 let mut is_new = false;
                 let lock = std::sync::Arc::clone(m.entry(key).or_insert_with(|| {
                     is_new = true;
-                    std::sync::Arc::new(std::sync::RwLock::new(CoordMap::default()))
+                    std::sync::Arc::new(std::sync::RwLock::new(PopFeatBucket::default()))
                 }));
                 (lock, is_new)
             }
@@ -21075,7 +21033,7 @@ impl PopReadView {
             let mut emitters: Vec<u32> = Vec::new();
             {
                 let mut bucket = bucket_lock.write().unwrap_or_else(|e| e.into_inner());
-                bucket.reserve(pairs.len());
+                bucket.map.reserve(pairs.len());
                 if let Some(r) = reg {
                     for &(k, st) in pairs {
                         bucket.insert(k, st);
@@ -23705,6 +23663,9 @@ struct BT {
     /// sound lower bound `floor_d` for any query so sky/out-of-range incumbents
     /// short-circuit without walking the tree.
     root_bounds: BTNode,
+    /// Data-driven depth-partitioned pruned subtrees (e.g. 4 slices in Overworld, 1 in Nether)
+    /// for 96x fewer R-tree walks in `build_section_biomes` (bit-exact 0-diff).
+    depth_slices: Vec<biome_fast::DepthSlice>,
 }
 
 impl BT {
@@ -23733,6 +23694,7 @@ impl BT {
         } else {
             0
         };
+        let depth_slices = biome_fast::build_depth_slices(&nodes);
         Self {
             nodes,
             root_bounds: BTNode {
@@ -23741,6 +23703,7 @@ impl BT {
                 child_len: 0,
                 off6_sq: dd * dd,
             },
+            depth_slices,
         }
     }
 }
@@ -24433,40 +24396,9 @@ impl Gen {
         Some(self.overlay_biome_quart(qx, qz, id, leaf))
     }
 
+    #[inline]
     fn fiddled_biome_quart(&self, x: i32, y: i32, z: i32) -> (i32, i32, i32) {
-        let zoom = self.biome_zoom;
-        let (x, y, z) = (x - 2, y - 2, z - 2);
-        let (bx, by, bz) = (x >> 2, y >> 2, z >> 2);
-        let (fx, fy, fz) = (
-            (x & 3) as f64 / 4.0,
-            (y & 3) as f64 / 4.0,
-            (z & 3) as f64 / 4.0,
-        );
-        let mut best = (0usize, f64::INFINITY);
-        for i in 0..8usize {
-            let (px, py, pz) = ((i & 4) == 0, (i & 2) == 0, (i & 1) == 0);
-            let (qx, qy, qz) = (
-                if px { bx } else { bx + 1 },
-                if py { by } else { by + 1 },
-                if pz { bz } else { bz + 1 },
-            );
-            let (ox, oy, oz) = (
-                if px { fx } else { fx - 1.0 },
-                if py { fy } else { fy - 1.0 },
-                if pz { fz } else { fz - 1.0 },
-            );
-            let d = crate::generation_math::fiddled_distance(zoom, qx, qy, qz, ox, oy, oz);
-            if d < best.1 {
-                best = (i, d);
-            }
-        }
-        let i = best.0;
-        let (px, py, pz) = ((i & 4) == 0, (i & 2) == 0, (i & 1) == 0);
-        (
-            bx + i32::from(!px),
-            by + i32::from(!py),
-            bz + i32::from(!pz),
-        )
+        crate::generation_math::fiddled_biome_quart_fast(self.biome_zoom, x, y, z)
     }
 
     pub fn biome_quart(
