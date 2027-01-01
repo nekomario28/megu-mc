@@ -235,26 +235,11 @@ impl LightBlock {
         self.opacity
     }
 
-    /// One propagation step, `level` being this block's contribution.
-    /// `LightEngine.getOpacity` charges `max(1, getLightBlock)`, so even air
-    /// costs one level, and `LightEngine.shapeOccludes` drops the step
-    /// entirely when the two face shapes seal the shared face. Every layer
-    /// (the lateral BFS and the sky column) goes through this, or the column
-    /// seed and the settled field disagree.
-    ///
-    /// This is the single sealing/transmission predicate the whole crate
-    /// shares: the incremental engine's BFS, the generation-time block-light
-    /// spread and the sky-floor scan all reduce a light step to this call, so
-    /// a slab/stair face pair seals identically no matter which path computed
-    /// the section arrays.
     #[inline]
     pub fn transmitted(self, face: Face, target: Self, level: u8) -> u8 {
         let remaining = level.saturating_sub(target.opacity.max(1));
-        if remaining == 0 || self.occlusion.seals(face, target.occlusion) {
-            0
-        } else {
-            remaining
-        }
+        let src_occ = if self.opacity >= 15 { FaceOcclusion::EMPTY } else { self.occlusion };
+        if remaining == 0 || src_occ.seals(face, target.occlusion) { 0 } else { remaining }
     }
 }
 

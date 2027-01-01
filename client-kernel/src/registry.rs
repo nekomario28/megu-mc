@@ -629,6 +629,17 @@ impl Registry {
                 (false, _) => FLUID_WATER,
             };
             let carrier = matches!(name, "minecraft:water" | "minecraft:lava");
+            let mut face_occlusion = face_occlusion_from_octants(octants);
+            // Data-driven Vanilla 1.21.1 `full_sides` (`down, up, north, south, west, east`)
+            // covers partial-height occluders with empty/zero-thickness collision boxes (e.g. 1-layer snow).
+            if columns.is_some() && can_occlude && !solid_render && octants == 0 {
+                const SIDE_TO_FACE: [usize; 6] = [4, 5, 2, 3, 0, 1];
+                for (bit, &face_idx) in SIDE_TO_FACE.iter().enumerate() {
+                    if (sturdy & (1u32 << bit)) != 0 {
+                        face_occlusion[face_idx] = 0xf;
+                    }
+                }
+            }
             facts.push(BlockFacts {
                 luminance: bytes[1] >> 4,
                 opacity: bytes[1] & 0xf,
@@ -645,7 +656,7 @@ impl Registry {
                 can_occlude: u8::from(can_occlude),
                 blocks_motion: u8::from(bytes[0] & FACT_BLOCKS_MOTION != 0),
                 sturdy_faces_mask: sturdy as u8,
-                face_occlusion: face_occlusion_from_octants(octants),
+                face_occlusion,
             });
         }
         Ok(Self {
@@ -1423,6 +1434,20 @@ mod tests {
         assert_eq!(
             registry.extend_mod_block_facts(u32::MAX, &[wall, lamp]),
             Err(Error::InvalidArgument)
+        );
+    }
+
+    #[test]
+    fn snow_layer_one_seals_downward_face_from_full_sides() {
+        let registry = open_or_skip!();
+        let snow = registry.default_state("minecraft:snow").unwrap();
+        let facts = registry.facts(snow).unwrap();
+        assert_eq!(facts.can_occlude, 1);
+        assert_eq!(facts.opacity, 0);
+        // Face::Down is index 4 in [West, East, North, South, Down, Up].
+        assert_eq!(
+            facts.face_occlusion[4], 0xf,
+            "1-layer snow must seal its downward face from Vanilla full_sides bit 0"
         );
     }
 }
