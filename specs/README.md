@@ -24,6 +24,13 @@
 文書と実装が食い違う場合は、実装とテストを確認してこのページを直します。追跡データと方針文書の
 食い違い（未解決）は [CONTRIBUTING](../CONTRIBUTING.md) と [開発ガイド](../docs/development.md) に記録しています。
 
+現在開いている設計作業で、**実測と棄却の記録を伴う**もの:
+
+- [stage-fusion](stage-fusion/README.md) — worldgen / chunk pipeline の律速除去。§0 に現状サマリと
+  棄却済み仮説の一覧、§1.2b に製造経路（live server + live client）の実測がある。
+  **`wgdump` ハーネスの数値は製造の数値ではない**（ハーネスにだけ障壁が 3 本ある）ため、
+  この分野の改善は製造経路の計測（`MEGU_STREAM_PROFILE=1`）で主張すること。
+
 別ブランチで完了した計測・profileの修正は、このツリーに取り込まれるまで**現行ベースの結果ではありません**。
 取り込み済みかは `git log` と、各 `evidence/` が対象revisionをどう記録しているかで確認してください。
 

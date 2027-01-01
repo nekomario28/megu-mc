@@ -1,9 +1,83 @@
-# ステージ融合パイプライン設計（v1・提案）
+# ステージ融合パイプライン設計（v2・決定ログ）
 
-対象: worldgen / chunk pipeline / GPU 描画の**コア利用率と構造的バブル**の除去。
+対象: worldgen / chunk pipeline の**実測されたボトルネックの除去**。
 
-この文書は提案であり、実装済みを意味しない。数値は §1 の条件での実測、目標値は §8 で
-「未証明」と明記する。
+この文書は「提案」ではなく**決定ログ**である。何を測り、何を棄却し、何がまだ開いているかを
+記録する。数値は §1 の条件での実測。目標値は §8 で「未証明 / 不可能」を明記する。
+
+読み方: **§0 だけで現在地が分かる。** §1 以降は根拠。§2 は再探索防止の棄却一覧。
+
+---
+
+## 0. 現状サマリ（最初に読む）
+
+更新: 2026-01-02。ここは結論だけ。根拠は各節。
+
+### 0.1 律速は「製造経路の committer 1 本」
+
+live server + live client の実測（§1.2b、384 chunk / 130 batch）:
+
+| 指標 | 値 |
+|---|---|
+| 1 chunk あたり | **3.640 ms** |
+| スループット | **275 chk/s** |
+| `ensure_populated` の占有率 | **99.8%**（3.639 ms/chunk） |
+| バッチサイズ | **平均 ~3 chunk** |
+| `install` / `take` | 0.0044 / 0.0016 ms/chunk（無視できる） |
+
+**worldgen の速度は committer 1 スレッドの populate が決めている。**
+
+### 0.2 `wgdump` ハーネスの数値は製造の数値ではない
+
+ハーネスは `prefetch → populate → take → materialize` をグループ毎に回す（§3.1）。
+製造は `install → populate → take` を committer で回し、その後 section pool へ流す。
+**ハーネスには製造に無い障壁が 3 本ある。**
+
+したがってハーネスの 857ms→653ms を改善しても製造は速くならない。過去にこの取り違えで
+3 つの最適化が空振りした（§2.1 / §2.3 / §5）。**製造で測れない改善は主張しない。**
+
+### 0.3 棄却済み（再探索しないこと）
+
+| 仮説 | 判定 | 節 |
+|---|---|---|
+| 区間演算でノイズを削る | 中止。既存 `cell_sign` は実値 8 コーナーで既にタイト | §5 |
+| claim 順をタイル局所化 | 棄却。16T で悪化（230.0 vs 229.5ms）、8T で −1.4% | §2.1 |
+| 「コア利用率 45%」 | 基準誤り。`jobs=1` 基準をやめると 81% | §2.2 |
+| 優先度つき feature マージ | 棄却。書き込みの 24% が既存セルを踏む | §2.3 |
+| 障壁除去で 653→430ms | 撤回。ハーネス固有の障壁を回収対象に含めていた | §3.3 |
+| 並列化だけで 200ms | 不可能。全 CPU 5,304ms ÷ 16 = 下限 332ms | §2.4 |
+
+### 0.4 開いている作業
+
+1. **committer の populate を 3.64ms/chunk から下げる**（最優先）。バッチが ~3 chunk なので
+   `PopulateMode::Parallel` が `precarve` バリアと pool 起動を毎回払う。バッチ拡大は
+   1 tick の generator-lock 保持とトレードオフなので、単純な拡大では解けない。
+2. **MDW1 の `base_state: 0` 固定**（§2.5）。`MEGU_SAVE_FORMAT=mdw1` でサーバーが panic する。
+   掘削を表現できない**意味論**の問題で、要判断。場当たりな patch は入れない。
+3. **D2（単一正準 Section）未着手**（§4）。全層の 5 重スキャンを 1 つに畳む案。
+
+### 0.5 計測の手順
+
+```
+# 製造（committer の内訳）。実サーバー + 実クライアントで負荷をかける
+MEGU_STREAM_PROFILE=1 target/profiling/megu --server --port <p> --world <dir>
+target/profiling/megu-client-gpu --connect 127.0.0.1:<p> --username <n> --vsync off
+
+# ハーネス（16 コア集約・製造とは別物）
+MEGU_WG_DUMP_N=32 MEGU_M3_PROFILE=1 MEGU_GEN_JOBS=16 MEGU_WG_DUMP=/tmp/t.bin \
+  target/profiling/megu
+
+# 事前チェック
+tools/megu preflight && tools/cargo_memsafe.sh build --profile profiling --bin megu
+```
+
+SHA 参照値（条件を揃えないと比較が壊れる。§9.1）:
+
+| 条件 | `DUMP_N` | SHA-256（先頭 16 桁） |
+|---|---|---|
+| full WG | 16 | `9497a3d1b10829d6` |
+| terrain-only（`NOFEAT`+`NOCARVE`） | 16 | `6def13f1d079880` |
+| full WG + colored wave | 16 | `9c56075ba8aca067` |
 
 ---
 
@@ -21,7 +95,7 @@
 | terrain-only（`NOFEAT`+`NOCARVE`） | 350ms | 246ms | 0.6ms | 2ms | 36ms |
 
 - colored は `pop_parallel` を 360ms → 171ms（**2.1×**）、total を **-24%**。
-  ただし **vanilla の population 順と異なる SHA** になる（`9497a3d1` vs `99055f0f`）。
+  ただし **vanilla の population 順と異なる SHA** になる（`9497a3d1` vs `9c56075b`、§0.5）。
   pregen / 一括生成専用の opt-in のままとし、live streaming のパリティ経路では使わない。
 - terrain-only の `prefetch=246ms` はほぼ純ノイズ。
 
@@ -121,7 +195,7 @@
 | `terr_c` evict=11,360 | bound 16,384→65,536 で evict=0、total **-19ms**。代償は 1GiB | **低 ROI**。既定は変えない |
 | **コア利用率 51%**（バブル ~263ms） | §1.2 | **本物** |
 | **prefetch の `cols` CPU 膨張 1.45–1.55×** | §1.3。`M3` を切っても再現（229.6 vs 229.8ms）。主犯は `fill` | **本物**。ただし wall はまだ改善する |
-| **利用率がスレッド数に依らず ~45%** | §1.3。8T 3.6/8、16T 6.9/16。原因はメモリ帯域かコア間レイテンシ（`cache-misses` +14% では 43% のサイクル増を説明できず、`--hotspot` に futex/malloc も無い） | **本物・最大の単一浪費** |
+| **利用率がスレッド数に依らず ~45%** | §1.3。8T 3.6/8、16T 6.9/16。原因はメモリ帯域かコア間レイテンシと考えた（`cache-misses` +14% では 43% のサイクル増を説明できず、`--hotspot` に futex/malloc も無い） | **基準誤り**（§2.2 で訂正。実測 CPU 基準では 81%） |
 | **D3 区間演算プルーニング** | §5.1。既存 `cell_sign` は実値 8 コーナーで既にタイト（決定率 48%、mixed 51%）。grid 構築は `cols` の 13.4% のみ | **中止**（下記 §5） |
 | **D1b claim 順の局所化** | §2.1。tile-local 位相順（tile 8 / ジョブ連動 8–32）を実装し 5 回反復で比較。16T: prefetch 229.5→230.0ms、`cols` 1,575→1,589ms（悪化）。8T: 289.6→285.2ms、1,050→1,035ms（−1.4%）。jobs=1 と 16 は SHA `6def13f1` で一致、pristine とも一致 | **棄却**。grid copy の供給元局所性は律速ではない |
 | **prefetch の利用率 ~45%（=バブル大）** | §2.2。`jobs=1` を直列基準にすると 8T 3.6×/16T 6.9× に見えるが、jobs=1 は CPU 以外の要因で遅い。**実測 CPU 基準**（`cols`+`fill` = 2,950ms ÷ 16 = 184ms）では実測 229ms = **80% 効率** | **基準誤り**。prefetch の余地は ~45ms のみ |
@@ -219,7 +293,8 @@ colored アーム（1,024ch, 16T）の実測 CPU 合計は
 | 目標 | 必要なこと | 判定 |
 |---|---|---|
 | 857 → 653ms | 達成済み（colored 既定化は不可、§9.1） | — |
-| 653 → ~430ms | 障壁除去のみ（§3.3）。アルゴリズム変更なし | 到達可能圏 |
+| 653 → ~580ms | 障壁除去のみ（§3.3）。製造側に実在する障壁は 1 本だけ | 到達可能圏 |
+| ~~653 → ~430ms~~ | **撤回**（§3.3）。ハーネス固有の障壁を含んでいた | — |
 | **653 → 200ms** | 下限 332ms を下回るので **CPU 仕事を -40%** する必要がある | 並列化では不可能 |
 | **653 → 50ms** | -90%。現行アルゴリズムでは非現実的 | 不可能 |
 
@@ -517,7 +592,8 @@ IPC 改善（せいぜい 30%）より効く。
 | S0 | prefetch の idle 要因を計測（§3.5 の (a)(b)(c)） | `M3` カウンタ | deferred push / 再 claim / `fill` ns-per-section / alloc 回数が出る | 仮説の反証可能性を確保 |
 | S1 | `terr_c` bound をバッチサイズから導出 | `terrain_store_bound()` | SHA 一致、evict=0 | -19ms（実測済み） |
 | S2 | ~~色 wave を pregen 既定に~~ **既定化は不可**（§9.1）。opt-in のまま、パリティ経路では警告 | `cli_probes.rs` | 警告が出る | −204ms は明示選択時のみ |
-| S3 | prefetch の idle 除去（D1b、S0 の結果で手法を決める） | `prefetch_terrain_with_cols` | `cols` CPU が 8T 水準 | prefetch 230→~150ms |
+| S3 | ~~prefetch の idle 除去（D1b）~~ **棄却**（§2.1）。prefetch の余地は ~45ms のみ（§2.2） | — | — | — |
+| **P0** | **committer の populate を 3.64ms/chunk から下げる**（§1.2b） | `stream_gen.rs` / `feature.rs` | `MEGU_STREAM_PROFILE=1` で製造実測 | 製造 275 → 600 chk/s |
 | S4 | `precarve` と `pop_parallel` の 1 本化 | `feature.rs` | ブロック SHA `9497a3d1` 一致 | populate ≤ 200ms |
 | S5 | ステージリング（D1 本体） | 新規スケジューラ | 利用率 ≥ 75% | total ≤ 420ms |
 | S6 | 正準 `Section`（D2） | 型導入・段階移行 | palette 往復一致 | meshing CPU ≤ 40% |
@@ -551,11 +627,18 @@ full WG の `9497a3d1` は `GEN_JOBS=1` と `16` で一致する（順序非依�
 −204ms は**明示的に選んだときだけ**得られる。live streaming でも pregen でも既定は
 厳密順のままにする。
 
-### 9.2 残る作業の順序
+### 9.2 残る作業の順序（2026-01-02 改訂）
 
-- **S3**（prefetch の idle 除去）が次の投資先。ただし §1.3 のとおり原因は
-  メモリ帯域/コア間レイテンシの可能性が高く、スケジューラ変更だけで解ける保証は無い。
-  まず D1b の局所性改善で `cols` CPU が 8T 水準に戻るかを試す。
-- **S4/S5**（D1 ステージ融合）は 263ms のバブル回収で最大の見込みだが、複数セッション
-  規模のリファクタ。S3 の結果を見てから着手可否を決める。
+**最優先は製造経路の committer**（§1.2b）。ハーネスの最適化は製造に効かない（§0.2）。
+
+- **P0: committer の `ensure_populated` 3.64ms/chunk を下げる。**バッチが平均 ~3 chunk
+  なので、`PopulateMode::Parallel` が `precarve` バリアと pool 起動を毎回払っている。
+  選択肢は (a) pool をバッチ跨ぎで常駐させる、(b) 小バッチ用にバリア無しの直列経路を
+  持つ、(c) 1 tick のロック保持上限を守ったままバッチを広げる。**必ず製造経路で測る**
+  （`MEGU_STREAM_PROFILE=1`）。
+- **P1: MDW1 の `base_state: 0` 固定を決着させる**（§2.5）。保存形式の意味論なので、
+  実装より先に「掘削をどう表現するか」を決める。
+- **P2: D2（単一正準 Section）**（§4）。全層の 5 重スキャンを畳む。効果は meshing と
+  light と通信にまたがるので、製造側の populate とは独立に効く。
+- ハーネス側（S3/S5）は P0 の結果を見てから。prefetch の余地は ~45ms（§2.2）しかない。
 - S1 は −19ms に対し 1GiB なので保留のまま。
