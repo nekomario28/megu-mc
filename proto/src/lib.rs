@@ -112,6 +112,7 @@ pub mod friend_session;
 pub mod frl_auth;
 pub mod frl_e2ee;
 pub mod lod_v1;
+pub mod mgp2_negotiation;
 pub mod region_merkle_sync;
 pub mod resolver;
 pub mod router;
