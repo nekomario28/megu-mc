@@ -73,22 +73,8 @@ fn mgp2_chunk_cache() -> &'static Mutex<HashMap<(DimId, i32, i32), CachedChunkSn
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn mgp2_policy_override() -> &'static Mutex<Option<Mgp2Policy>> {
-    static OVERRIDE: OnceLock<Mutex<Option<Mgp2Policy>>> = OnceLock::new();
-    OVERRIDE.get_or_init(|| Mutex::new(None))
-}
-
-/// Set or clear a programmatic runtime `MGP2` policy override (operator config / tests).
-pub(crate) fn mgp2_set_policy_override(policy: Option<Mgp2Policy>) {
-    *mgp2_policy_override().lock_unpoison() = policy;
-}
-
-/// Active server MGP2 policy: Pure Vanilla 767 OFF unless explicitly opted in
-/// via runtime policy override or `MEGU_MGP2=1`.
+/// Active server MGP2 policy: Pure Vanilla 767 OFF unless `MEGU_MGP2=1`.
 pub(crate) fn mgp2_active_policy() -> Mgp2Policy {
-    if let Some(p) = *mgp2_policy_override().lock_unpoison() {
-        return p;
-    }
     let enabled = std::env::var("MEGU_MGP2")
         .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "on"))
         .unwrap_or(false);
@@ -132,7 +118,11 @@ pub(crate) fn mgp2_peer_features(eid: i32) -> Mgp2Features {
 /// Record a peer's `minecraft:register` channel list so a subsequent `MGP2` hello
 /// can validate that the peer actually declared the matching channels.
 pub(crate) fn mgp2_on_register(client: &Client, payload: &[u8]) {
-    if !mgp2_active_policy().enabled {
+    mgp2_on_register_with_policy(client, payload, mgp2_active_policy());
+}
+
+pub(crate) fn mgp2_on_register_with_policy(client: &Client, payload: &[u8], policy: Mgp2Policy) {
+    if !policy.enabled {
         return;
     }
     let mut peers = mgp2_peers().lock_unpoison();
@@ -160,7 +150,10 @@ fn send_s2c_custom_payload(client: &Client, channel: &str, payload: &[u8]) {
 /// Fails closed to Pure Vanilla 767 (sending zero bytes) on policy OFF, invalid
 /// envelope/CRC, epoch mismatch, or rate-limit overflow.
 pub(crate) fn mgp2_hello_c2s(client: &Client, payload: &[u8]) {
-    let policy = mgp2_active_policy();
+    mgp2_hello_c2s_with_policy(client, payload, mgp2_active_policy());
+}
+
+pub(crate) fn mgp2_hello_c2s_with_policy(client: &Client, payload: &[u8], policy: Mgp2Policy) {
     if !policy.enabled {
         MGP2_FALLBACKS_VANILLA.fetch_add(1, Ordering::Relaxed);
         return;
@@ -415,7 +408,7 @@ mod mgp2_protocol_tests {
 
     #[test]
     fn mgp2_vanilla_767_default_sends_zero_mgp2_frames() {
-        mgp2_set_policy_override(Some(Mgp2Policy::default()));
+        let policy = Mgp2Policy::default();
         let (client, mut rx) = effect_tests::client_pair();
         let hello = encode_mgp2_hello(
             MGP2_HELLO_SPEC.schema_version,
@@ -423,38 +416,34 @@ mod mgp2_protocol_tests {
             mgp2_worldgen_epoch_hash(),
         )
         .unwrap();
-        custom_payload_c2s(
-            &client,
-            &c2s_custom_body("minecraft:register", MGP2_CHANNEL_CHUNK_DIFF.as_bytes()),
-        );
-        custom_payload_c2s(&client, &c2s_custom_body(MGP2_CHANNEL_CHUNK_DIFF, &hello));
+        mgp2_on_register_with_policy(&client, MGP2_CHANNEL_CHUNK_DIFF.as_bytes(), policy);
+        mgp2_hello_c2s_with_policy(&client, &hello, policy);
         assert_eq!(mgp2_peer_features(client.eid), Mgp2Features::NONE);
         assert!(
             drain_s2c_custom_payloads(&mut rx).is_empty(),
             "Pure Vanilla 767 default must emit 0 MGP2 frames"
         );
         mgp2_session_forget(client.eid);
-        mgp2_set_policy_override(None);
     }
 
     #[test]
     fn mgp2_opt_in_handshake_and_ckh1_hash_match_delta_e2e() {
-        mgp2_set_policy_override(Some(Mgp2Policy {
+        let policy = Mgp2Policy {
             enabled: true,
             allowed_features: Mgp2Features::ALL,
             protocol_version: MGP2_HELLO_SPEC.schema_version,
             max_frames_per_sec: DEFAULT_MAX_FRAMES_PER_SEC,
-        }));
+        };
         let (client, mut rx) = effect_tests::client_pair();
         let epoch_hash = mgp2_worldgen_epoch_hash();
 
         // 1. Live socket handshake: minecraft:register + MGP2 hello.
         let reg = format!("{MGP2_CHANNEL_CHUNK_DIFF}\0{CHUNK_HASH_SYNC_CHANNEL}");
-        custom_payload_c2s(&client, &c2s_custom_body("minecraft:register", reg.as_bytes()));
+        mgp2_on_register_with_policy(&client, reg.as_bytes(), policy);
         let hello =
             encode_mgp2_hello(MGP2_HELLO_SPEC.schema_version, Mgp2Features::ALL, epoch_hash)
                 .unwrap();
-        custom_payload_c2s(&client, &c2s_custom_body(MGP2_CHANNEL_CHUNK_DIFF, &hello));
+        mgp2_hello_c2s_with_policy(&client, &hello, policy);
         assert!(mgp2_peer_features(client.eid).contains(Mgp2Features::CHUNK_DIFF));
 
         let handshake_frames = drain_s2c_custom_payloads(&mut rx);
@@ -543,6 +532,5 @@ mod mgp2_protocol_tests {
         );
 
         mgp2_session_forget(client.eid);
-        mgp2_set_policy_override(None);
     }
 }

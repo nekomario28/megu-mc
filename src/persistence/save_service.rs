@@ -361,7 +361,18 @@ fn save_world_in_guarded(
         // full duplicate Anvil write.
         epoch_at_save = WORLD_PERSIST_DIRTY_EPOCH.load(Ordering::Acquire);
         if save_format_is_mdw1() {
-            save_world_mdw1_in(dir, &[]).map_err(std::io::Error::other)?;
+            let sum = save_world_mdw1_in(dir, &[]).map_err(std::io::Error::other)?;
+            if std::env::var_os("MEGU_TRACE_SAVE").is_some() {
+                eprintln!(
+                    "[mdw1] saved gen={} unmodified={} ({}B) modified={} ({}B) ms={:.2}",
+                    sum.generation_id,
+                    sum.unmodified_chunks,
+                    sum.unmodified_delta_bytes,
+                    sum.modified_chunks,
+                    sum.modified_delta_bytes,
+                    sum.elapsed_ms
+                );
+            }
         } else {
             live_anvil_save_dir(dir).map_err(std::io::Error::other)?;
         }

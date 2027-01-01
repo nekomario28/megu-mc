@@ -13348,6 +13348,9 @@ fn pop_wave_spacing() -> i32 {
             return override_value as i32;
         }
     }
+    if crate::worldgen::Gen::pop_wave_colored() {
+        return 4;
+    }
     3
 }
 

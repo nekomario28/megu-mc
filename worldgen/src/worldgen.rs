@@ -20267,6 +20267,15 @@ impl Gen {
     /// cascade an isolated offline dump needs: every write that can reach `(cx, cz)` comes from its
     /// 3x3 neighbourhood, so each delivered chunk still promotes to `FULL` at ~5x lower frontier
     /// cost.
+/// Opt-in 16-color (`spacing=4`) race-free wavefront population order for live
+/// server streaming and bulk pregen (`MEGU_POP_WAVE_COLORED=1`). Default `false`
+/// preserves strict Vanilla row-major population order (`sha=9497a3d1`).
+pub fn pop_wave_colored() -> bool {
+    std::env::var("MEGU_POP_WAVE_COLORED")
+        .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "on"))
+        .unwrap_or(false)
+}
+
     pub fn ensure_populated_batch(
         &mut self,
         chunks: &[(i32, i32)],
@@ -20289,6 +20298,9 @@ impl Gen {
                     order.push(c);
                 }
             }
+        }
+        if Self::pop_wave_colored() && order.len() > 16 {
+            order.sort_unstable_by_key(|&(cx, cz)| ((cx.rem_euclid(4) << 2) | cz.rem_euclid(4), cx, cz));
         }
         if !order.is_empty() {
             self.populate_in_order(order, &mut populate, mode);
