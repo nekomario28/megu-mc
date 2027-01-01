@@ -49,9 +49,15 @@ impl GpuRenderer {
             // from `FogRenderer.setupColor`.
             fog_color: srgb_rgb_to_linear(fog_rgb),
             fog_end,
-            // `_pad[0]` is `frame._pad.x` in the lit WGSL — world seconds
-            // driving the hybrid-cloud wisp shimmer.
-            _pad: [world_time_ticks as f32 / 20.0, 0.0, 0.0, 0.0],
+            // `_pad[0]` = integer-tick world seconds, `_pad[1]` = sub-tick
+            // fractional seconds; together `frame._pad.x + frame._pad.y` drive
+            // smooth GPU-evaluated analytical kinetic rotation in `inst_vs`.
+            _pad: [
+                world_time_ticks as f32 / 20.0,
+                uniforms::live_clock_partial() / 20.0,
+                0.0,
+                0.0,
+            ],
             camera_anchor,
             _pad_anchor: 0,
             camera_frac,

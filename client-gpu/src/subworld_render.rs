@@ -852,24 +852,27 @@ impl SubWorldRenderEntry {
 }
 
 /// GPU-instanced mechanical-part record: one shared-template instance
-/// (cogwheel, shaft, chest shell). 48 bytes — the same stride
-/// `KineticInstanceGpu`/`BlockEntityInstanceGpu` use in client-port, so the
-/// instance stream matches the `ber_instancing` contract.
+/// Pack analytical GPU rotation mode (`0` = Euler, `1/2/3` = X/Y/Z) into bits 30..31 of `mesh_kind`.
+pub const INSTANCED_KINETIC_AXIS_SHIFT: u32 = 30;
+pub const INSTANCED_KINETIC_AXIS_X: u32 = 1 << INSTANCED_KINETIC_AXIS_SHIFT;
+pub const INSTANCED_KINETIC_AXIS_Y: u32 = 2 << INSTANCED_KINETIC_AXIS_SHIFT;
+pub const INSTANCED_KINETIC_AXIS_Z: u32 = 3 << INSTANCED_KINETIC_AXIS_SHIFT;
+
+/// 48-byte GPU instanced part record (`ber_instancing` / Create kinetic stream).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
 pub struct InstancedPartRecord {
-    /// `xyz` = instance origin in model space, `w` = uniform scale.
+    /// `xyz` = origin in model space, `w` = uniform scale.
     pub pos_scale: [f32; 4],
-    /// `xyz` = Euler rotation in radians (applied X then Y then Z in the
-    /// vertex shader), `w` = animation/atlas frame index.
+    /// `xyz` = base Euler (rad), `w` = analytical omega (rad/s) when axis bits != 0.
     pub rot_uv_frame: [f32; 4],
-    /// Packed light: block-light nibble | sky-light nibble `<< 4`.
+    /// Packed light: block nibble | sky nibble `<< 4`.
     pub packed_light: u32,
-    /// RGBA tint, one byte per channel (R in bits 0..8).
+    /// RGBA tint (R in bits 0..8).
     pub tint_rgba: u32,
-    /// Shared mesh template this instance draws.
+    /// Template id (low 30 bits) | analytical axis selector (bits 30..31).
     pub mesh_kind: u32,
-    /// Sub-world slot; `0` is the static world grid.
+    /// Sub-world slot (`0` = static world).
     pub subworld_id: u32,
 }
 
@@ -4005,26 +4008,22 @@ fn lit_vs(in: LitVertex) -> LitFragment {
 
 @vertex
 fn inst_vs(in: LitVertex, inst: PartInstance) -> LitFragment {
-    let local = rotate_euler(in.position * inst.pos_scale.w, inst.rot.xyz);
-    let nrm = rotate_euler(unpack_oct_normal(in.packed_normal), inst.rot.xyz);
+    let axis_bits = (inst.kind_sub.x >> 30u) & 3u;
+    let t_kin = frame._pad.x + frame._pad.y;
+    var euler = inst.rot.xyz;
+    if (axis_bits == 1u) { euler.x += inst.rot.w * t_kin; }
+    else if (axis_bits == 2u) { euler.y += inst.rot.w * t_kin; }
+    else if (axis_bits == 3u) { euler.z += inst.rot.w * t_kin; }
+    let local = rotate_euler(in.position * inst.pos_scale.w, euler);
+    let nrm = rotate_euler(unpack_oct_normal(in.packed_normal), euler);
     let base = inst.pos_scale.xyz + local;
     let world = (draw.model * vec4<f32>(base, 1.0)).xyz;
     let n_world = normalize((draw.model * vec4<f32>(nrm, 0.0)).xyz);
-    let light = f32(max(inst.light_tint.x & 0xfu, (inst.light_tint.x >> 4u) & 0xfu))
-        / 15.0;
+    let light = f32(max(inst.light_tint.x & 0xfu, (inst.light_tint.x >> 4u) & 0xfu)) / 15.0;
     let albedo = unpack_unorm8_albedo(in.packed_albedo) * tint_rgb(inst.light_tint.y);
     return lit_emit(
-        draw.mvp * vec4<f32>(base, 1.0),
-        world,
-        n_world,
-        albedo,
-        max(light, 0.25),
-        in.uv,
-        in.atlas_index,
-        1.0,
-        (in.packed_albedo >> 24u) & 0xffu,
-        vec2<f32>(0.0),
-        15.0,
+        draw.mvp * vec4<f32>(base, 1.0), world, n_world, albedo, max(light, 0.25),
+        in.uv, in.atlas_index, 1.0, (in.packed_albedo >> 24u) & 0xffu, vec2<f32>(0.0), 15.0,
     );
 }
 

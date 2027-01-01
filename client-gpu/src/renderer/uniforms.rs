@@ -20,7 +20,7 @@ pub(in crate::renderer) fn set_live_clock_seconds(time_secs: f32) {
     LIVE_CLOCK_PARTIAL.with(|cell| cell.set(partial));
 }
 
-fn live_clock_partial() -> f32 {
+pub(in crate::renderer) fn live_clock_partial() -> f32 {
     LIVE_CLOCK_PARTIAL.with(|cell| cell.get())
 }
 

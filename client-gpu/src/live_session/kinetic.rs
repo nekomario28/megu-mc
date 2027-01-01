@@ -981,4 +981,91 @@ impl LiveSession {
             }
         }
     }
+
+    /// GPU-driven analytical kinetic sync: encodes `(phase0, omega, axis_bits)`
+    /// into resident [`InstancedPartRecord`] entries so `inst_vs` advances
+    /// `theta(t) = phase0 + omega * (frame._pad.x + frame._pad.y)` on the GPU.
+    ///
+    /// On steady frames where `rpm` and part topology did not change, this
+    /// returns `false` in `O(1)` without rebuilding or re-uploading any
+    /// GPU instance buffer.
+    pub fn sync_kinetic_network_analytical(&mut self, rpm: f32) -> bool {
+        let same_rpm = (self.kinetic_network_rpm - rpm).abs() <= 1e-6;
+        let all_clean = !self.kinetic_parts.is_empty()
+            && self
+                .subworlds
+                .batches()
+                .all(|b| !b.instances_dirty && !b.instances.is_empty());
+        if same_rpm && all_clean {
+            return false;
+        }
+        self.kinetic_network_rpm = rpm;
+        for records in self.kinetic_scratch.values_mut() {
+            records.clear();
+        }
+        let omega_base = rpm * std::f32::consts::TAU / 60.0;
+        for spec in self.kinetic_parts.values() {
+            let ax = spec.axis[0].abs();
+            let ay = spec.axis[1].abs();
+            let az = spec.axis[2].abs();
+            let (axis_flag, sign, base_euler) = if ax >= ay && ax >= az {
+                let s = if spec.axis[0] < 0.0 { -1.0 } else { 1.0 };
+                (
+                    crate::subworld_render::INSTANCED_KINETIC_AXIS_X,
+                    s,
+                    [spec.phase0 * s, 0.0, 0.0],
+                )
+            } else if ay >= az {
+                let s = if spec.axis[1] < 0.0 { -1.0 } else { 1.0 };
+                (
+                    crate::subworld_render::INSTANCED_KINETIC_AXIS_Y,
+                    s,
+                    [0.0, spec.phase0 * s, 0.0],
+                )
+            } else {
+                let s = if spec.axis[2] < 0.0 { -1.0 } else { 1.0 };
+                (
+                    crate::subworld_render::INSTANCED_KINETIC_AXIS_Z,
+                    s,
+                    [0.0, 0.0, spec.phase0 * s],
+                )
+            };
+            let omega = omega_base * spec.ratio * sign;
+            self.kinetic_scratch
+                .entry(spec.mesh_kind)
+                .or_default()
+                .push(InstancedPartRecord {
+                    pos_scale: [
+                        spec.position[0],
+                        spec.position[1],
+                        spec.position[2],
+                        spec.scale,
+                    ],
+                    rot_uv_frame: [base_euler[0], base_euler[1], base_euler[2], omega],
+                    packed_light: spec.packed_light,
+                    tint_rgba: spec.tint_rgba,
+                    mesh_kind: (spec.mesh_kind & 0x3fff_ffff) | axis_flag,
+                    subworld_id: spec.subworld_id,
+                });
+        }
+        let mut any_uploaded = false;
+        let scratch = &mut self.kinetic_scratch;
+        for batch in self.subworlds.batches_mut() {
+            match scratch.get_mut(&batch.mesh_kind) {
+                Some(records) if batch.instances != *records => {
+                    std::mem::swap(&mut batch.instances, records);
+                    batch.instances_dirty = true;
+                    any_uploaded = true;
+                }
+                Some(_) => {}
+                None if !batch.instances.is_empty() => {
+                    batch.instances.clear();
+                    batch.instances_dirty = true;
+                    any_uploaded = true;
+                }
+                None => {}
+            }
+        }
+        any_uploaded
+    }
 }
