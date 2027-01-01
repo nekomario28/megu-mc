@@ -398,6 +398,17 @@ pub(crate) fn run_worldgen_cli_probes(probe_args: &[String]) -> Result<bool, Str
                 }
             };
             let dump_workers = gen_workers();
+            // `MEGU_POP_WAVE_COLORED=1` reorders population across the wave, which is faster
+            // but produces a different world: measured on the 256ch dump, strict order hashes
+            // 9497a3d1b10829d6 and colored 9c56075ba8aca067. A dump is the input a parity SHA
+            // is taken from, so say so loudly instead of letting a speed run be mistaken for a
+            // vanilla-order capture.
+            if worldgen::Gen::pop_wave_colored() {
+                eprintln!(
+                    "[wgdump] WARNING MEGU_POP_WAVE_COLORED=1: non-vanilla population order; \
+                     this dump is NOT a strict-order parity capture (SHA will differ)"
+                );
+            }
             let dump_round = (dump_workers > 1).then(crate::feature::starts_round_begin);
             // The owner shares the round's start cache too: it computes the same starts while
             // the feature layer runs, and recomputing them per chunk was the rest of the

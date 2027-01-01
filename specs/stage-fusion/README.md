@@ -310,7 +310,7 @@ IPC 改善（せいぜい 30%）より効く。
 |---|---|---|---|---|
 | S0 | prefetch の idle 要因を計測（§3.5 の (a)(b)(c)） | `M3` カウンタ | deferred push / 再 claim / `fill` ns-per-section / alloc 回数が出る | 仮説の反証可能性を確保 |
 | S1 | `terr_c` bound をバッチサイズから導出 | `terrain_store_bound()` | SHA 一致、evict=0 | -19ms（実測済み） |
-| S2 | 色 wave を pregen 既定に（live は厳密順のまま） | CLI/env | SHA が colored 側で一致 | -204ms（実測済み） |
+| S2 | ~~色 wave を pregen 既定に~~ **既定化は不可**（§9.1）。opt-in のまま、パリティ経路では警告 | `cli_probes.rs` | 警告が出る | −204ms は明示選択時のみ |
 | S3 | prefetch の idle 除去（D1b、S0 の結果で手法を決める） | `prefetch_terrain_with_cols` | `cols` CPU が 8T 水準 | prefetch 230→~150ms |
 | S4 | `precarve` と `pop_parallel` の 1 本化 | `feature.rs` | ブロック SHA `9497a3d1` 一致 | populate ≤ 200ms |
 | S5 | ステージリング（D1 本体） | 新規スケジューラ | 利用率 ≥ 75% | total ≤ 420ms |
@@ -319,6 +319,27 @@ IPC 改善（せいぜい 30%）より効く。
 | S8 | 単一 hash（D4） | `MGP2`/`MDW1`/GPU | 差分 trace 一致 | 実装削減 |
 | S9 | provenance 描画（D5） | GPU 属性 + HUD | ピクセル対応 | 新機能 |
 
-S1/S2 は実測済みで即入れられる。**S0 → S3 が最も投資効率が高い**
-（prefetch の 1.55× 膨張は単一の原因で最大 ~110ms）。
-S4 以降は 1 つずつ、SHA 一致を確認しながら進める。
+### 9.1 色 wave は既定にできない（実測）
+
+256ch ダンプの SHA を直接比較した:
+
+| 順序 | SHA-256（先頭 16 桁） |
+|---|---|
+| 厳密行優先（既定） | `9497a3d1b10829d6` |
+| `MEGU_POP_WAVE_COLORED=1` | `9c56075ba8aca067` |
+
+**同じシードでも別の世界になる。** したがって「pregen だから速い方を既定に」はできな
+い。ダンプはパリティ SHA を取る入力そのものなので、速度 run が vanilla 順序の取得と
+誤認されると監査が壊れる。`cli_probes` は colored が有効なとき警告を出すようにした。
+
+−204ms は**明示的に選んだときだけ**得られる。live streaming でも pregen でも既定は
+厳密順のままにする。
+
+### 9.2 残る作業の順序
+
+- **S3**（prefetch の idle 除去）が次の投資先。ただし §1.3 のとおり原因は
+  メモリ帯域/コア間レイテンシの可能性が高く、スケジューラ変更だけで解ける保証は無い。
+  まず D1b の局所性改善で `cols` CPU が 8T 水準に戻るかを試す。
+- **S4/S5**（D1 ステージ融合）は 263ms のバブル回収で最大の見込みだが、複数セッション
+  規模のリファクタ。S3 の結果を見てから着手可否を決める。
+- S1 は −19ms に対し 1GiB なので保留のまま。
